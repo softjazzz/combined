@@ -915,6 +915,7 @@ const routes: RouteRecordRaw[] = [
             'qc_manager',
             'dept_qc',
             'dept_director',
+            'doctor',
             'sync_admin',
             'super_admin',
           ],

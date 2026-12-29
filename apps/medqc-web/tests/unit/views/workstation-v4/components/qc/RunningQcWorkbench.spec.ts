@@ -1,0 +1,794 @@
+/* eslint-disable vue/one-component-per-file */
+import fs from 'node:fs'
+import path from 'node:path'
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const apiMocks = vi.hoisted(() => ({
+  request: vi.fn(),
+  getRaw: vi.fn(),
+  postRaw: vi.fn(),
+  requestRaw: vi.fn(),
+}))
+
+const authState = vi.hoisted(() => ({
+  user: {
+    id: 'u-qc-manager',
+    email: 'qc@hospital.local',
+    is_demo_account: false,
+    roles: ['qc_manager'] as string[],
+    department: '',
+  },
+  get userRoles() {
+    return this.user.roles
+  },
+}))
+
+vi.mock('@/services/apiService', () => ({
+  apiClient: {
+    request: apiMocks.request,
+  },
+  ApiService: {
+    getRaw: apiMocks.getRaw,
+    postRaw: apiMocks.postRaw,
+    requestRaw: apiMocks.requestRaw,
+  },
+}))
+
+vi.mock('@/api/clinicalSources', () => ({
+  clinicalSourcesApi: {
+    options: vi.fn(async () => ({
+      mode: 'fixed_donghua_cdm',
+      default_source: 'independent_cdm',
+      sources: [{ id: 'independent_cdm', name: '东华CDM', enabled: true }],
+    })),
+  },
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => authState,
+}))
+
+vi.mock('vue-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vue-router')>()
+  return {
+    ...actual,
+    useRoute: () => ({
+      path: '/workstation-v5/records/running',
+      fullPath: '/workstation-v5/records/running',
+      query: {},
+    }),
+  }
+})
+
+import RunningQcOverviewStrip from '@/views/workstation-v4/components/qc/RunningQcOverviewStrip.vue'
+import RunningQcWorkbenchSection from '@/views/workstation-v4/components/qc/RunningQcWorkbenchSection.vue'
+import QcRecordResultListView from '@/views/workstation-v4/QcRecordResultListView.vue'
+import {
+  evaluateManualRecheckEligibility,
+  type RunningQcOverview,
+  type RunningQcRecordsPage,
+  type RunningRecordItem,
+  type RunningRecordTrackingResponse,
+} from '@/services/running-qc-service'
+import { WORKSTATION_NAV, filterVisibleNav } from '@/components/layout/workstationNav'
+
+const ModalStub = defineComponent({
+  name: 'AModalStub',
+  props: {
+    open: { type: Boolean, default: false },
+    wrapClassName: { type: String, default: '' },
+  },
+  emits: ['update:open'],
+  setup(props, { slots }) {
+    return () =>
+      props.open
+        ? h('div', { class: props.wrapClassName, 'data-modal-open': 'true' }, slots.default?.())
+        : null
+  },
+})
+
+const DrawerStub = defineComponent({
+  name: 'ADrawerStub',
+  props: { open: { type: Boolean, default: false } },
+  emits: ['close'],
+  setup(props, { slots }) {
+    return () =>
+      props.open
+        ? h('aside', { 'data-drawer-open': 'true' }, [slots.title?.(), slots.default?.()])
+        : null
+  },
+})
+
+const ResultDrawerStub = defineComponent({
+  name: 'QCRecordResultComparisonDrawer',
+  props: {
+    open: { type: Boolean, default: false },
+    focus: { type: Object, default: null },
+  },
+  emits: ['close'],
+  setup(props) {
+    return () => h('div', { 'data-testid': 'result-drawer-stub', 'data-open': String(props.open) })
+  },
+})
+
+const MedicalDrawerStub = defineComponent({
+  name: 'CurrentMedicalRecordDrawer',
+  props: {
+    record: { type: Object, default: null },
+  },
+  emits: ['close'],
+  setup(props) {
+    return () =>
+      h('div', {
+        'data-testid': 'medical-drawer-stub',
+        'data-visit-id': props.record?.visitId ?? '',
+      })
+  },
+})
+
+function sampleOverview(): RunningQcOverview {
+  return {
+    qc_date: '2026-12-29',
+    latest_qc_time: '2026-12-29T02:18:00+08:00',
+    evaluation_cutoff: '2026-12-29T00:00:00+08:00',
+    task_status: 'completed',
+    trigger_mode: 'scheduled',
+    data_cutoff_time: '2026-12-28T23:55:00+08:00',
+    data_warnings: ['3 份病历床号来源尚未完成同步，列表已标注为“未同步”。'],
+    trial_only_notice: '含推定在院试评名单，试评结果严格隔离，不计入正式质控评分与科室排名。',
+    counts: {
+      enrolled_cases: 128,
+      confirmed_issue_cases: 24,
+      new_issues: 9,
+      persisting_issues: 18,
+      rectified_issues: 11,
+      unverifiable_issues: 4,
+      uncompleted_or_abnormal: 2,
+    },
+    schedule: {
+      enabled: false,
+      timezone: 'Asia/Shanghai',
+      evaluation_cutoff_time: '00:00',
+      run_time: '02:00',
+      next_due: null,
+      last_run_status: 'disabled',
+      can_edit: true,
+    },
+  }
+}
+
+function sampleRecords(): RunningRecordItem[] {
+  return [
+    {
+      record_key: '["H1","P-LONG","V-LONG-45"]',
+      institute_id: 'H1',
+      patient_id: 'P-LONG',
+      visit_id: 'V-LONG-45',
+      source_id: 'independent_cdm',
+      bed_no: '12',
+      bed_reliable: true,
+      patient_name: '陈长住',
+      sex: '男',
+      age: 72,
+      inpat_no: 'IP20260001',
+      department: '心血管内科',
+      attending_doctor: '王医生',
+      admission_date: '2026-11-10',
+      admission_datetime: '2026-11-10T09:15:00+08:00',
+      los_days: 49,
+      roster_status: 'VERIFIED',
+      verified_inpatient: true,
+      is_trial: false,
+      latest_qc_time: '2026-12-29T02:18:00+08:00',
+      evaluation_cutoff: '2026-12-29T00:00:00+08:00',
+      qc_status: 'completed',
+      current_issue_count: 2,
+      new_issue_count: 1,
+      persisting_issue_count: 1,
+      rectified_issue_count: 1,
+      unverifiable_issue_count: 1,
+      abnormal_count: 0,
+      rule_ids_with_issues: ['LX0609-01-01-01', 'LX0609-02-01-01'],
+    },
+    {
+      record_key: '["H1","P-TRIAL","V-HIGH-02"]',
+      institute_id: 'H1',
+      patient_id: 'P-TRIAL',
+      visit_id: 'V-HIGH-02',
+      source_id: 'independent_cdm',
+      bed_no: '99-stale',
+      bed_reliable: false,
+      patient_name: '林试评',
+      sex: '女',
+      age: 58,
+      inpat_no: 'IP20260002',
+      department: '呼吸内科',
+      attending_doctor: '李医生',
+      admission_date: '2026-12-27',
+      los_days: 2,
+      roster_status: 'HIGH',
+      verified_inpatient: false,
+      is_trial: true,
+      latest_qc_time: '2026-12-29T02:18:00+08:00',
+      evaluation_cutoff: '2026-12-29T00:00:00+08:00',
+      qc_status: 'completed',
+      current_issue_count: 1,
+      new_issue_count: 1,
+      persisting_issue_count: 0,
+      rectified_issue_count: 0,
+      unverifiable_issue_count: 0,
+      abnormal_count: 0,
+      rule_ids_with_issues: ['LX0609-01-02-01'],
+    },
+    {
+      record_key: '["H1","P-OUT","V-OUT-03"]',
+      institute_id: 'H1',
+      patient_id: 'P-OUT',
+      visit_id: 'V-OUT-03',
+      source_id: 'independent_cdm',
+      bed_no: null,
+      bed_reliable: false,
+      patient_name: '赵已出院',
+      sex: '男',
+      age: 61,
+      inpat_no: 'IP20260003',
+      department: '神经内科',
+      attending_doctor: '张医生',
+      admission_date: '2026-12-20',
+      los_days: 9,
+      roster_status: 'OUT',
+      verified_inpatient: false,
+      is_trial: false,
+      latest_qc_time: '2026-12-28T02:10:00+08:00',
+      evaluation_cutoff: '2026-12-28T00:00:00+08:00',
+      qc_status: 'completed',
+      current_issue_count: 0,
+      new_issue_count: 0,
+      persisting_issue_count: 0,
+      rectified_issue_count: 1,
+      unverifiable_issue_count: 0,
+      abnormal_count: 0,
+      rule_ids_with_issues: [],
+    },
+    {
+      record_key: '["H1","P-CONFLICT","V-CONF-04"]',
+      institute_id: 'H1',
+      patient_id: 'P-CONFLICT',
+      visit_id: 'V-CONF-04',
+      source_id: 'independent_cdm',
+      bed_no: null,
+      bed_reliable: false,
+      patient_name: '周冲突',
+      department: '骨科',
+      roster_status: 'CONFLICT',
+      verified_inpatient: false,
+      is_trial: false,
+      qc_status: 'blocked',
+      current_issue_count: 0,
+      new_issue_count: 0,
+      persisting_issue_count: 0,
+      rectified_issue_count: 0,
+      unverifiable_issue_count: 0,
+      abnormal_count: 1,
+      rule_ids_with_issues: [],
+    },
+  ]
+}
+
+function sampleRecordsPage(): RunningQcRecordsPage {
+  return {
+    items: sampleRecords(),
+    total: 4,
+    page: 1,
+    page_size: 15,
+    qc_date: '2026-12-29',
+    evaluation_cutoff: '2026-12-29T00:00:00+08:00',
+    data_cutoff_time: '2026-12-28T23:55:00+08:00',
+    available_dates: ['2026-12-29', '2026-12-28', '2026-12-27'],
+    departments: ['心血管内科', '呼吸内科', '神经内科', '骨科'],
+    doctors: ['王医生', '李医生', '张医生'],
+  }
+}
+
+function sampleTracking(): RunningRecordTrackingResponse {
+  return {
+    case_ref: {
+      institute_id: 'H1',
+      patient_id: 'P-LONG',
+      visit_id: 'V-LONG-45',
+      source_id: 'independent_cdm',
+    },
+    roster_status: 'VERIFIED',
+    is_trial: false,
+    summary: {
+      current_open: 2,
+      new_count: 1,
+      persisting_count: 1,
+      rectified_count: 1,
+      unverifiable_count: 1,
+    },
+    tracks: [
+      {
+        track_id: 'tr-1',
+        rule_id: 'LX0609-02-01-01',
+        rule_name: '48小时主治医师首次查房记录',
+        issue_object_key: 'senior_round:first',
+        issue_summary: '未见主治医师首次查房记录。',
+        status: 'new',
+        first_seen_at: '2026-12-29T02:18:00+08:00',
+        last_checked_at: '2026-12-29T02:18:00+08:00',
+        consecutive_days: 1,
+        historical_timeliness_defect: true,
+        missing_doc_resolved: false,
+      },
+      {
+        track_id: 'tr-2',
+        rule_id: 'LX0609-01-01-02',
+        rule_name: '入院记录现病史完整性',
+        issue_object_key: 'admission_record:doc-1',
+        issue_summary: '现病史缺少既往诊治经过描述。',
+        status: 'persisting',
+        first_seen_at: '2026-12-27T02:12:00+08:00',
+        last_checked_at: '2026-12-29T02:18:00+08:00',
+        consecutive_days: 3,
+        deduction_counted_once: true,
+      },
+      {
+        track_id: 'tr-3',
+        rule_id: 'LX0609-01-02-01',
+        rule_name: '8小时首次病程记录时限',
+        issue_object_key: 'first_course:timeliness',
+        issue_summary: '首次病程记录已于超时后补写完成。',
+        status: 'rectified',
+        first_seen_at: '2026-12-27T02:12:00+08:00',
+        last_checked_at: '2026-12-29T02:18:00+08:00',
+        rectified_at: '2026-12-28T02:15:00+08:00',
+        consecutive_days: 1,
+        historical_timeliness_defect: true,
+        missing_doc_resolved: true,
+      },
+      {
+        track_id: 'tr-4',
+        rule_id: 'LX0609-06-03-01',
+        rule_name: '辅助检查结果分析记录',
+        issue_object_key: 'exam:ct-1',
+        issue_summary: '本轮检查报告同步延迟，暂无法核验。',
+        status: 'unverifiable',
+        latest_result_status: 'data_gap',
+        first_seen_at: '2026-12-28T02:15:00+08:00',
+        last_checked_at: '2026-12-29T02:18:00+08:00',
+        consecutive_days: 2,
+        unverifiable_reason: '检查报告同步未覆盖至评价截止时刻',
+      },
+    ],
+    history_runs: [
+      {
+        run_id: 'run-3',
+        qc_date: '2026-12-29',
+        evaluation_cutoff: '2026-12-29T00:00:00+08:00',
+        trigger_mode: 'scheduled',
+        current_issue_count: 2,
+        new_issue_count: 1,
+        persisting_issue_count: 1,
+        rectified_issue_count: 1,
+        unverifiable_issue_count: 1,
+      },
+      {
+        run_id: 'run-2',
+        qc_date: '2026-12-28',
+        evaluation_cutoff: '2026-12-28T00:00:00+08:00',
+        trigger_mode: 'scheduled',
+        current_issue_count: 1,
+        new_issue_count: 0,
+        persisting_issue_count: 1,
+        rectified_issue_count: 1,
+        unverifiable_issue_count: 1,
+      },
+      {
+        run_id: 'run-1',
+        qc_date: '2026-12-27',
+        evaluation_cutoff: '2026-12-27T00:00:00+08:00',
+        trigger_mode: 'scheduled',
+        current_issue_count: 2,
+        new_issue_count: 2,
+        persisting_issue_count: 0,
+        rectified_issue_count: 0,
+        unverifiable_issue_count: 0,
+      },
+    ],
+  }
+}
+
+const mountedWrappers: Array<{ unmount: () => void }> = []
+
+function setupDefaultRunningApiMocks() {
+  apiMocks.request.mockImplementation(async (config: { method?: string; url?: string; data?: unknown }) => {
+    const url = String(config.url || '')
+    const method = String(config.method || 'GET').toUpperCase()
+    if (url === '/api/v1/qc/running/overview') {
+      return { status: 200, data: { success: true, data: sampleOverview() } }
+    }
+    if (url === '/api/v1/qc/running/records') {
+      return { status: 200, data: { success: true, data: sampleRecordsPage() } }
+    }
+    if (url.includes('/tracking')) {
+      return { status: 200, data: { success: true, data: sampleTracking() } }
+    }
+    if (url === '/api/v1/qc/running/schedule' && method === 'GET') {
+      return { status: 200, data: { success: true, data: sampleOverview().schedule } }
+    }
+    if (url === '/api/v1/qc/running/schedule' && method === 'PUT') {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            ...sampleOverview().schedule,
+            ...(config.data as Record<string, unknown>),
+          },
+        },
+      }
+    }
+    if (url === '/api/v1/qc/running/rules-matrix') {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            rule_set_key: 'luxian_0609_qc_v1',
+            summary: {
+              total_active_rules: 55,
+              total_paused_rules: 28,
+              executable_count: 39,
+              terminal_only_count: 6,
+              blocked_count: 10,
+            },
+            items: [
+              {
+                rule_id: 'LX0609-01-01-01',
+                rule_name: '24小时入院记录',
+                group: 'B',
+                running_status: 'adapted',
+                executable_in_running: true,
+                source_keys: ['admission_record'],
+              },
+              {
+                rule_id: 'LX0609-08-01-01',
+                rule_name: '24小时出院记录',
+                group: 'E',
+                running_status: 'terminal_only',
+                executable_in_running: false,
+                note: '终末专属规则，不纳入运行质控与运行评分分母',
+              },
+            ],
+          },
+        },
+      }
+    }
+    if (url === '/api/v1/qc/running/jobs/manual' && method === 'POST') {
+      const refs = ((config.data as { record_refs?: unknown[] })?.record_refs ?? [])
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            job_id: 'run-manual-001',
+            status: 'completed',
+            trigger_mode: 'manual',
+            accepted_count: refs.length,
+            completed_count: refs.length,
+            rejected_count: 0,
+          },
+        },
+      }
+    }
+    return { status: 404, data: { success: false, message: 'Not Found' } }
+  })
+}
+
+describe('Running QC V7.1 Workbench', () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    )
+    vi.clearAllMocks()
+    authState.user = {
+      id: 'u-qc-manager',
+      email: 'qc@hospital.local',
+      is_demo_account: false,
+      roles: ['qc_manager'],
+      department: '',
+    }
+    setupDefaultRunningApiMocks()
+    apiMocks.getRaw.mockResolvedValue({
+      data: { records: [], departments: [], total: 0, page: 1 },
+    })
+    apiMocks.postRaw.mockResolvedValue({
+      data: { records: [], qc_summary: { total_records: 0, ready_records: 0, status_counts: {} } },
+    })
+  })
+
+  afterEach(() => {
+    mountedWrappers
+      .splice(0)
+      .reverse()
+      .forEach((wrapper) => wrapper.unmount())
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  it('RunningQcOverviewStrip 展示6项核心指标、时间口径、试评与数据提示，并对受限角色隐藏工程异常态', async () => {
+    const fullWrapper = mount(RunningQcOverviewStrip, {
+      attachTo: document.body,
+      props: {
+        overview: sampleOverview(),
+        confirmedResultsOnly: false,
+        canManageSchedule: true,
+      },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(fullWrapper)
+
+    expect(fullWrapper.findAll('[data-testid^="running-qc-metric-"]')).toHaveLength(6)
+    expect(fullWrapper.get('[data-testid="running-qc-metric-enrolled"]').text()).toContain('128')
+    expect(fullWrapper.get('[data-testid="running-qc-metric-confirmed_cases"]').text()).toContain('24')
+    expect(fullWrapper.get('[data-testid="running-qc-metric-new_issues"]').text()).toContain('9')
+    expect(fullWrapper.get('[data-testid="running-qc-metric-persisting_issues"]').text()).toContain('18')
+    expect(fullWrapper.get('[data-testid="running-qc-metric-rectified_issues"]').text()).toContain('11')
+    expect(fullWrapper.get('[data-testid="running-qc-metric-uncompleted_or_abnormal"]').text()).toContain('2')
+    expect(fullWrapper.get('[data-testid="running-qc-trial-notice"]').text()).toContain('试评')
+    expect(fullWrapper.get('[data-testid="running-qc-data-warning"]').text()).toContain('未同步')
+
+    // 管理员打开并保存凌晨定时配置（使用 mq-modal）
+    await fullWrapper.get('[data-testid="running-qc-schedule-trigger"]').trigger('click')
+    await flushPromises()
+    expect(fullWrapper.find('.mq-modal').exists()).toBe(true)
+    expect(fullWrapper.get('[data-testid="running-qc-schedule-cutoff-input"]').attributes('disabled')).toBeUndefined()
+    await fullWrapper.get('[data-testid="running-qc-schedule-save"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'PUT',
+        url: '/api/v1/qc/running/schedule',
+        data: expect.objectContaining({
+          timezone: 'Asia/Shanghai',
+          evaluation_cutoff_time: '00:00',
+          run_time: '02:00',
+        }),
+      }),
+    )
+    expect(fullWrapper.emitted('schedule-updated')).toHaveLength(1)
+
+    // 打开55条规则适配说明只读弹窗
+    await fullWrapper.get('[data-testid="running-qc-rules-matrix-trigger"]').trigger('click')
+    await flushPromises()
+    expect(fullWrapper.get('[data-testid="running-qc-rules-matrix-modal"]').text()).toContain('LX0609-01-01-01')
+    expect(fullWrapper.get('[data-testid="running-qc-rules-matrix-modal"]').text()).toContain('LX0609-08-01-01')
+
+    // 受限/演示角色：隐藏未完成及异常指标卡，定时配置弹窗禁止写操作
+    const restrictedWrapper = mount(RunningQcOverviewStrip, {
+      attachTo: document.body,
+      props: {
+        overview: sampleOverview(),
+        confirmedResultsOnly: true,
+        canManageSchedule: false,
+      },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(restrictedWrapper)
+
+    expect(restrictedWrapper.findAll('[data-testid^="running-qc-metric-"]')).toHaveLength(5)
+    expect(restrictedWrapper.find('[data-testid="running-qc-metric-uncompleted_or_abnormal"]').exists()).toBe(false)
+    await restrictedWrapper.get('[data-testid="running-qc-schedule-trigger"]').trigger('click')
+    await flushPromises()
+    expect(restrictedWrapper.find('[data-testid="running-qc-schedule-readonly-tip"]').exists()).toBe(true)
+    expect(restrictedWrapper.get('[data-testid="running-qc-schedule-save"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('RunningQcWorkbenchSection 不施加默认入院日期截断、可靠床号严格校验、并支持跨日追踪与批量手动复查拦截', async () => {
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      attachTo: document.body,
+      props: {
+        sourceId: 'independent_cdm',
+        confirmedResultsOnly: false,
+        readonlyDepartmentMode: false,
+      },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub, ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+
+    // 1. 首次查询严禁携带默认 admission_start / admission_end 截断参数
+    const recordsCall = apiMocks.request.mock.calls.find(
+      ([cfg]) => (cfg as { url?: string }).url === '/api/v1/qc/running/records',
+    )
+    expect(recordsCall).toBeDefined()
+    const queryParams = (recordsCall?.[0] as { params?: Record<string, unknown> })?.params ?? {}
+    expect(queryParams).not.toHaveProperty('admission_start')
+    expect(queryParams).not.toHaveProperty('admission_end')
+
+    // 长期住院患者（49天）默认可见
+    expect(wrapper.text()).toContain('陈长住')
+    expect(wrapper.text()).toContain('住院 49 天')
+
+    // 2. 床号仅 bed_reliable === true 时展示，否则展示“未同步”而不展示过期 bed_no
+    const bedCells = wrapper.findAll('[data-testid="running-qc-bed-cell"]').map((el) => el.text())
+    expect(bedCells[0]).toBe('12床')
+    expect(bedCells[1]).toBe('未同步')
+    expect(wrapper.text()).not.toContain('99-stale')
+
+    // 3. 在院状态分层与试评隔离标签清晰呈现
+    const rosterBadges = wrapper.findAll('[data-testid="running-qc-roster-badge"]').map((el) => el.text())
+    expect(rosterBadges).toEqual(['权威在院', '推定试评', '已出院', '状态冲突'])
+
+    // 4. 跨日整改追踪抽屉：展示连续天数、不重复扣分、历史超时保留及3日历次快照
+    await wrapper.findAll('[data-testid="running-qc-open-tracking"]')[0]!.trigger('click')
+    await flushPromises()
+    const trackingDrawer = wrapper.get('[data-testid="running-qc-tracking-drawer"]')
+    expect(trackingDrawer.text()).toContain('连续 3 天 · 不重复扣分')
+    // 仅已整改/已补写的超时问题展示“曾超时已补写”，未闭环的“今日新增”时限缺件绝不误标为已补写
+    const timelinessBadges = trackingDrawer.findAll(
+      '[data-testid="running-qc-historical-timeliness-badge"]',
+    )
+    expect(timelinessBadges).toHaveLength(1)
+    expect(timelinessBadges[0]!.text()).toContain('曾超时已补写')
+    const trackCards = trackingDrawer.findAll('[data-testid="running-qc-track-card"]')
+    expect(trackCards[0]!.text()).toContain('今日新增')
+    expect(trackCards[0]!.text()).not.toContain('曾超时已补写')
+    expect(trackingDrawer.text()).toContain('暂无法复核（未自动视为已整改）')
+    expect(trackingDrawer.findAll('[data-testid="running-qc-history-run"]')).toHaveLength(3)
+
+    // 5. 批量手动复查自动拦截 OUT / CONFLICT 并仅提交合规的在院病历
+    await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+    await wrapper.get('input[aria-label="选择运行病历 赵已出院"]').setValue(true)
+    await wrapper.get('input[aria-label="选择运行病历 周冲突"]').setValue(true)
+    await wrapper.get('[data-testid="running-qc-batch-recheck"]').trigger('click')
+    await flushPromises()
+
+    const blockedNotice = wrapper.get('[data-testid="running-qc-recheck-blocked-notice"]')
+    expect(blockedNotice.text()).toContain('赵已出院')
+    expect(blockedNotice.text()).toContain('周冲突')
+    expect(wrapper.get('[data-testid="running-qc-recheck-confirm"]').text()).toContain('确认复查 1 份')
+
+    await wrapper.get('[data-testid="running-qc-recheck-confirm"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'POST',
+        url: '/api/v1/qc/running/jobs/manual',
+        data: expect.objectContaining({
+          source_id: 'independent_cdm',
+          record_refs: [{ institute_id: 'H1', patient_id: 'P-LONG', visit_id: 'V-LONG-45' }],
+        }),
+      }),
+    )
+
+    // 6. 单独点击已出院病历手动复查时完全拦截，确认按钮禁用
+    await wrapper.findAll('[data-testid="running-qc-row-recheck"]')[2]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="running-qc-recheck-confirm"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('evaluateManualRecheckEligibility 精确区分可复查、试评与自动拦截（OUT/CONFLICT/LEAVING）', () => {
+    const records = sampleRecords()
+    const leavingRecord: RunningRecordItem = {
+      ...records[0]!,
+      visit_id: 'V-LEAVING',
+      record_key: '["H1","P-L","V-LEAVING"]',
+      roster_status: 'LEAVING',
+    }
+    const result = evaluateManualRecheckEligibility([...records, leavingRecord])
+    expect(result.eligible.map((item) => item.visit_id)).toEqual(['V-LONG-45', 'V-HIGH-02'])
+    expect(result.blocked.map((entry) => entry.item.visit_id)).toEqual([
+      'V-OUT-03',
+      'V-CONF-04',
+      'V-LEAVING',
+    ])
+    expect(result.hasTrialCases).toBe(true)
+  })
+
+  it('QcRecordResultListView 在 running 模式下接入新工作台并 100% 复用结果详情与病历查看抽屉，final 模式零调用运行接口', async () => {
+    const runningWrapper = mount(QcRecordResultListView, {
+      attachTo: document.body,
+      props: { carePhase: 'inpatient' },
+      global: {
+        stubs: {
+          QCRecordResultComparisonDrawer: ResultDrawerStub,
+          CurrentMedicalRecordDrawer: MedicalDrawerStub,
+          QcRecordResultAnalysisPanel: true,
+          QcRecordReviewPreview: true,
+          AModal: ModalStub,
+          Modal: ModalStub,
+          ADrawer: DrawerStub,
+          Drawer: DrawerStub,
+        },
+      },
+    })
+    mountedWrappers.push(runningWrapper)
+    await flushPromises()
+
+    expect(runningWrapper.find('[data-testid="running-qc-overview-strip"]').exists()).toBe(true)
+    expect(runningWrapper.find('[data-testid="running-qc-workbench-section"]').exists()).toBe(true)
+
+    // 点击「查看结果」打开复用的 QCRecordResultComparisonDrawer
+    await runningWrapper.findAll('[data-testid="running-qc-open-result"]')[0]!.trigger('click')
+    await flushPromises()
+    const resultDrawer = runningWrapper.getComponent(ResultDrawerStub)
+    expect(resultDrawer.props('open')).toBe(true)
+    expect(resultDrawer.props('focus')).toMatchObject({
+      instituteId: 'H1',
+      patientId: 'P-LONG',
+      visitId: 'V-LONG-45',
+    })
+
+    // 点击「查看病历」打开复用的 CurrentMedicalRecordDrawer
+    await runningWrapper.findAll('[data-testid="running-qc-open-record"]')[0]!.trigger('click')
+    await flushPromises()
+    const medicalDrawer = runningWrapper.getComponent(MedicalDrawerStub)
+    expect(medicalDrawer.props('record')).toMatchObject({
+      instituteId: 'H1',
+      patientId: 'P-LONG',
+      visitId: 'V-LONG-45',
+    })
+
+    // 终末病历质控（discharged）完全不触发运行质控 API，DOM 保持原有终末视图
+    apiMocks.request.mockClear()
+    const finalWrapper = mount(QcRecordResultListView, {
+      attachTo: document.body,
+      props: { carePhase: 'discharged' },
+      global: {
+        stubs: {
+          QCRecordResultComparisonDrawer: ResultDrawerStub,
+          CurrentMedicalRecordDrawer: MedicalDrawerStub,
+          QcRecordResultAnalysisPanel: true,
+          QcRecordReviewPreview: true,
+        },
+      },
+    })
+    mountedWrappers.push(finalWrapper)
+    await flushPromises()
+    expect(finalWrapper.find('[data-testid="running-qc-overview-strip"]').exists()).toBe(false)
+    expect(finalWrapper.find('[data-testid="running-qc-workbench-section"]').exists()).toBe(false)
+    expect(apiMocks.request).not.toHaveBeenCalled()
+  })
+
+  it('doctor 角色可访问运行病历质控导航入口，且不扩大终末病历质控权限', async () => {
+    const { default: router } = await import('@/router')
+    const runningPerms = router.resolve('/workstation-v5/records/running').meta.permission as string[]
+    const finalPerms = router.resolve('/workstation-v5/records/final').meta.permission as string[]
+    expect(runningPerms).toContain('doctor')
+    expect(finalPerms).not.toContain('doctor')
+
+    const doctorNavKeys = filterVisibleNav(WORKSTATION_NAV, {
+      isDemoFeedbackAccount: false,
+      userRoles: ['doctor'],
+      resolvePermission: (to) => router.resolve(to).meta.permission as string[] | undefined,
+    }).flatMap((group) => group.items.map((item) => item.key))
+
+    expect(doctorNavKeys).toContain('records-running')
+    expect(doctorNavKeys).not.toContain('records-final')
+  })
+
+  it('running-qc-workbench.css 严格遵守 V7.1 Token 规范（零硬编码十六进制色值、零旧 --workstation-* 变量）', () => {
+    const cssPath = path.resolve(
+      process.cwd(),
+      'src/views/workstation-v4/styles/running-qc-workbench.css',
+    )
+    const css = fs.readFileSync(cssPath, 'utf-8')
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(css).not.toContain('--workstation-')
+    expect(css).toContain('var(--mq-')
+  })
+})

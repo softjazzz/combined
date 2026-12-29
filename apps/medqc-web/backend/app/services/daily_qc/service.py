@@ -7,8 +7,47 @@ from fastapi import HTTPException
 import sqlalchemy as sa
 from starlette.requests import Request
 
-from .contracts import PlanInput, date_window, utc_naive
+from .contracts import (
+    DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+    FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS,
+    PlanInput,
+    date_window,
+    effective_date_window,
+    evaluation_cutoff_datetime,
+    utc_naive,
+)
 from .store import ScheduleStore
+
+
+def _filter_running_rule_ids(rule_ids: list[str] | tuple[str, ...]) -> list[str]:
+    """运行质控自动剔除 E 组 6 条终末专属规则及 28 条暂停规则。"""
+    try:
+        from ..running_qc_rules import filter_running_executable_rule_ids
+
+        return list(filter_running_executable_rule_ids(rule_ids))
+    except Exception:
+        pass
+    from ..luxian_0609.phase_scope import partition_luxian_0609_rule_scope
+
+    cleaned = [
+        str(rid or "").strip().upper()
+        for rid in rule_ids
+        if str(rid or "").strip()
+        and str(rid or "").strip().upper() not in FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS
+    ]
+    if not cleaned:
+        return []
+    active, _paused = partition_luxian_0609_rule_scope(cleaned)
+    return list(active)
+
+
+def _running_excluded_terminal_rule_ids() -> frozenset[str]:
+    try:
+        from ..running_qc_rules import RUNNING_TERMINAL_ONLY_RULE_IDS
+
+        return frozenset(str(r).strip().upper() for r in RUNNING_TERMINAL_ONLY_RULE_IDS)
+    except Exception:
+        return FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS
 
 
 def default_store():
@@ -30,6 +69,27 @@ def require_manager(store, actor_id):
         return person
     except RectificationError as exc:
         raise HTTPException(exc.status, "管理账号不可用或权限不足") from exc
+
+
+def require_schedule_viewer(store, actor_id):
+    """允许持久管理员及 qc_manager 只读查看定时质控状态；医生及其他角色仍拒绝。"""
+    from ..defect_rectification_service import _person, RectificationError
+
+    try:
+        with store.sessions() as session:
+            person = _person(session, actor_id)
+        if not (person["roles"] & {"admin", "super_admin", "sync_admin", "qc_manager"}):
+            raise HTTPException(403, "仅管理员或质控主管可查看定时质控状态")
+        return person
+    except RectificationError as exc:
+        raise HTTPException(exc.status, "账号不可用或权限不足") from exc
+
+
+def can_view_all_schedule_owners(person) -> bool:
+    roles = set(person.get("roles") or [])
+    if bool(roles & {"super_admin", "sync_admin"}) and _scoped_institute(person) is None:
+        return True
+    return "qc_manager" in roles
 
 
 def _scoped_institute(person) -> str | None:
@@ -160,6 +220,10 @@ def validate_definition(store, actor_id, data: PlanInput):
         or set(data.rule_ids) & set(get_luxian_0609_acceptance_only_rule_ids())
     ):
         raise HTTPException(422, "规则选择不在正式可运行范围")
+    if data.scope == "running" and data.rule_set_key == "luxian_0609_qc_v1":
+        terminal_only = _running_excluded_terminal_rule_ids()
+        if data.rule_ids and (set(data.rule_ids) & terminal_only):
+            raise HTTPException(422, "运行病历质控计划不可包含终末专属规则（E组）")
     return selected
 
 
@@ -167,9 +231,13 @@ def project_plan(row):
     def iso(value):
         return value.replace(tzinfo=timezone.utc).isoformat() if value else None
 
+    definition = json.loads(row["definition_json"])
+    definition.setdefault("evaluation_cutoff_time", DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME)
+    definition.setdefault("trigger_mode", "scheduled")
     return {
         "id": row["id"],
-        **json.loads(row["definition_json"]),
+        **definition,
+        "run_time": definition.get("time_of_day"),
         "enabled": row["enabled"],
         "revision": row["revision"],
         "next_run_at": iso(row["next_due"]),
@@ -208,6 +276,26 @@ class BatchAdmission:
             ).scalar_one_or_none()
         return status or "missing"
 
+    def verify_running_source_availability(self, definition: dict) -> dict:
+        """执行运行质控批量调度前校验临床来源/同步覆盖可用性；不可用时抛 503 延迟恢复。"""
+        from ...database import clinical_connection
+
+        selection = clinical_connection.current_selection()
+        if isinstance(selection, dict) and selection.get("id"):
+            return {
+                "available": True,
+                "source_id": str(selection.get("id")),
+            }
+        if clinical_connection.configured():
+            try:
+                engine = clinical_connection.get_engine()
+                with engine.connect() as conn:
+                    conn.execute(sa.text("SELECT 1"))
+            except Exception as exc:
+                raise HTTPException(503, "运行质控临床数据源暂不可用，待恢复后重试") from exc
+            return {"available": True, "source_id": "independent_cdm"}
+        return {"available": True, "source_id": "legacy_pg"}
+
     async def submit(self, claimed, run):
         from ...routers.qc_sichuan import (
             admit_workspace_batch_job,
@@ -219,6 +307,7 @@ class BatchAdmission:
         from ..detached_task_runner import submit_detached_task
         from ..qc_dispatch.dispatcher import should_submit_detached_qc_task
         from ..product_activation import get_product_activation_service
+        from ..qc_rule_sets import get_sichuan_rule_set
 
         workspace = CustomQCWorkspaceService(readonly=True)
         existing = workspace.get_scheduled_batch_job(scheduled_run_id=run["id"])
@@ -250,10 +339,26 @@ class BatchAdmission:
         scoped_inst = _scoped_institute(person)
         if scoped_inst is not None and definition.get("institute_id") != scoped_inst:
             raise HTTPException(403, "计划机构超出管理员授权范围")
-        start, end = date_window(date.fromisoformat(run["local_date"]), definition)
+        is_running_scope = str(definition.get("scope") or "").strip().lower() == "running"
+        local_day = date.fromisoformat(run["local_date"])
+        source_check = None
+        if is_running_scope:
+            source_check = self.verify_running_source_availability(definition)
+        start, end = effective_date_window(local_day, definition)
+        effective_rule_ids = list(definition.get("rule_ids") or [])
+        if is_running_scope and definition.get("rule_set_key") == "luxian_0609_qc_v1":
+            if not effective_rule_ids:
+                rule_set = get_sichuan_rule_set(definition["rule_set_key"])
+                effective_rule_ids = list(rule_set.rule_ids) if rule_set else []
+            effective_rule_ids = _filter_running_rule_ids(effective_rule_ids)
+        running_as_of = (
+            evaluation_cutoff_datetime(local_day, definition).isoformat(timespec="seconds")
+            if is_running_scope
+            else None
+        )
         payload = SichuanWorkspaceBatchJobCreateRequest(
             rule_set_key=definition["rule_set_key"],
-            rule_ids=definition["rule_ids"] or None,
+            rule_ids=effective_rule_ids or None,
             scope=definition["scope"],
             department=definition["department"] or None,
             date_field=definition["date_field"],
@@ -269,20 +374,38 @@ class BatchAdmission:
                 "headers": [],
             }
         )
+        scheduled_origin = {
+            "run_id": run["id"],
+            "plan_id": claimed["id"],
+            "scheduled_for": run["scheduled_for"]
+            .replace(tzinfo=timezone.utc)
+            .isoformat(),
+            "institute_id": definition["institute_id"],
+            "max_records": definition["max_records"],
+            "trigger_mode": definition.get("trigger_mode") or "scheduled",
+        }
+        if is_running_scope:
+            scheduled_origin.update(
+                {
+                    "evaluation_cutoff_time": definition.get("evaluation_cutoff_time")
+                    or DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+                    "running_as_of": running_as_of,
+                    "qc_date": run["local_date"],
+                    "no_admission_date_window": True,
+                    "excluded_terminal_rule_ids": sorted(_running_excluded_terminal_rule_ids()),
+                    **(
+                        {"source_id": source_check["source_id"]}
+                        if isinstance(source_check, dict) and source_check.get("source_id")
+                        else {}
+                    ),
+                }
+            )
         result = await admit_workspace_batch_job(
             request,
             payload,
             {**person, "roles": list(person["roles"])},
             await get_qc_service(),
-            scheduled_origin={
-                "run_id": run["id"],
-                "plan_id": claimed["id"],
-                "scheduled_for": run["scheduled_for"]
-                .replace(tzinfo=timezone.utc)
-                .isoformat(),
-                "institute_id": definition["institute_id"],
-                "max_records": definition["max_records"],
-            },
+            scheduled_origin=scheduled_origin,
         )
         job_id = result["data"]["id"]
         if job_id != run["job_id"]:

@@ -2510,6 +2510,38 @@ def _visit_window_states(
     return ("present" if pre else "absent"), ("present" if post else "absent")
 
 
+_RUNNING_ANESTHESIA_ARCHIVE_GRACE_SECONDS = 24 * 3600
+
+
+def _running_anesthesia_archive_window_not_mature(
+    materials: Luxian0609EvidenceMaterialStore | None,
+) -> bool:
+    """仅在 running 场景且存在精确 horizon_datetime 时生效：刚结束手术未满归档窗不误报缺麻醉单。"""
+
+    if materials is None:
+        return False
+    try:
+        horizon_rows = tuple(materials.rows("evaluation_context.horizon"))
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, KeyError):
+        return False
+    if len(horizon_rows) != 1:
+        return False
+    horizon_row = horizon_rows[0]
+    if str(horizon_row.get("record_scene") or "").strip().lower() != "running":
+        return False
+    horizon = _visit_datetime(horizon_row.get("horizon_datetime"))
+    if horizon is None:
+        return False
+    end_times = _surgery_end_times(materials)
+    if not end_times:
+        return False
+    return all(
+        0 <= (horizon - end).total_seconds() < _RUNNING_ANESTHESIA_ARCHIVE_GRACE_SECONDS
+        or horizon < end
+        for end in end_times
+    )
+
+
 def _postanesthesia_window_mature(materials: Luxian0609EvidenceMaterialStore) -> bool | None:
     """评价截止时间是否已过所有手术结束后24小时；无法判断时返回 None。"""
 
@@ -3040,6 +3072,10 @@ def _typed_038_session_outcome(
         elif candidates or (begin is None and a_start is None):
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     missing = bool(required - covered)
+    if missing and _running_anesthesia_archive_window_not_mature(materials):
+        return _SurgeryDocumentOutcome(
+            rule_id, "not_applicable", "evaluation_window_not_mature", "program"
+        )
     if missing and material_review_active() and not source_coverage_proven(materials, "anesthesia_record"):
         return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     kind = "anesthesia_record_missing" if missing else "anesthesia_record_present"
@@ -3462,6 +3498,13 @@ def _typed_terminal_outcome(
         and anesthesia_method
         and not is_local
     ):
+        if _running_anesthesia_archive_window_not_mature(materials):
+            return _SurgeryDocumentOutcome(
+                rule_id,
+                "not_applicable",
+                "evaluation_window_not_mature",
+                "program",
+            )
         return _SurgeryDocumentOutcome(
             rule_id,
             "non_compliant",

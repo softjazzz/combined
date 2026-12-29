@@ -173,8 +173,13 @@ def _severity_active_date_intervals(
     rows: Sequence[Mapping[str, Any]],
     *,
     horizon_date: date | None,
+    horizon_time: datetime | None = None,
 ) -> tuple[tuple[date, date | None], ...] | None:
-    """按权威时间顺序配对病重/病危开始与解除事件，保留再次下达区间。"""
+    """按权威时间顺序配对病重/病危开始与解除事件，保留再次下达区间。
+
+    当 ``horizon_time`` 在 running 场景提供时，严格按精确时刻截断病重医嘱生效区间，
+    不让 ``horizon_time`` 之后的新开或停止事件进入当前评价。
+    """
 
     def local_datetime(value: Any) -> datetime | None:
         # 保留既有自然日口径的本地时钟；先按时分秒配对，再投影日期。带时区先换算为医院本地时间。
@@ -192,6 +197,11 @@ def _severity_active_date_intervals(
             return hospital_business_time(parsed) if parsed.tzinfo is not None else parsed
         return None
 
+    def _after_horizon(moment: datetime) -> bool:
+        if horizon_time is not None:
+            return moment > horizon_time
+        return horizon_date is not None and moment.date() > horizon_date
+
     events: list[tuple[datetime, int, int, str]] = []
     for index, row in enumerate(rows):
         if row.get("status_state") not in {None, "effective"}:
@@ -202,6 +212,8 @@ def _severity_active_date_intervals(
         )
         if event_time is None:
             return None
+        if _after_horizon(event_time):
+            continue
         events.append((event_time, 0 if event_kind == "start" else 1, index, event_kind))
         if event_kind == "start":
             raw_end = _severity_order_end_raw_value(row)
@@ -209,13 +221,14 @@ def _severity_active_date_intervals(
                 end_time = local_datetime(raw_end)
                 if end_time is None or end_time < event_time:
                     return None
-                events.append((end_time, 1, index, "own_end"))
+                if not _after_horizon(end_time):
+                    events.append((end_time, 1, index, "own_end"))
     # 不同医嘱行在同一权威时刻解除和重开时，无法证明先后；不能让
     # start/end 类型排序把重开静默丢弃。复用既有时间资料不足合同。
     # 同一 stopped 行自身的开始/结束则有明确生命周期关系，仍可配对。
     simultaneous: dict[datetime, tuple[set[int], set[int]]] = {}
     for event_time, _kind_order, index, event_kind in events:
-        if horizon_date is not None and event_time.date() > horizon_date:
+        if _after_horizon(event_time):
             continue
         starts, ends = simultaneous.setdefault(event_time, (set(), set()))
         (starts if event_kind == "start" else ends).add(index)
@@ -226,9 +239,9 @@ def _severity_active_date_intervals(
     active_orders: set[int] = set()
     intervals: list[tuple[date, date | None]] = []
     for event_time, _kind_order, index, event_kind in sorted(events):
-        event_date = event_time.date()
-        if horizon_date is not None and event_date > horizon_date:
+        if _after_horizon(event_time):
             continue
+        event_date = event_time.date()
         if event_kind == "start":
             if active_start is None:
                 active_start = event_date
@@ -242,7 +255,7 @@ def _severity_active_date_intervals(
             intervals.append((active_start, event_date))
             active_start = None
     if active_start is not None:
-        intervals.append((active_start, horizon_date))
+        intervals.append((active_start, horizon_time.date() if horizon_time is not None else horizon_date))
     return tuple(intervals)
 
 
@@ -577,6 +590,7 @@ def _rule_008_009_decision(
     horizon_date: date | None = None
     horizon_time: datetime | None = None
     horizon_basis = ""
+    horizon_record_scene = ""
     if horizon_observation.query_state.value == "available":
         try:
             horizon_rows = tuple(materials.rows(EVALUATION_HORIZON_SOURCE_KEY))
@@ -599,11 +613,16 @@ def _rule_008_009_decision(
                 confidence=None,
             )
         horizon_date = natural_date(horizon_rows[0].get("horizon_date"))
-        if rule_id == "LX0609-02-01-05" or material_review_active():
+        horizon_record_scene = str(horizon_rows[0].get("record_scene") or "").strip().lower()
+        is_running_horizon = horizon_record_scene == "running"
+        if rule_id == "LX0609-02-01-05" or material_review_active() or is_running_horizon:
             horizon_time = parse_authoritative_datetime(horizon_rows[0].get("horizon_datetime"))
             horizon_basis = horizon_rows[0].get("basis")
         if horizon_date is None or (
-            not material_review_active() and rule_id == "LX0609-02-01-04" and horizon_date < anchor_date
+            not material_review_active()
+            and not is_running_horizon
+            and rule_id == "LX0609-02-01-04"
+            and horizon_date < anchor_date
         ):
             return decision(
                 applicability=ApplicabilityState.ERROR,
@@ -642,8 +661,9 @@ def _rule_008_009_decision(
             confidence=None,
         )
 
+    is_running_precise = horizon_record_scene == "running" and horizon_time is not None
     starts_after_horizon = horizon_date is not None and horizon_date < anchor_date
-    if material_review_active() and rule_id == "LX0609-02-01-04":
+    if (material_review_active() or is_running_precise) and rule_id == "LX0609-02-01-04":
         # 只有全部有效开始医嘱晚于截止时刻，才可确认本次尚未进入病重记录窗口。
         if starts_after_horizon or (horizon_time is not None and all(
             (start := parse_authoritative_datetime(
@@ -668,7 +688,11 @@ def _rule_008_009_decision(
         active_intervals = (None if critical_intervals is None else
                             _critical_interval_dates(critical_intervals, horizon_date))
     else:
-        active_intervals = _severity_active_date_intervals(target_rows, horizon_date=horizon_date)
+        active_intervals = _severity_active_date_intervals(
+            target_rows,
+            horizon_date=horizon_date,
+            horizon_time=horizon_time if is_running_precise else None,
+        )
     if active_intervals is None:
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
@@ -803,7 +827,7 @@ def _rule_008_009_decision(
                 )
             if time_res.is_submit_fallback:
                 has_submit_only_course_time = True
-            if rule_id == "LX0609-02-01-05" or (material_review_active() and horizon_time is not None):
+            if rule_id == "LX0609-02-01-05" or ((material_review_active() or is_running_precise) and horizon_time is not None):
                 clock = resolved_clock or parse_authoritative_datetime(authoritative_document_time_value(row))
                 if clock is None and course_row_has_material(row):
                     if document_ref:
@@ -901,6 +925,29 @@ def _rule_008_009_decision(
                 refs=refs,
                 confidence=None,
             )
+        if is_running_precise and not interval_exceeded and not ordered_dates and horizon_time is not None:
+            # running 场景尚无病程且自病重起点距精确 horizon_datetime 不满 2 天时，归为 S06 未到期而非提前判合规。
+            earliest_start_times = [
+                start_dt
+                for row in relevant_orders
+                if (
+                    start_dt := parse_authoritative_datetime(
+                        row.get("planned_start_datetime") or row.get("prescribed_datetime")
+                    )
+                )
+                is not None
+                and start_dt <= horizon_time
+            ]
+            if earliest_start_times and (horizon_time - min(earliest_start_times)) < timedelta(days=_RULE_008_MAX_GAP_DAYS):
+                return decision(
+                    applicability=ApplicabilityState.NOT_APPLICABLE,
+                    evidence_state=EvidenceState.SUFFICIENT,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="evaluation_window_not_mature",
+                    refs=refs,
+                    confidence=1.0,
+                    affirmative_applicability=True,
+                )
         # 记录日期只是展示明细，判定依据是区间与间隔；长期病重超出展示上限时整列省略，
         # 不截取部分日期冒充完整记录，也不因展示容量把已裁决结论改成技术失败。
         recorded_dates_fact = (

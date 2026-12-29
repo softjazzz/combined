@@ -305,6 +305,206 @@ def _parse_authoritative_datetime(
     )
 
 
+_RUNNING_CUTOFF_TIMESTAMP_FIELDS = (
+    "record_time",
+    "record_datetime",
+    "submit_time",
+    "submit_datetime",
+    "report_time",
+    "report_datetime",
+    "review_datetime",
+    "prescribed_datetime",
+    "planned_start_datetime",
+    "start_time",
+    "order_time",
+    "surgery_begin_time",
+    "surgery_begin_datetime",
+    "surgery_end_time",
+    "surgery_end_datetime",
+    "anesthesia_begin_datetime",
+    "anesthesia_end_datetime",
+    "last_modified_datetime",
+    "update_time",
+    "diagnosis_datetime",
+    "diagnosis_time",
+    "diagnosis_uptime",
+    "disposition_time",
+    "first_disposition_time",
+    "change_datetime",
+    "handoff_datetime",
+    "handoff_time",
+    "handover_time",
+    "request_time",
+    "request_datetime",
+    "consultation_time",
+    "sample_datetime",
+    "received_datetime",
+    "test_datetime",
+    "specimen_received_time",
+    "at",
+    "seen",
+    "modified_at",
+)
+_RUNNING_FUTURE_STOP_FIELDS = (
+    "stop_datetime",
+    "order_stop_datetime",
+    "stop_time",
+    "end_datetime",
+    "order_end_time",
+    "planned_end_datetime",
+    "canceled_datetime",
+)
+_RUNNING_REGISTRATION_FUTURE_DISCHARGE_FIELDS = (
+    "discharge_datetime",
+    "discharge_time",
+    "discharge_date",
+    "death_datetime",
+    "death_time",
+)
+
+
+def _resolve_running_cutoff_datetime(
+    evaluation_horizon_snapshot: Mapping[str, Any] | None,
+) -> datetime | None:
+    """仅在 running 场景且携带精确 running_as_of 时返回医院本地截断时刻。"""
+
+    if not isinstance(evaluation_horizon_snapshot, Mapping):
+        return None
+    if str(evaluation_horizon_snapshot.get("record_scene") or "").strip().lower() != "running":
+        return None
+    raw_cutoff = evaluation_horizon_snapshot.get("running_as_of")
+    if not isinstance(raw_cutoff, str) or not raw_cutoff.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_cutoff.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    local_cutoff = hospital_business_time(parsed)
+    raw_horizon = str(evaluation_horizon_snapshot.get("evaluation_horizon") or "").strip()
+    if raw_horizon:
+        try:
+            if date.fromisoformat(raw_horizon) != local_cutoff.date():
+                return None
+        except ValueError:
+            return None
+    return local_cutoff
+
+
+def _value_after_running_cutoff(value: Any, cutoff: datetime) -> bool:
+    if value is None or value == "":
+        return False
+    if isinstance(value, datetime):
+        parsed = hospital_business_time(value) if value.tzinfo is not None else value
+        return parsed > cutoff
+    if isinstance(value, date):
+        return value > cutoff.date()
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    normalized = text.replace("Z", "+00:00")
+    if ":" in normalized or "T" in normalized or " " in normalized:
+        try:
+            parsed_dt = datetime.fromisoformat(normalized)
+        except ValueError:
+            return False
+        local_dt = hospital_business_time(parsed_dt) if parsed_dt.tzinfo is not None else parsed_dt
+        return local_dt > cutoff
+    try:
+        parsed_day = date.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return parsed_day > cutoff.date()
+
+
+def _filter_rows_for_running_cutoff(
+    *,
+    source_key: str,
+    rows: tuple[Mapping[str, Any], ...],
+    cutoff: datetime,
+) -> tuple[Mapping[str, Any], ...]:
+    """running 场景统一未来信息隔离：禁止未来出院、后补文书、未来报告与未来修订进入历史评价。"""
+
+    filtered: list[Mapping[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if source_key == "inpat_registration":
+            if any(
+                _value_after_running_cutoff(row.get(field), cutoff)
+                for field in ("admission_datetime", "admission_time", "at", "seen")
+            ):
+                continue
+            has_future_discharge = any(
+                _value_after_running_cutoff(row.get(field), cutoff)
+                for field in _RUNNING_REGISTRATION_FUTURE_DISCHARGE_FIELDS
+            )
+            if has_future_discharge:
+                sanitized = dict(row)
+                for field in _RUNNING_REGISTRATION_FUTURE_DISCHARGE_FIELDS:
+                    if _value_after_running_cutoff(sanitized.get(field), cutoff):
+                        sanitized[field] = None
+                filtered.append(sanitized)
+            else:
+                filtered.append(row)
+            continue
+        if source_key == CURRENT_VISIT_DISCHARGE_HORIZON_SOURCE_KEY:
+            if any(
+                _value_after_running_cutoff(row.get(field), cutoff)
+                for field in ("discharge_datetime", "discharge_time", "discharge_date", "at", "seen")
+            ):
+                continue
+            filtered.append(row)
+            continue
+        if source_key == "discharge_record":
+            # 未来出院记录与修改记录绝不能进入历史运行评价。
+            if any(
+                _value_after_running_cutoff(row.get(field), cutoff)
+                for field in (
+                    "discharge_datetime",
+                    "discharge_time",
+                    "discharge_date",
+                    *_RUNNING_CUTOFF_TIMESTAMP_FIELDS,
+                )
+            ):
+                continue
+            filtered.append(row)
+            continue
+        if any(
+            _value_after_running_cutoff(row.get(field), cutoff)
+            for field in _RUNNING_CUTOFF_TIMESTAMP_FIELDS
+        ):
+            continue
+        # 医嘱在 cutoff 后才停止/撤销时，截至 cutoff 时刻仍处于生效态，剥离未来停止/撤销字段。
+        if source_key in {
+            "inpat_nondrug_order",
+            "inpat_drug_order",
+            "inpat_nondrug_order.severity_order",
+            "inpat_nondrug_order.exam_lab_order",
+        } and any(
+            _value_after_running_cutoff(row.get(field), cutoff)
+            for field in _RUNNING_FUTURE_STOP_FIELDS
+        ):
+            sanitized = dict(row)
+            cleared_stop = False
+            for field in _RUNNING_FUTURE_STOP_FIELDS:
+                if _value_after_running_cutoff(sanitized.get(field), cutoff):
+                    sanitized[field] = None
+                    cleared_stop = True
+            if cleared_stop:
+                if sanitized.get("lifecycle_state") == "stopped":
+                    sanitized["lifecycle_state"] = "active"
+                if str(sanitized.get("order_status") or "").strip() in {"停止", "已停止"}:
+                    sanitized["order_status"] = "执行中"
+            filtered.append(sanitized)
+            continue
+        filtered.append(row)
+    return tuple(filtered)
+
+
 def _parse_discharge_date(value: Any) -> date | None:
     return _parse_authoritative_date(value, field_name="discharge_datetime")
 
@@ -338,6 +538,12 @@ def build_luxian_0609_evidence_read_session(
     )
     if not selected_rule_ids:
         raise ValueError("selected_rule_ids must not be empty")
+    is_running_snapshot = (
+        isinstance(evaluation_horizon_snapshot, Mapping)
+        and str(evaluation_horizon_snapshot.get("record_scene") or "").strip().lower()
+        == "running"
+    )
+    running_cutoff_dt = _resolve_running_cutoff_datetime(evaluation_horizon_snapshot)
     needs_evaluation_horizon = bool(
         {
             "LX0609-01-01-01",
@@ -381,6 +587,12 @@ def build_luxian_0609_evidence_read_session(
             # 06-01-01/06-03-02 区分出院终末与在院运行中的未到时限。
             "LX0609-06-01-01",
             "LX0609-06-03-02",
+            # 运行场景为 04-04-03 / 04-05-03 透出 evaluation_context.horizon，避免刚结束手术未归档误报。
+            *(
+                ("LX0609-04-04-03", "LX0609-04-05-03")
+                if is_running_snapshot
+                else ()
+            ),
         }.intersection(selected_rule_ids)
     )
     has_frozen_horizon = needs_evaluation_horizon and evaluation_horizon_snapshot is not None
@@ -580,6 +792,24 @@ def build_luxian_0609_evidence_read_session(
         # reader 之外的契约或组装错误必须显式失败，不能伪装成数据库查询 ERROR。
         if not isinstance(result, SnapshotSourceRows) or result.source_key != source_key:
             raise TypeError("invalid snapshot row reader result")
+        if (
+            running_cutoff_dt is not None
+            and entry.access_mode is SourceAccessMode.BOUNDED_SOURCE_V1
+            and result.rows
+        ):
+            cutoff_filtered_rows = _filter_rows_for_running_cutoff(
+                source_key=source_key,
+                rows=result.rows,
+                cutoff=running_cutoff_dt,
+            )
+            if cutoff_filtered_rows != result.rows:
+                result = SnapshotSourceRows.create(
+                    source_key=result.source_key,
+                    rows=cutoff_filtered_rows,
+                    truncated=result.truncated,
+                    limit_rows=result.limit_rows,
+                    material_scope=result.material_scope,
+                )
         if entry.access_mode is SourceAccessMode.CONTROLLED_FACT_V1:
             if result.truncated or len(result.rows) > 1:
                 raise ValueError("controlled fact result must be exact")

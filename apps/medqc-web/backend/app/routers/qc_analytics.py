@@ -454,6 +454,7 @@ async def get_department_defect_summary(
     institute_id: Optional[str] = Query(default=None, max_length=128),
     department: Optional[str] = Query(default=None, max_length=128),
     rule_set_key: Optional[str] = Query(default=None, max_length=128),
+    scene: str = Query(default="final", pattern="^(final|running)$"),
     days: Optional[int] = Query(default=None, ge=1, le=3650),
     current_user: Dict[str, Any] = Depends(
         require_roles("admin", "qc_manager", "qc_staff")
@@ -485,12 +486,13 @@ async def get_department_defect_summary(
     def _run():
         with _session_factory()() as session:
             if not is_evaluation_items_table_ready(session):
-                return {"groups": [], "total_groups": 0, "source": "unmigrated"}
+                return {"groups": [], "total_groups": 0, "source": "unmigrated", "scene": scene}
             groups = query_department_defect_summary(
                 session,
                 institute_id=effective_inst,
                 department=effective_dept,
                 rule_set_key=rule_set_key,
+                scene=scene,
                 since=since_dt,
             )
             if demo_restricted:
@@ -504,6 +506,7 @@ async def get_department_defect_summary(
                 ]
             return {
                 "source": "qc_evaluation_items",
+                "scene": scene,
                 "institute_id": effective_inst,
                 "department": effective_dept,
                 "rule_set_key": rule_set_key,

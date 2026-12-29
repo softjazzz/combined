@@ -1326,13 +1326,29 @@ class WorkstationAggregationService:
         finished_at_is_tz = bool(getattr(getattr(finished_at_col, "type", None), "timezone", False))
         completed_from_utc = _bound_to_utc(completed_from) if completed_from is not None else None
         completed_to_utc = _upper_bound_to_utc(completed_to) if completed_to is not None else None
-        jobs_query = select(
+        jobs_select_cols = [
             batch_job_table.c.id,
             status_col,
             finished_at_col,
             batch_job_table.c.filters_json,
             batch_job_table.c.record_ids_json,
-        ).where(
+        ]
+        try:
+            from sqlalchemy import inspect as _sa_inspect
+
+            _conn = session.connection() if hasattr(session, "connection") else session.get_bind()
+            _phys_cols = (
+                {str(c["name"]) for c in _sa_inspect(_conn).get_columns(batch_job_table.name, schema=batch_job_table.schema)}
+                if _conn is not None and _sa_inspect(_conn).has_table(batch_job_table.name, schema=batch_job_table.schema)
+                else set(batch_job_table.c.keys())
+            )
+        except Exception:
+            _phys_cols = set(batch_job_table.c.keys())
+        if "scope" in batch_job_table.c and "scope" in _phys_cols:
+            jobs_select_cols.append(batch_job_table.c.scope)
+        if "scene" in batch_job_table.c and "scene" in _phys_cols:
+            jobs_select_cols.append(batch_job_table.c.scene)
+        jobs_query = select(*jobs_select_cols).where(
             and_(
                 status_col.in_(
                     ("completed", "failed", "running", "queued", "canceled")
@@ -1372,6 +1388,12 @@ class WorkstationAggregationService:
             filters = _json_loads_if_needed(row.get("filters_json"))
             source = filters if isinstance(filters, Mapping) else {}
             if not current_job_id:
+                continue
+            # 终末分析严格隔离运行病历质控任务，防止运行任务结果混入终末统计/扣分。
+            row_scope = _safe_text(row.get("scope")).strip().lower()
+            row_scene = _safe_text(row.get("scene")).strip().lower()
+            filter_scope = _safe_text(source.get("query_scope") or source.get("scope")).strip().lower()
+            if row_scope == "running" or row_scene == "running" or filter_scope == "running":
                 continue
             if job_status == "completed" and (
                 finished_at is None
@@ -3319,14 +3341,16 @@ class WorkstationAggregationService:
         record_refs: List[Dict[str, str]],
         *,
         precomputed_watermark: Optional[tuple[Any, ...]] = None,
+        scene: str = "final",
     ) -> Dict[tuple[str, str, str], Dict[str, Any]]:
-        """复用正式摘要入口，包含最新部分失败轮的已校验结果。"""
+        """复用正式摘要入口，包含最新部分失败轮的已校验结果；默认严格隔离为终末场景。"""
 
         svc = self._get_readonly_custom_qc_workspace_service()
         kwargs: Dict[str, Any] = {
             "record_refs": record_refs,
             "session_factory": self._session_factory,
             "include_latest_partial": True,
+            "scene": scene,
         }
         if precomputed_watermark is not None:
             kwargs["precomputed_watermark"] = precomputed_watermark
@@ -3334,7 +3358,11 @@ class WorkstationAggregationService:
             return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
         except TypeError:
             kwargs.pop("precomputed_watermark", None)
-            return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
+            try:
+                return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
+            except TypeError:
+                kwargs.pop("scene", None)
+                return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
 
     def get_home_hotspots(
         self,

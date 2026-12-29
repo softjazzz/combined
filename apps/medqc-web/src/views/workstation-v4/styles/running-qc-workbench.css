@@ -1,0 +1,903 @@
+/*
+ * 运行病历质控 V7.1 工作台样式
+ * 严格遵循 WorkstationV4-医疗浅色-DESIGN.md (v7.1) 与 tokens-v2.css：
+ * - 仅引用 --mq-* 变量，零硬编码色值、零旧版自定义主题变量、零紫色/深色大背景/面板悬浮位移
+ * - 完整适配 1280×720、1366×768、1440×900、1920×1080 及 125% / 150% 缩放（有效宽度 1024px–1440px）
+ */
+
+/* ---------- 顶部概览卡片 ---------- */
+.running-qc-overview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-4);
+  padding: var(--mq-space-5) var(--mq-space-6);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.running-qc-overview__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--mq-space-3) var(--mq-space-4);
+  min-width: 0;
+}
+
+.running-qc-overview__title-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-1);
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.running-qc-overview__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-overview__title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-16);
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.running-qc-overview__meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2) var(--mq-space-4);
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+}
+
+.running-qc-overview__meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mq-space-1);
+  white-space: nowrap;
+}
+
+.running-qc-overview__meta-item strong {
+  color: var(--mq-text-secondary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.running-qc-overview__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  flex-shrink: 0;
+}
+
+.running-qc-overview__action-btn {
+  height: var(--mq-control-height);
+  padding: 0 var(--mq-space-4);
+  font-size: var(--mq-font-13);
+}
+
+/* 6 项核心指标网格 */
+.running-qc-overview__metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+  gap: var(--mq-space-3);
+  min-width: 0;
+}
+
+.running-qc-metric-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  min-width: 0;
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border: 1px solid var(--mq-glass-border);
+  border-radius: var(--mq-workbench-radius-card);
+  background: var(--mq-workbench-glass-bg);
+  box-shadow: var(--mq-shadow-sm);
+  box-sizing: border-box;
+}
+
+.running-qc-metric-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  min-width: 0;
+}
+
+.running-qc-metric-card__label {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.running-qc-metric-card__value-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--mq-space-1);
+}
+
+.running-qc-metric-card__value {
+  color: var(--mq-text-primary);
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-28);
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.running-qc-metric-card__unit {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.running-qc-metric-card--danger .running-qc-metric-card__value {
+  color: var(--mq-danger-text);
+}
+
+.running-qc-metric-card--warning .running-qc-metric-card__value {
+  color: var(--mq-warning-text);
+}
+
+.running-qc-metric-card--success .running-qc-metric-card__value {
+  color: var(--mq-success-text);
+}
+
+.running-qc-metric-card--info .running-qc-metric-card__value {
+  color: var(--mq-info-text);
+}
+
+.running-qc-metric-card--neutral .running-qc-metric-card__value {
+  color: var(--mq-text-primary);
+}
+
+/* 试评隔离与数据异常提示条 */
+.running-qc-overview__banners {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-2) var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  font-size: var(--mq-font-12);
+  line-height: 1.55;
+}
+
+.running-qc-banner--info {
+  border: 1px solid var(--mq-info-border);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.running-qc-banner--warning {
+  border: 1px solid var(--mq-warning-border);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.running-qc-banner--danger {
+  border: 1px solid var(--mq-danger-border);
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+}
+
+.running-qc-banner__badge {
+  flex-shrink: 0;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.running-qc-banner__body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* ---------- 工作台主体（筛选 + 列表） ---------- */
+.running-qc-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-4);
+  min-width: 0;
+}
+
+.running-qc-filter-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-4) var(--mq-space-5);
+  min-width: 0;
+}
+
+.running-qc-filter-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--mq-space-3);
+  min-width: 0;
+}
+
+.running-qc-filter-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-1);
+  min-width: 0;
+  flex: 0 1 164px;
+}
+
+.running-qc-filter-item--keyword {
+  flex: 1 1 210px;
+  min-width: 180px;
+}
+
+.running-qc-filter-item--rule {
+  flex: 1 1 200px;
+  min-width: 170px;
+}
+
+.running-qc-filter-item--date {
+  flex: 0 1 156px;
+}
+
+.running-qc-filter-item--narrow {
+  flex: 0 1 142px;
+}
+
+.running-qc-filter-label {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.running-qc-filter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.running-qc-advanced-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border-top: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+}
+
+.running-qc-advanced-filters__note {
+  flex: 1 1 240px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+  align-self: center;
+}
+
+.running-qc-los-inputs {
+  display: flex;
+  align-items: center;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-los-input {
+  width: 76px;
+}
+
+/* 列表卡片 */
+.running-qc-list-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--mq-space-4) var(--mq-space-5);
+  gap: var(--mq-space-3);
+}
+
+.running-qc-list-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2) var(--mq-space-4);
+}
+
+.running-qc-list-head__left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2) var(--mq-space-3);
+  min-width: 0;
+}
+
+.running-qc-list-head__title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-16);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.running-qc-list-head__count {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.running-qc-list-head__right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-selection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-1) var(--mq-space-3);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.running-qc-link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mq-brand-600);
+  font: inherit;
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.running-qc-link-btn:hover:not(:disabled) {
+  color: var(--mq-brand-700);
+  text-decoration: underline;
+}
+
+.running-qc-link-btn:disabled {
+  color: var(--mq-text-disabled);
+  cursor: not-allowed;
+}
+
+/* 表格容器与高可读性列宽预算 */
+.running-qc-table-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-workbench-radius-card);
+  background: var(--mq-bg-surface);
+}
+
+.running-qc-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-primary);
+}
+
+.running-qc-table thead th {
+  padding: var(--mq-space-3) var(--mq-space-3);
+  background: var(--mq-table-header-bg);
+  border-bottom: 1px solid var(--mq-border);
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.running-qc-table tbody td {
+  padding: var(--mq-space-3) var(--mq-space-3);
+  border-bottom: 1px solid var(--mq-border);
+  vertical-align: top;
+}
+
+.running-qc-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.running-qc-table tbody tr:hover td {
+  background: var(--mq-table-row-hover-bg);
+}
+
+.running-qc-col-check {
+  width: 38px;
+  text-align: center;
+}
+
+.running-qc-col-patient {
+  min-width: 210px;
+}
+
+.running-qc-col-dept {
+  min-width: 156px;
+}
+
+.running-qc-col-issues {
+  min-width: 196px;
+}
+
+.running-qc-col-time {
+  width: 138px;
+  white-space: nowrap;
+}
+
+.running-qc-col-actions {
+  width: 216px;
+}
+
+.running-qc-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-1);
+  min-width: 0;
+}
+
+.running-qc-patient-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-patient-name {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.running-qc-patient-demographics {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  white-space: nowrap;
+}
+
+.running-qc-patient-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+}
+
+.running-qc-bed-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--mq-space-2);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-muted);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.running-qc-bed-tag--unsynced {
+  color: var(--mq-text-tertiary);
+  font-weight: 500;
+}
+
+.running-qc-dept-name {
+  color: var(--mq-text-primary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.running-qc-dept-sub {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.running-qc-issue-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-1) var(--mq-space-2);
+}
+
+.running-qc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mq-space-1);
+  padding: 2px var(--mq-space-2);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-neutral-bg);
+  color: var(--mq-neutral-text);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.running-qc-pill--danger {
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+}
+
+.running-qc-pill--warning {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.running-qc-pill--success {
+  background: var(--mq-success-bg);
+  color: var(--mq-success-text);
+}
+
+.running-qc-pill--info {
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.running-qc-time-primary {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.running-qc-time-sub {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.running-qc-row-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, max-content));
+  gap: var(--mq-space-1) var(--mq-space-2);
+  justify-content: start;
+}
+
+.running-qc-row-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 var(--mq-space-3);
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font: inherit;
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.running-qc-row-btn:hover:not(:disabled) {
+  border-color: var(--mq-brand-400);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700);
+}
+
+.running-qc-row-btn--primary {
+  border-color: var(--mq-info-border);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700);
+}
+
+.running-qc-row-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.running-qc-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: var(--mq-space-2);
+}
+
+/* ---------- 弹窗内容（<a-modal wrap-class-name="mq-modal">） ---------- */
+.running-qc-modal-head {
+  display: flex;
+  align-items: center;
+  gap: var(--mq-space-3);
+  margin-bottom: var(--mq-space-4);
+}
+
+.running-qc-modal-head__copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-1);
+  min-width: 0;
+}
+
+.running-qc-modal-head__title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-20);
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.running-qc-modal-head__desc {
+  margin: 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
+}
+
+.running-qc-modal-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-4);
+  margin-bottom: var(--mq-space-4);
+}
+
+.running-qc-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--mq-space-4);
+}
+
+.running-qc-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-4);
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  border: 1px solid var(--mq-border);
+}
+
+.running-qc-modal-footer {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--mq-space-3);
+  margin-top: var(--mq-space-5);
+}
+
+/* 55条规则适配说明弹窗 */
+.running-qc-matrix-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mq-space-2);
+  margin-bottom: var(--mq-space-3);
+}
+
+.running-qc-matrix-table-wrap {
+  max-height: 440px;
+  overflow: auto;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+}
+
+/* ---------- 跨日整改追踪抽屉 ---------- */
+.running-qc-tracking {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-4);
+}
+
+.running-qc-tracking__summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3);
+}
+
+.running-qc-tracking__stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-1);
+  padding: var(--mq-space-2) var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  border: 1px solid var(--mq-border);
+}
+
+.running-qc-tracking__stat-label {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.running-qc-tracking__stat-value {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-20);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.running-qc-tracking__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+}
+
+.running-qc-track-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-4);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-workbench-radius-card);
+  background: var(--mq-bg-surface);
+}
+
+.running-qc-track-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-track-card__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  font-weight: 700;
+}
+
+.running-qc-track-card__summary {
+  margin: 0;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+  line-height: 1.6;
+}
+
+.running-qc-track-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mq-space-2) var(--mq-space-4);
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.running-qc-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+}
+
+.running-qc-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  font-size: var(--mq-font-12);
+}
+
+.running-qc-blocked-list {
+  margin: var(--mq-space-2) 0 0;
+  padding-left: var(--mq-space-4);
+  color: var(--mq-danger-text);
+  font-size: var(--mq-font-12);
+  line-height: 1.6;
+}
+
+/* ---------- 响应式断点（1440 / 1366 / 1280 / 150%缩放≈1024-1208有效宽度） ---------- */
+@media (max-width: 1440px) {
+  .running-qc-overview {
+    padding: var(--mq-space-4) var(--mq-space-5);
+  }
+
+  .running-qc-overview__metrics {
+    grid-template-columns: repeat(auto-fit, minmax(144px, 1fr));
+  }
+
+  .running-qc-col-patient {
+    min-width: 196px;
+  }
+
+  .running-qc-col-dept {
+    min-width: 142px;
+  }
+
+  .running-qc-col-issues {
+    min-width: 178px;
+  }
+
+  .running-qc-col-actions {
+    width: 198px;
+  }
+}
+
+@media (max-width: 1280px) {
+  .running-qc-overview {
+    padding: var(--mq-space-4);
+  }
+
+  .running-qc-filter-card,
+  .running-qc-list-card {
+    padding: var(--mq-space-3) var(--mq-space-4);
+  }
+
+  .running-qc-overview__metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .running-qc-metric-card__value {
+    font-size: var(--mq-font-24);
+  }
+
+  .running-qc-table thead th,
+  .running-qc-table tbody td {
+    padding: var(--mq-space-2) var(--mq-space-2);
+  }
+
+  .running-qc-col-patient {
+    min-width: 176px;
+  }
+
+  .running-qc-col-dept {
+    min-width: 132px;
+  }
+
+  .running-qc-col-issues {
+    min-width: 164px;
+  }
+
+  .running-qc-col-time {
+    width: 126px;
+  }
+
+  .running-qc-col-actions {
+    width: 184px;
+  }
+
+  .running-qc-row-btn {
+    padding: 0 var(--mq-space-2);
+  }
+}
+
+@media (max-width: 1080px) {
+  .running-qc-overview__metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .running-qc-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

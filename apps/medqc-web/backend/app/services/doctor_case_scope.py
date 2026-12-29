@@ -616,8 +616,23 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
             }
         )
     )
+    is_running_qc_read = request.method == "GET" and (
+        path in {
+            "/api/v1/qc/running/overview",
+            "/api/v1/qc/running/records",
+            "/api/v1/qc/running/rules-matrix",
+        }
+        or (
+            path.startswith("/api/v1/qc/running/records/")
+            and path.endswith("/tracking")
+        )
+    )
+    is_running_qc_manual_write = (
+        request.method == "POST" and path == "/api/v1/qc/running/jobs/manual"
+    )
+    is_running_qc_request = is_running_qc_read or is_running_qc_manual_write
     if user_roles & _MANAGEMENT_ROLES:
-        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result / remediation-copy / patient-panorama / ward-assistant 仍须按本科室核验。
+        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result / remediation-copy / patient-panorama / ward-assistant / running-qc 仍须按本科室核验。
         if (
             is_latest_result_read
             or (
@@ -629,22 +644,23 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                     or is_patient_panorama_batch_signals
                     or is_discharge_request
                     or is_ward_assistant_request
+                    or is_running_qc_request
                 )
             )
         ) and not (
             user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES
         ):
             if (
-                is_ward_assistant_write
+                (is_ward_assistant_write or is_running_qc_manual_write)
                 and "dept_director" not in user_roles
                 and "doctor" not in user_roles
             ):
                 raise HTTPException(
                     403,
-                    "科室质控员仅可只读查看本科室信息，无权执行管床助手个人写入操作",
+                    "科室质控员仅可只读查看本科室信息，无权执行个人写入或手动运行质控操作",
                 )
             if (
-                is_ward_assistant_write
+                (is_ward_assistant_write or is_running_qc_manual_write)
                 and "dept_director" not in user_roles
                 and "doctor" in user_roles
             ):
@@ -680,6 +696,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                 or is_patient_panorama_batch_signals
                 or is_discharge_request
                 or is_ward_assistant_request
+                or is_running_qc_request
             )
         ):
             # qc_staff + doctor 兼任访问临床全景/在院信号/出院记录/管床助手时，仍须按医生个人病历范围核验，不得借 qc_staff 越权。
@@ -733,14 +750,14 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         None if is_dept_readonly else _match_doctor_batch_job_read_id(path, request.method)
     )
     if (
-        is_ward_assistant_write
+        (is_ward_assistant_write or is_running_qc_manual_write)
         and is_dept_readonly
         and "dept_director" not in user_roles
         and "doctor" not in user_roles
     ):
         raise HTTPException(
             403,
-            "科室质控员仅可只读查看本科室信息，无权执行管床助手个人写入操作",
+            "科室质控员仅可只读查看本科室信息，无权执行个人写入或手动运行质控操作",
         )
 
     is_eligible_path = (
@@ -757,6 +774,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_patient_panorama_batch_signals
         or is_discharge_request
         or is_ward_assistant_request
+        or is_running_qc_request
         or doctor_batch_job_id is not None
     )
     if not is_eligible_path:
@@ -765,7 +783,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         raise HTTPException(403, "当前入口未开放医生个人病历范围，请从病历池或本人待办进入")
 
     if (
-        is_ward_assistant_write
+        (is_ward_assistant_write or is_running_qc_manual_write)
         and is_dept_readonly
         and "dept_director" not in user_roles
         and "doctor" in user_roles
@@ -793,6 +811,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_patient_panorama_batch_signals
         or is_discharge_request
         or is_ward_assistant_request
+        or is_running_qc_request
     ):
         # 逐病历三坐标或批量 SQL 范围由路由层在任何数据读写前立即校验。
         return

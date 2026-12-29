@@ -64,7 +64,18 @@
       </div>
     </section>
 
+    <RunningQcOverviewStrip
+      v-if="runningWorkspaceActive"
+      :overview="runningOverview"
+      :loading="runningOverviewLoading"
+      :confirmed-results-only="confirmedResultsOnly"
+      :can-manage-schedule="canManageRunningSchedule"
+      :can-view-schedule="canViewRunningSchedule"
+      @schedule-updated="handleRunningScheduleUpdated"
+    />
+
     <section
+      v-else
       class="review-workbench-metrics mq-card"
       aria-label="质控结果汇总"
       :aria-busy="!qcTotalsReady && qcSummaryState === 'pending'"
@@ -88,7 +99,7 @@
     </section>
 
     <Alert
-      v-if="!loading && !loadError && qcSummaryState === 'unavailable'"
+      v-if="!runningWorkspaceActive && !loading && !loadError && qcSummaryState === 'unavailable'"
       type="warning"
       :message="qcTotalsReady ? '本页质控摘要暂不可用' : '质控摘要暂不可用'"
       show-icon
@@ -110,7 +121,52 @@
     />
 
     <section
-      v-if="activeView === 'records'"
+      v-if="activeView === 'records' && runningWorkspaceActive"
+      class="qc-record-result-list-view__running-workbench"
+    >
+      <RunningInspectionPanel
+        v-if="!readonlyDepartmentMode && !batchQcResults && sourceId
+          && selectedCount === 1 && selectedQcRecordRefs.length === 1"
+        :source-id="sourceId"
+        :record="selectedQcRecordRefs[0]"
+        @formal="inspectionFormal = $event"
+      />
+      <p
+        v-if="detailNotice || exportNotice"
+        class="qc-record-result-list-view__notice"
+        :class="{ 'qc-record-result-list-view__notice--error': noticeTone === 'error' }"
+        data-testid="qc-result-notice"
+        role="status"
+      >
+        {{ detailNotice || exportNotice }}
+      </p>
+      <BatchQcResultsPanel
+        v-if="batchQcResults"
+        :items="batchQcResults.items"
+        :loading="batchQcResults.loading"
+        :active-record-key="batchQcResults.activeRecordKey"
+        export-scope="running"
+        @open-record="handleOpenBatchQcResult"
+        @exit="exitBatchQcResults"
+      />
+      <RunningQcWorkbenchSection
+        v-else
+        :source-id="sourceId"
+        :confirmed-results-only="confirmedResultsOnly"
+        :readonly-department-mode="readonlyDepartmentMode"
+        :locked-department="lockedDepartment"
+        :is-doctor-only="isDoctorOnlyRole"
+        :refresh-token="runningWorkbenchRefreshToken"
+        @open-result="handleOpenRunningResult"
+        @open-record="handleOpenRunningMedicalRecord"
+        @filters-changed="handleRunningFiltersChanged"
+        @selection-changed="handleRunningSelectionChanged"
+        @recheck-completed="handleRunningRecheckCompleted"
+      />
+    </section>
+
+    <section
+      v-else-if="activeView === 'records'"
       class="qc-record-result-list-view__workbench"
     >
       <div class="qc-record-result-list-view__toolbar">
@@ -444,9 +500,21 @@ import QcRecordReviewPreview from './components/qc/QcRecordReviewPreview.vue'
 import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.vue'
 import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
 import RunningInspectionPanel from './components/qc/RunningInspectionPanel.vue'
+import RunningQcOverviewStrip from './components/qc/RunningQcOverviewStrip.vue'
+import RunningQcWorkbenchSection from './components/qc/RunningQcWorkbenchSection.vue'
 import QcRunSelectedControl, {
   type SelectedQcRecordRef,
 } from './components/qc/QcRunSelectedControl.vue'
+import {
+  fetchRunningQcOverview,
+  formatRunningQcTimestamp,
+  resolveRunningRecordKey,
+  type RunningQcOverview,
+  type RunningQcScheduleConfig,
+  type RunningRecordItem,
+} from '@/services/running-qc-service'
+import { effectiveRoles } from '@/utils/effectiveRoles'
+import { isDemoProductionMutationBlocked } from '@/utils/qcResultVisibility'
 import BatchQcResultsPanel from './components/workbench/BatchQcResultsPanel.vue'
 import type { SichuanBatchJob } from './semantic-rules/types'
 import { buildCaseRecordKey } from './utils/caseRecordKey'
@@ -485,13 +553,50 @@ const props = defineProps<{
 
 const route = useRoute()
 const router = getCurrentInstance()?.appContext.config.globalProperties.$router
-const authStore = getActivePinia() ? useAuthStore() : null
+let authStore: ReturnType<typeof useAuthStore> | null = null
+try {
+  authStore = getActivePinia() ? useAuthStore() : useAuthStore()
+} catch {
+  authStore = null
+}
+const activeUserRoles = computed(() => {
+  const fromGetter = authStore?.userRoles
+  if (Array.isArray(fromGetter) && fromGetter.length > 0) return fromGetter
+  const rawUserRoles = authStore?.user?.roles
+  return Array.isArray(rawUserRoles) ? rawUserRoles.map((item) => String(item)) : []
+})
+const normalizedEffectiveRoles = computed(() => effectiveRoles(activeUserRoles.value))
 const readonlyDepartmentMode = computed(() =>
-  isDepartmentReadonlyRoles(authStore?.userRoles ?? []),
+  isDepartmentReadonlyRoles(activeUserRoles.value),
 )
 const lockedDepartment = computed(() =>
   readonlyDepartmentMode.value ? String(authStore?.user?.department || '').trim() : '',
 )
+const isDoctorOnlyRole = computed(() => {
+  const roles = normalizedEffectiveRoles.value
+  return (
+    roles.includes('doctor') &&
+    !roles.some((role) =>
+      ['admin', 'qc_manager', 'qc_staff', 'dept_qc', 'dept_director', 'sync_admin', 'super_admin'].includes(
+        role,
+      ),
+    )
+  )
+})
+const canViewRunningSchedule = computed(() => {
+  const roles = normalizedEffectiveRoles.value
+  return (
+    roles.some((role) => ['admin', 'qc_manager', 'sync_admin', 'super_admin'].includes(role)) ||
+    authStore?.user?.demo_capabilities?.full_business_access === true
+  )
+})
+const canManageRunningSchedule = computed(() => {
+  const roles = normalizedEffectiveRoles.value
+  const hasWriteRole = roles.some((role) =>
+    ['admin', 'sync_admin', 'super_admin'].includes(role),
+  )
+  return hasWriteRole && !isDemoProductionMutationBlocked(authStore?.user)
+})
 const instance = getCurrentInstance()
 const { confirmedResultsOnly } = useQcResultVisibility()
 const detailNotice = ref('')
@@ -551,6 +656,15 @@ const inspectionFormal = ref<boolean | null>(null)
 const isInpatient = computed(() => props.carePhase === 'inpatient')
 const pageTitle = computed(() => (isInpatient.value ? '运行病历质控' : '终末病历质控'))
 const scopeLabel = computed(() => (isInpatient.value ? '固定范围：在院' : '固定范围：已出院'))
+
+const runningWorkspaceReady = ref(false)
+const runningOverviewLoading = ref(false)
+const runningOverview = ref<RunningQcOverview | null>(null)
+const runningWorkbenchRefreshToken = ref(0)
+const runningOverviewScope = ref<{ qc_date?: string; department?: string; doctor?: string }>({})
+let runningOverviewAbortController: AbortController | undefined
+let runningOverviewSequence = 0
+const runningWorkspaceActive = computed(() => isInpatient.value && runningWorkspaceReady.value)
 
 const {
   sourceId,
@@ -837,7 +951,153 @@ function refreshAfterSelectedQc() {
   clearSelection()
   previewRefreshKey.value += 1
   analysisRefreshKey.value += 1
+  if (runningWorkspaceActive.value) {
+    runningWorkbenchRefreshToken.value += 1
+    void loadRunningQcOverview()
+  }
   refreshData()
+}
+
+async function loadRunningQcOverview() {
+  if (!isInpatient.value) return
+  const seq = ++runningOverviewSequence
+  runningOverviewAbortController?.abort()
+  const controller = new AbortController()
+  runningOverviewAbortController = controller
+  runningOverviewLoading.value = true
+  try {
+    const res = await fetchRunningQcOverview(
+      {
+        source_id: sourceId.value || undefined,
+        qc_date: runningOverviewScope.value.qc_date,
+        department:
+          readonlyDepartmentMode.value && lockedDepartment.value
+            ? lockedDepartment.value
+            : runningOverviewScope.value.department,
+        doctor: isDoctorOnlyRole.value ? undefined : runningOverviewScope.value.doctor,
+      },
+      { signal: controller.signal },
+    )
+    if (seq !== runningOverviewSequence || res.aborted) return
+    if (res.success && res.data) {
+      runningOverview.value = res.data
+      runningWorkspaceReady.value = true
+    } else if (res.unavailable && !runningOverview.value) {
+      runningWorkspaceReady.value = false
+    }
+  } finally {
+    if (seq === runningOverviewSequence) {
+      runningOverviewLoading.value = false
+    }
+  }
+}
+
+function handleRunningFiltersChanged(scope: {
+  qc_date?: string
+  department?: string
+  doctor?: string
+}) {
+  runningOverviewScope.value = scope
+  void loadRunningQcOverview()
+}
+
+function handleRunningScheduleUpdated(config: RunningQcScheduleConfig) {
+  if (runningOverview.value) {
+    runningOverview.value = { ...runningOverview.value, schedule: config }
+  }
+  void loadRunningQcOverview()
+}
+
+function handleRunningSelectionChanged(items: RunningRecordItem[]) {
+  const nextKeys: string[] = []
+  const nextRefs: Record<string, { institute_id: string; patient_id: string; visit_id: string }> = {}
+  for (const item of items) {
+    const key = resolveRunningRecordKey(item)
+    if (!key) continue
+    nextKeys.push(key)
+    nextRefs[key] = {
+      institute_id: item.institute_id,
+      patient_id: item.patient_id,
+      visit_id: item.visit_id,
+    }
+  }
+  selectedRecordKeys.value = nextKeys
+  selectedRecordRefs.value = nextRefs
+}
+
+function handleRunningRecheckCompleted() {
+  clearSelection()
+  previewRefreshKey.value += 1
+  analysisRefreshKey.value += 1
+  void loadRunningQcOverview()
+}
+
+function handleOpenRunningResult(item: RunningRecordItem) {
+  cancelPendingDeepLink()
+  medicalRecordFocus.value = null
+  closeResultDrawer()
+  if (!item.institute_id || !item.patient_id || !item.visit_id) {
+    detailNotice.value = '无法确认当前病历身份，已停止读取质控结果'
+    return
+  }
+  detailNotice.value = ''
+  const completedText = formatRunningQcTimestamp(item.latest_qc_time)
+  const labelParts = [
+    item.patient_name || '患者信息待核实',
+    item.department || '未分科室',
+    `住院号 ${item.inpat_no || item.visit_id}`,
+  ]
+  selectedFocus.value = {
+    visitId: item.visit_id,
+    instituteId: item.institute_id,
+    patientId: item.patient_id,
+    recordId: item.visit_id,
+    patientName: item.patient_name,
+    patientSex: item.sex || undefined,
+    patientAge: item.age != null && item.age !== '' ? Number(item.age) || undefined : undefined,
+    admissionTime: item.admission_datetime || item.admission_date || undefined,
+    listQcTime: completedText !== '—' ? `质控结束 ${completedText}` : undefined,
+    label: labelParts.join(' · '),
+  }
+  drawerOpen.value = true
+}
+
+function handleOpenRunningMedicalRecord(item: RunningRecordItem) {
+  cancelPendingDeepLink()
+  medicalRecordInitialTab.value = 'documents'
+  medicalRecordFocus.value = null
+  closeResultDrawer()
+  const key = resolveRunningRecordKey(item)
+  if (!key || !item.institute_id || !item.patient_id || !item.visit_id) {
+    detailNotice.value = '无法确认当前病历身份，已停止读取病历文书'
+    return
+  }
+  detailNotice.value = ''
+  medicalRecordFocus.value = {
+    sourceId:
+      item.source_id === 'legacy_pg' || item.source_id === 'independent_cdm'
+        ? item.source_id
+        : sourceId.value || undefined,
+    id: item.visit_id,
+    recordKey: key,
+    instituteId: item.institute_id,
+    patientId: item.patient_id,
+    visitId: item.visit_id,
+    bedNo: item.bed_reliable && item.bed_no ? item.bed_no : '',
+    name: item.patient_name || '',
+    sex: item.sex || '',
+    age: Number(item.age ?? 0) || 0,
+    insurance: '',
+    department: item.department || '',
+    admissionDate: item.admission_datetime || item.admission_date || '',
+    dischargeDate: '',
+    days: Number(item.los_days ?? 0) || 0,
+    diagnosis: '',
+    diagnosisCode: '',
+    doctor: item.attending_doctor || '',
+    status: item.current_issue_count > 0 ? 'has_defects' : 'completed',
+    hospitalizationStatus: 'inpatient',
+  }
 }
 
 function closeExportMenu() {
@@ -969,6 +1229,10 @@ watch(sourceId, (nextSourceId) => {
   if (!nextSourceId) return
   if (lastResolvedSourceId && lastResolvedSourceId !== nextSourceId) {
     resolvedSourceEpoch.value += 1
+    if (isInpatient.value) {
+      runningWorkbenchRefreshToken.value += 1
+      void loadRunningQcOverview()
+    }
   }
   lastResolvedSourceId = nextSourceId
 })
@@ -977,6 +1241,15 @@ watch(
   () => props.carePhase,
   (carePhase, previousCarePhase) => {
     if (carePhase === previousCarePhase) return
+    runningOverviewAbortController?.abort()
+    runningOverviewScope.value = {}
+    if (carePhase !== 'inpatient') {
+      runningWorkspaceReady.value = false
+      runningOverview.value = null
+    } else if (hasInitialMountFetch) {
+      runningWorkbenchRefreshToken.value += 1
+      void loadRunningQcOverview()
+    }
     ++manualRefreshSequence
     exitBatchQcResults()
     cancelPendingDeepLink()
@@ -1016,6 +1289,7 @@ watch(
 onBeforeUnmount(() => {
   ++manualRefreshSequence
   cancelPendingDeepLink()
+  runningOverviewAbortController?.abort()
 })
 
 onMounted(async () => {
@@ -1037,6 +1311,9 @@ onMounted(async () => {
   commitCurrentFilters()
   const generation = ++deepLinkGeneration
   await fetchData(1)
+  if (isInpatient.value) {
+    void loadRunningQcOverview()
+  }
   if (generation !== deepLinkGeneration || !pendingDeepLinkKey.value) return
   tryResolvePendingDeepLink()
 })

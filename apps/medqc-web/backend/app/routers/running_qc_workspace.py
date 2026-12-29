@@ -1,0 +1,1763 @@
+"""运行病历质控工作台 API（前缀 /api/v1/qc/running）。
+
+严格遵循：
+- 复用既有 daily_qc（daily_qc_plans / daily_qc_runs）与 running_qc_tracking；
+- 严格 RBAC（doctor 仅限本人 DoctorCaseScope 且仅展示 S02 已确认问题；dept_qc/dept_director
+  仅限本科室只读；qc_manager/admin/sync_admin/super_admin 按机构/全局授权；demo 遵守脱敏与禁止写调度配置）；
+- 无默认入院日期截断，长期住院患者默认可见；bed_no 仅数据可信时返回；
+- 高可信推定在院名单走隔离试评（is_trial=True），不伪装为权威在院确认，不写入终末评分/科室排名；
+- 拦截 OUT / CONFLICT / LEAVING 病例，绝不对已出院/冲突病例执行运行质控。
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+import inspect
+import logging
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+import sqlalchemy as sa
+from starlette.concurrency import run_in_threadpool
+
+from ..core.demo_policy import (
+    extract_normalized_roles,
+    is_demo_business_full_access,
+)
+from ..core.response import get_trace_id, success_response
+from ..core.roles import DEPARTMENT_READONLY_ROLES
+from ..core.security import get_current_user
+from ..core.settings import get_settings
+from ..database import connection as db_conn
+from ..services.case_identity import CaseRef
+from ..services.daily_qc import service as daily_qc_service
+from ..services.daily_qc.contracts import (
+    DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+    DEFAULT_RUNNING_RULE_SET_KEY,
+    DEFAULT_RUNNING_RUN_TIME,
+    DEFAULT_RUNNING_TIMEZONE,
+    FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS,
+    default_running_schedule_definition,
+    next_occurrence,
+)
+from ..services.daily_qc.store import PlanConflict, ScheduleStore
+from ..services.discharge_time import HOSPITAL_TIMEZONE
+from ..services.doctor_case_scope import DepartmentCaseScope, DoctorCaseScope
+from ..services.luxian_0609.customer_renderer import (
+    RULE_SET_VERSION as LUXIAN_0609_RULE_SET_VERSION,
+    ensure_seven_state_fields,
+)
+from ..services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
+from ..services.luxian_0609_rule_master import load_luxian_0609_rule_master
+from ..services.qc_workspace.result_role_projection import (
+    is_restricted_demo_account,
+    is_restricted_result_viewer,
+)
+from ..services.running_qc import evaluate_trial, load_trial_case
+from ..services.running_qc_tracking import (
+    CaseEvaluationContext,
+    RunningQCTrackingService,
+    summarize_tracks_counts,
+)
+from ..services.ward_assistant.access import (
+    resolve_request_clinical_source_id,
+    resolve_ward_assistant_actor,
+    resolve_ward_case_scope,
+)
+
+
+router = APIRouter(prefix="/api/v1/qc/running", tags=["running-qc-workspace"])
+logger = logging.getLogger(__name__)
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_SCHEDULE_WRITE_ROLES = frozenset({"admin", "sync_admin", "super_admin"})
+_SCHEDULE_VIEW_ROLES = _SCHEDULE_WRITE_ROLES | frozenset({"qc_manager"})
+_MANUAL_RUN_ROLES = frozenset(
+    {"admin", "qc_manager", "sync_admin", "super_admin", "dept_director", "doctor"}
+)
+_BLOCKED_ROSTER_STATUSES = frozenset({"OUT", "CONFLICT", "LEAVING"})
+_ELIGIBLE_ROSTER_STATUSES = frozenset({"VERIFIED", "HIGH"})
+_TRIAL_NOTICE_TEXT = (
+    "高可信推定在院（HIGH）病例仅执行隔离试评（is_trial=true），不写入终末质控正式评分与科室排名；"
+    "已出院（OUT）、疑似离院（LEAVING）与状态冲突（CONFLICT）病例已自动拦截。"
+)
+
+
+def _safe_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def _normalize_dept(value: Any) -> str:
+    return (
+        _safe_str(value)
+        .replace("\u3000", " ")
+        .replace("\t", " ")
+        .replace("(", "（")
+        .replace(")", "）")
+    )
+
+
+def _session_factory():
+    factory = getattr(db_conn, "SessionLocal", None)
+    if factory is None:
+        raise HTTPException(status_code=503, detail="运行质控存储会话不可用")
+    return factory
+
+
+def _tracking_service(request: Request) -> RunningQCTrackingService:
+    injected = getattr(request.app.state, "running_qc_tracking_service", None)
+    if isinstance(injected, RunningQCTrackingService):
+        return injected
+    return RunningQCTrackingService(_session_factory())
+
+
+def _schedule_store(request: Request) -> Optional[ScheduleStore]:
+    injected = getattr(request.app.state, "daily_qc_store", None)
+    if isinstance(injected, ScheduleStore):
+        return injected
+    try:
+        return daily_qc_service.default_store()
+    except Exception:
+        return None
+
+
+def _resolve_actor_and_scope(
+    request: Request,
+    current_user: Mapping[str, Any],
+    *,
+    require_manual_write: bool = False,
+) -> tuple[dict[str, Any], DepartmentCaseScope | DoctorCaseScope | None, bool]:
+    """fail-closed 解析运行质控访问身份、病例范围及是否受限视角（仅已确认 S02）。"""
+    actor = resolve_ward_assistant_actor(
+        current_user, require_write=require_manual_write
+    )
+    roles = set(actor["roles"])
+    if require_manual_write and not (roles & _MANUAL_RUN_ROLES) and not actor["is_demo_full_access"]:
+        raise HTTPException(status_code=403, detail="当前角色无权发起手动运行质控")
+
+    case_scope = None
+    if not actor["is_full_mgmt"]:
+        try:
+            case_scope = resolve_ward_case_scope(
+                request, current_user, actor, require_write=require_manual_write
+            )
+        except HTTPException:
+            # 隔离测试/无 mr 表场景下，若当前用户具备明确 doctor/dept 身份仍按声明收窄（绝不放大为全院）
+            if actor["is_doctor_scoped"] and actor["institute_id"] and actor["display_name"]:
+                case_scope = DoctorCaseScope(
+                    institute_id=actor["institute_id"],
+                    department=actor["department"],
+                    doctor_name=actor["display_name"],
+                    case_refs=(),
+                )
+            elif actor["is_dept_scoped"] and actor["institute_id"] and actor["department"]:
+                case_scope = DepartmentCaseScope(
+                    institute_id=actor["institute_id"],
+                    department=actor["department"],
+                )
+            else:
+                raise
+
+    restricted_viewer = is_restricted_result_viewer(current_user)
+    return actor, case_scope, restricted_viewer
+
+
+def _case_allowed_for_actor(
+    record: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    case_scope: DepartmentCaseScope | DoctorCaseScope | None,
+) -> bool:
+    iid = _safe_str(record.get("institute_id"))
+    pid = _safe_str(record.get("patient_id"))
+    vid = _safe_str(record.get("visit_id"))
+    if not (iid and pid and vid):
+        return False
+
+    if not actor.get("is_global_institute") and actor.get("institute_id"):
+        if iid != _safe_str(actor.get("institute_id")):
+            return False
+
+    if case_scope is None:
+        return True
+
+    if isinstance(case_scope, DoctorCaseScope):
+        tri = (iid, pid, vid)
+        if case_scope.case_refs:
+            if tri in case_scope.case_refs:
+                return True
+            # 在院患者尚未生成出院病案首页 mr 时，允许同机构 + 主管医生精确匹配
+            rec_doc = _safe_str(record.get("attending_doctor"))
+            if iid == case_scope.institute_id and rec_doc and rec_doc == case_scope.doctor_name:
+                return True
+            return False
+        rec_doc = _safe_str(record.get("attending_doctor"))
+        return bool(
+            iid == case_scope.institute_id
+            and rec_doc
+            and rec_doc == case_scope.doctor_name
+        )
+
+    if isinstance(case_scope, DepartmentCaseScope):
+        rec_dept = _normalize_dept(record.get("department"))
+        return bool(
+            iid == case_scope.institute_id
+            and rec_dept
+            and rec_dept == _normalize_dept(case_scope.normalized_department())
+        )
+
+    return False
+
+
+def _read_roster_snapshot(
+    request: Request,
+    source_id: str,
+    ref: Optional[CaseRef] = None,
+) -> Optional[Mapping[str, Any]]:
+    reader = getattr(request.app.state, "running_roster_reader", None)
+    if reader is None:
+        return None
+    try:
+        sig = inspect.signature(reader)
+        param_count = len(sig.parameters)
+    except Exception:
+        param_count = 2
+
+    try:
+        if ref is not None:
+            return reader(source_id, ref)
+        if param_count <= 1:
+            return reader(source_id)
+        try:
+            return reader(source_id, None)
+        except TypeError:
+            return reader(source_id)
+    except Exception:
+        logger.warning("running_roster_reader 读取失败 source_id=%s", source_id, exc_info=True)
+        return None
+
+
+def _parse_datetime(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=_SHANGHAI)
+    text = _safe_str(raw)
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=_SHANGHAI)
+    except ValueError:
+        try:
+            d = date.fromisoformat(text[:10])
+            return datetime(d.year, d.month, d.day, tzinfo=_SHANGHAI)
+        except ValueError:
+            return None
+
+
+def _compute_los_days(admission_raw: Any, cutoff_raw: Any) -> Optional[int]:
+    adm_dt = _parse_datetime(admission_raw)
+    if adm_dt is None:
+        return None
+    ref_dt = _parse_datetime(cutoff_raw) or datetime.now(_SHANGHAI)
+    delta_days = (ref_dt.astimezone(_SHANGHAI).date() - adm_dt.astimezone(_SHANGHAI).date()).days
+    return max(0, delta_days)
+
+
+def _normalize_roster_row(
+    row: Mapping[str, Any],
+    *,
+    source_id: str,
+    as_of: str,
+) -> dict[str, Any]:
+    iid = _safe_str(row.get("institute_id"))
+    pid = _safe_str(row.get("patient_id"))
+    vid = _safe_str(row.get("visit_id"))
+    status = _safe_str(row.get("status") or row.get("roster_status"), default="HIGH").upper()
+    verified_inpatient = bool(row.get("verified_inpatient") is True or status == "VERIFIED")
+    is_trial = bool(row.get("is_trial")) if "is_trial" in row else (not verified_inpatient)
+    bed_reliable = bool(row.get("bed_reliable") is True)
+    raw_bed = _safe_str(row.get("bed_no"))
+    bed_no = raw_bed if (bed_reliable and raw_bed) else None
+    adm_dt = _safe_str(row.get("admission_datetime") or row.get("admission_at"))
+    adm_date = _safe_str(row.get("admission_date")) or (adm_dt[:10] if len(adm_dt) >= 10 else "")
+    los_days = row.get("los_days")
+    if los_days is None:
+        los_days = _compute_los_days(adm_dt or adm_date, as_of)
+
+    return {
+        "record_key": f"{iid}|{pid}|{vid}",
+        "institute_id": iid,
+        "patient_id": pid,
+        "visit_id": vid,
+        "source_id": _safe_str(row.get("source_id"), default=source_id),
+        "bed_no": bed_no,
+        "bed_reliable": bed_reliable,
+        "patient_name": _safe_str(row.get("patient_name"), default=f"患者{pid[-4:]}" if pid else ""),
+        "sex": _safe_str(row.get("sex")),
+        "age": row.get("age"),
+        "inpat_no": _safe_str(row.get("inpat_no") or row.get("admission_no") or vid),
+        "department": _safe_str(row.get("department") or row.get("dept_name")),
+        "department_confidence": _safe_str(
+            row.get("department_confidence"),
+            default="high" if _safe_str(row.get("department") or row.get("dept_name")) else "unknown",
+        ),
+        "attending_doctor": _safe_str(row.get("attending_doctor") or row.get("doctor_name")),
+        "admission_date": adm_date or None,
+        "admission_datetime": adm_dt or None,
+        "los_days": int(los_days) if isinstance(los_days, (int, float)) else None,
+        "roster_status": status,
+        "verified_inpatient": verified_inpatient,
+        "is_trial": is_trial,
+        "latest_qc_time": _safe_str(row.get("latest_qc_time")) or None,
+        "evaluation_cutoff": _safe_str(row.get("evaluation_cutoff") or as_of) or None,
+        "qc_status": _safe_str(row.get("qc_status"), default="not_run"),
+        "current_issue_count": int(row.get("current_issue_count") or 0),
+        "new_issue_count": int(row.get("new_issue_count") or 0),
+        "persisting_issue_count": int(row.get("persisting_issue_count") or 0),
+        "rectified_issue_count": int(row.get("rectified_issue_count") or 0),
+        "unverifiable_issue_count": int(row.get("unverifiable_issue_count") or 0),
+        "abnormal_count": int(row.get("abnormal_count") or 0),
+        "latest_job_id": _safe_str(row.get("latest_job_id")) or None,
+        "latest_envelope_id": _safe_str(row.get("latest_envelope_id")) or None,
+        "rule_ids_with_issues": list(row.get("rule_ids_with_issues") or []),
+    }
+
+
+def _load_cdm_inpatients(
+    source_id: str,
+    *,
+    institute_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """兜底读取 CDM 在院病历（无默认入院日期截断，保障长期住院患者可见）。"""
+    try:
+        from ..services.qc_workspace.record_repository import RecordRepository
+
+        repo = RecordRepository(session_factory=_session_factory())
+        records = repo.collect_records(
+            scope="running",
+            department=None,
+            doctor=None,
+            date_field="admission",
+            start_date=None,
+            end_date=None,
+            keyword=None,
+            institute_id=institute_id,
+        )
+    except Exception:
+        return []
+
+    now_iso = datetime.now(_SHANGHAI).replace(microsecond=0).isoformat()
+    results: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        iid = _safe_str(rec.get("institute_id"))
+        pid = _safe_str(rec.get("patient_id"))
+        vid = _safe_str(rec.get("visit_id") or rec.get("record_id"))
+        if not (iid and pid and vid):
+            continue
+        verified = rec.get("qc_scene_reason") == "verified_inpatient_state"
+        raw_status = "VERIFIED" if verified else "HIGH"
+        if rec.get("qc_discharge_datetime") or rec.get("qc_scope") == "final":
+            raw_status = "OUT"
+        elif rec.get("qc_discharge_time_status") == "conflict":
+            raw_status = "CONFLICT"
+        bed_raw = _safe_str(rec.get("bed_no"))
+        bed_reliable = bool(rec.get("bed_reliable") is True)
+        adm_dt = _safe_str(rec.get("qc_admission_datetime") or rec.get("admission_datetime") or rec.get("admission_date"))
+        results.append(
+            _normalize_roster_row(
+                {
+                    "institute_id": iid,
+                    "patient_id": pid,
+                    "visit_id": vid,
+                    "bed_no": bed_raw if bed_reliable else None,
+                    "bed_reliable": bed_reliable,
+                    "patient_name": _safe_str(rec.get("patient_name")),
+                    "sex": _safe_str(rec.get("sex") or rec.get("gender")),
+                    "age": rec.get("age"),
+                    "inpat_no": _safe_str(rec.get("inpat_no") or rec.get("admission_no") or vid),
+                    "department": _safe_str(rec.get("department") or rec.get("admission_dept_name")),
+                    "department_confidence": "high" if _safe_str(rec.get("department") or rec.get("admission_dept_name")) else "unknown",
+                    "attending_doctor": _safe_str(rec.get("attending_doctor") or rec.get("doctor")),
+                    "admission_date": _safe_str(rec.get("admission_date")) or (adm_dt[:10] if len(adm_dt) >= 10 else ""),
+                    "admission_datetime": adm_dt,
+                    "roster_status": raw_status,
+                    "verified_inpatient": verified,
+                    "is_trial": not verified,
+                },
+                source_id=source_id,
+                as_of=now_iso,
+            )
+        )
+    return results
+
+
+def _resolve_schedule_summary(
+    request: Request,
+    *,
+    institute_id: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    can_edit: bool = False,
+    readonly_reason: Optional[str] = None,
+) -> dict[str, Any]:
+    store = _schedule_store(request)
+    scheduler_enabled = bool(get_settings().QC_DAILY_SCHEDULER_ENABLED)
+    default_resp = {
+        "plan_id": None,
+        "revision": 0,
+        "enabled": False,
+        "timezone": DEFAULT_RUNNING_TIMEZONE,
+        "evaluation_cutoff_time": DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+        "run_time": DEFAULT_RUNNING_RUN_TIME,
+        "next_due": None,
+        "last_run_status": None,
+        "last_job_id": None,
+        "scheduler_enabled": scheduler_enabled,
+        "can_edit": can_edit,
+        "readonly_reason": None if can_edit else readonly_reason,
+        "institute_id": institute_id or "",
+        "rule_set_key": DEFAULT_RUNNING_RULE_SET_KEY,
+        "max_records": 1000,
+    }
+    if store is None:
+        return default_resp
+    try:
+        row = store.find_running_plan(
+            institute_id=institute_id or None,
+            owner_id=actor_id,
+            all_owners=True,
+        )
+    except Exception:
+        return default_resp
+    if row is None:
+        return default_resp
+    projected = daily_qc_service.project_plan(row)
+    return {
+        "plan_id": projected.get("id"),
+        "revision": int(projected.get("revision") or 1),
+        "enabled": bool(projected.get("enabled")),
+        "timezone": _safe_str(projected.get("timezone"), default=DEFAULT_RUNNING_TIMEZONE),
+        "evaluation_cutoff_time": _safe_str(
+            projected.get("evaluation_cutoff_time"),
+            default=DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+        ),
+        "run_time": _safe_str(
+            projected.get("run_time") or projected.get("time_of_day"),
+            default=DEFAULT_RUNNING_RUN_TIME,
+        ),
+        "next_due": projected.get("next_run_at"),
+        "last_run_status": projected.get("last_status"),
+        "last_job_id": projected.get("last_job_id"),
+        "scheduler_enabled": scheduler_enabled,
+        "can_edit": can_edit,
+        "readonly_reason": None if can_edit else readonly_reason,
+        "institute_id": _safe_str(projected.get("institute_id")),
+        "rule_set_key": _safe_str(
+            projected.get("rule_set_key"), default=DEFAULT_RUNNING_RULE_SET_KEY
+        ),
+        "max_records": int(projected.get("max_records") or 1000),
+    }
+
+
+def _build_merged_records_dataset(
+    request: Request,
+    *,
+    source_id: str,
+    qc_date: Optional[str],
+    actor: Mapping[str, Any],
+    case_scope: DepartmentCaseScope | DoctorCaseScope | None,
+    restricted_viewer: bool,
+) -> dict[str, Any]:
+    """合并授权在院底册快照、每日运行账本与跨日追踪，输出一致的运行质控视图。"""
+    tracking = _tracking_service(request)
+    inst_filter = None if actor.get("is_global_institute") else (_safe_str(actor.get("institute_id")) or None)
+
+    all_runs = tracking.list_daily_runs(
+        source_id=source_id,
+        institute_id=inst_filter,
+        limit=60,
+    )
+    available_dates = sorted({r["qc_date"] for r in all_runs if r.get("qc_date")}, reverse=True)
+    selected_run: Optional[dict[str, Any]] = None
+    if qc_date:
+        matching = [r for r in all_runs if r.get("qc_date") == qc_date]
+        selected_run = matching[0] if matching else None
+    elif all_runs:
+        selected_run = all_runs[0]
+
+    roster_snapshot = _read_roster_snapshot(request, source_id, None)
+    snapshot_as_of = _safe_str((roster_snapshot or {}).get("as_of"))
+    effective_qc_date = (
+        qc_date
+        or (selected_run.get("qc_date") if selected_run else None)
+        or (snapshot_as_of[:10] if len(snapshot_as_of) >= 10 else None)
+        or datetime.now(_SHANGHAI).date().isoformat()
+    )
+    evaluation_cutoff = (
+        (selected_run.get("evaluation_cutoff") if selected_run else None)
+        or snapshot_as_of
+        or f"{effective_qc_date}T00:00:00+08:00"
+    )
+    data_cutoff_time = (
+        (selected_run.get("data_cutoff_time") if selected_run else None)
+        or snapshot_as_of
+        or evaluation_cutoff
+    )
+
+    records_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    # 1. 优先载入选定运行日的病例快照（保留历史日精确在院状态与结果）
+    if selected_run and isinstance(selected_run.get("summary"), Mapping):
+        for raw_case in selected_run["summary"].get("case_snapshots") or []:
+            if not isinstance(raw_case, Mapping):
+                continue
+            item = _normalize_roster_row(
+                raw_case,
+                source_id=source_id,
+                as_of=evaluation_cutoff,
+            )
+            key = (item["institute_id"], item["patient_id"], item["visit_id"])
+            if all(key):
+                records_by_key[key] = item
+
+    # 2. 合并在线授权底册快照（无默认入院日期截断，补齐尚未运行的新入院或长期住院患者）
+    if isinstance(roster_snapshot, Mapping) and isinstance(roster_snapshot.get("rows"), Sequence):
+        for raw_row in roster_snapshot["rows"]:
+            if not isinstance(raw_row, Mapping):
+                continue
+            item = _normalize_roster_row(
+                raw_row,
+                source_id=source_id,
+                as_of=snapshot_as_of or evaluation_cutoff,
+            )
+            key = (item["institute_id"], item["patient_id"], item["visit_id"])
+            if not all(key):
+                continue
+            if key not in records_by_key:
+                records_by_key[key] = item
+            else:
+                existing = records_by_key[key]
+                for meta_field in (
+                    "bed_no",
+                    "bed_reliable",
+                    "patient_name",
+                    "sex",
+                    "age",
+                    "inpat_no",
+                    "department",
+                    "department_confidence",
+                    "attending_doctor",
+                    "admission_date",
+                    "admission_datetime",
+                    "los_days",
+                ):
+                    if not existing.get(meta_field) and item.get(meta_field) is not None:
+                        existing[meta_field] = item[meta_field]
+
+    # 3. 若既无运行快照又无在线底册，兜底查询 CDM 在院病历（同样无入院日期截断）
+    if not records_by_key:
+        for item in _load_cdm_inpatients(source_id, institute_id=inst_filter):
+            key = (item["institute_id"], item["patient_id"], item["visit_id"])
+            if all(key):
+                records_by_key[key] = item
+
+    # 4. 叠加跨日整改追踪计数（按三坐标精准关联）
+    tracks = tracking.list_tracks_for_scope(
+        source_id=source_id,
+        institute_id=inst_filter,
+    )
+    tracks_by_case: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for tr in tracks:
+        key = (tr["institute_id"], tr["patient_id"], tr["visit_id"])
+        tracks_by_case.setdefault(key, []).append(tr)
+        if key not in records_by_key:
+            records_by_key[key] = _normalize_roster_row(
+                {
+                    "institute_id": tr["institute_id"],
+                    "patient_id": tr["patient_id"],
+                    "visit_id": tr["visit_id"],
+                    "department": tr.get("department"),
+                    "attending_doctor": tr.get("attending_doctor"),
+                    "roster_status": "HIGH" if tr.get("is_trial") else "VERIFIED",
+                    "verified_inpatient": not bool(tr.get("is_trial")),
+                    "is_trial": bool(tr.get("is_trial")),
+                    "latest_qc_time": tr.get("last_checked_at"),
+                    "evaluation_cutoff": evaluation_cutoff,
+                    "qc_status": "completed",
+                    "latest_job_id": tr.get("latest_job_id"),
+                    "latest_envelope_id": tr.get("latest_envelope_id"),
+                },
+                source_id=source_id,
+                as_of=evaluation_cutoff,
+            )
+
+    authorized_records: list[dict[str, Any]] = []
+    for key, rec in records_by_key.items():
+        if not _case_allowed_for_actor(rec, actor=actor, case_scope=case_scope):
+            continue
+        case_tracks = tracks_by_case.get(key, [])
+        if case_tracks:
+            new_cnt = sum(1 for t in case_tracks if t["track_status"] == "new")
+            persisting_cnt = sum(1 for t in case_tracks if t["track_status"] == "persisting")
+            rectified_cnt = sum(1 for t in case_tracks if t["track_status"] == "rectified")
+            unverifiable_cnt = sum(1 for t in case_tracks if t["track_status"] == "unverifiable")
+            open_rule_ids = sorted(
+                {
+                    t["rule_id"]
+                    for t in case_tracks
+                    if t["track_status"] in {"new", "persisting"}
+                }
+            )
+            rec["new_issue_count"] = new_cnt
+            rec["persisting_issue_count"] = persisting_cnt
+            rec["rectified_issue_count"] = rectified_cnt
+            rec["unverifiable_issue_count"] = 0 if restricted_viewer else unverifiable_cnt
+            rec["current_issue_count"] = new_cnt + persisting_cnt
+            rec["rule_ids_with_issues"] = open_rule_ids
+            if not rec.get("latest_qc_time"):
+                rec["latest_qc_time"] = max(
+                    (t.get("last_checked_at") or "" for t in case_tracks), default=""
+                ) or None
+            if not rec.get("latest_job_id"):
+                rec["latest_job_id"] = next(
+                    (t.get("latest_job_id") for t in case_tracks if t.get("latest_job_id")),
+                    None,
+                )
+            if not rec.get("latest_envelope_id"):
+                rec["latest_envelope_id"] = next(
+                    (t.get("latest_envelope_id") for t in case_tracks if t.get("latest_envelope_id")),
+                    None,
+                )
+            if rec.get("qc_status") == "not_run":
+                rec["qc_status"] = "completed"
+
+        if restricted_viewer:
+            rec["unverifiable_issue_count"] = 0
+            rec["abnormal_count"] = 0
+
+        if rec["bed_reliable"] is not True:
+            rec["bed_no"] = None
+
+        authorized_records.append(rec)
+
+    if effective_qc_date and effective_qc_date not in available_dates:
+        available_dates.insert(0, effective_qc_date)
+
+    return {
+        "qc_date": effective_qc_date,
+        "evaluation_cutoff": evaluation_cutoff,
+        "data_cutoff_time": data_cutoff_time,
+        "selected_run": selected_run,
+        "available_dates": available_dates,
+        "records": authorized_records,
+    }
+
+
+@router.get("/overview")
+async def get_running_qc_overview(
+    request: Request,
+    source_id: Optional[str] = Query(default=None, max_length=64),
+    qc_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    department: Optional[str] = Query(default=None, max_length=128),
+    doctor: Optional[str] = Query(default=None, max_length=128),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
+        request, current_user, require_manual_write=False
+    )
+    if isinstance(case_scope, DoctorCaseScope):
+        case_scope.require_filters(department=department, doctor=doctor)
+    elif isinstance(case_scope, DepartmentCaseScope) and department:
+        if _normalize_dept(department) != _normalize_dept(case_scope.normalized_department()):
+            raise HTTPException(status_code=403, detail="无权查看其他科室运行质控数据")
+
+    dataset = await run_in_threadpool(
+        _build_merged_records_dataset,
+        request,
+        source_id=resolved_source,
+        qc_date=qc_date,
+        actor=actor,
+        case_scope=case_scope,
+        restricted_viewer=restricted_viewer,
+    )
+    records = dataset["records"]
+    if department:
+        norm_d = _normalize_dept(department)
+        records = [r for r in records if _normalize_dept(r.get("department")) == norm_d]
+    if doctor:
+        norm_doc = _safe_str(doctor)
+        records = [r for r in records if _safe_str(r.get("attending_doctor")) == norm_doc]
+
+    selected_run = dataset["selected_run"]
+    enrolled = [
+        r for r in records if _safe_str(r.get("roster_status")).upper() not in _BLOCKED_ROSTER_STATUSES
+    ]
+    confirmed_issue_cases = sum(1 for r in enrolled if int(r.get("current_issue_count") or 0) > 0)
+    new_issues = sum(int(r.get("new_issue_count") or 0) for r in enrolled)
+    persisting_issues = sum(int(r.get("persisting_issue_count") or 0) for r in enrolled)
+    rectified_issues = sum(int(r.get("rectified_issue_count") or 0) for r in enrolled)
+    unverifiable_issues = (
+        0
+        if restricted_viewer
+        else sum(int(r.get("unverifiable_issue_count") or 0) for r in enrolled)
+    )
+    uncompleted_or_abnormal = (
+        0
+        if restricted_viewer
+        else sum(
+            int(r.get("abnormal_count") or 0)
+            + (1 if r.get("qc_status") in {"failed", "partial_failed", "not_run"} else 0)
+            for r in enrolled
+        )
+    )
+
+    warnings: list[str] = []
+    if selected_run and isinstance(selected_run.get("data_warnings"), list):
+        warnings.extend(str(w) for w in selected_run["data_warnings"] if w)
+    if any(r.get("is_trial") for r in enrolled):
+        trial_msg = "当前包含高可信推定在院（HIGH）试评病历，仅用于隔离试评，不计入正式质控评分与科室排名。"
+        if trial_msg not in warnings:
+            warnings.append(trial_msg)
+    if any(not r.get("bed_reliable") for r in enrolled):
+        bed_msg = "部分在院病历床号尚未具备可靠同步来源，已按空值展示，不展示猜测床号。"
+        if bed_msg not in warnings:
+            warnings.append(bed_msg)
+    if restricted_viewer:
+        warnings = [w for w in warnings if "试评" in w or "床号" in w]
+
+    roles = set(actor["roles"])
+    demo_restricted = is_restricted_demo_account(current_user)
+    can_edit_schedule = bool(roles & _SCHEDULE_WRITE_ROLES) and not demo_restricted
+    readonly_reason = (
+        None
+        if can_edit_schedule
+        else (
+            "演示账号禁止修改凌晨定时调度配置"
+            if demo_restricted
+            else "仅系统管理员可修改凌晨定时调度配置，当前角色为只读视图"
+        )
+    )
+    schedule_info = _resolve_schedule_summary(
+        request,
+        institute_id=None if actor.get("is_global_institute") else actor.get("institute_id"),
+        actor_id=actor.get("actor_id"),
+        can_edit=can_edit_schedule,
+        readonly_reason=readonly_reason,
+    )
+
+    latest_qc_time = (
+        (selected_run.get("finished_at") or selected_run.get("updated_at") if selected_run else None)
+        or max((r.get("latest_qc_time") or "" for r in enrolled), default="")
+        or None
+    )
+
+    data = {
+        "qc_date": dataset["qc_date"],
+        "latest_qc_time": latest_qc_time,
+        "evaluation_cutoff": dataset["evaluation_cutoff"],
+        "task_status": (
+            selected_run.get("task_status")
+            if selected_run
+            else ("completed" if any(r.get("qc_status") == "completed" for r in enrolled) else "idle")
+        ),
+        "trigger_mode": (selected_run.get("trigger_mode") if selected_run else "scheduled"),
+        "data_cutoff_time": dataset["data_cutoff_time"],
+        "data_warnings": warnings,
+        "trial_only_notice": _TRIAL_NOTICE_TEXT,
+        "counts": {
+            "enrolled_cases": len(enrolled),
+            "confirmed_issue_cases": confirmed_issue_cases,
+            "new_issues": new_issues,
+            "persisting_issues": persisting_issues,
+            "rectified_issues": rectified_issues,
+            "unverifiable_issues": unverifiable_issues,
+            "uncompleted_or_abnormal": uncompleted_or_abnormal,
+        },
+        "schedule": {
+            "enabled": schedule_info["enabled"],
+            "timezone": schedule_info["timezone"],
+            "evaluation_cutoff_time": schedule_info["evaluation_cutoff_time"],
+            "run_time": schedule_info["run_time"],
+            "next_due": schedule_info["next_due"],
+            "last_run_status": schedule_info["last_run_status"],
+            "can_edit": schedule_info["can_edit"],
+            "readonly_reason": schedule_info["readonly_reason"],
+        },
+    }
+    return success_response(
+        data=data,
+        message="获取运行病历质控概览成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.get("/records")
+async def list_running_qc_records(
+    request: Request,
+    source_id: Optional[str] = Query(default=None, max_length=64),
+    qc_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    department: Optional[str] = Query(default=None, max_length=128),
+    doctor: Optional[str] = Query(default=None, max_length=128),
+    keyword: Optional[str] = Query(default=None, max_length=128),
+    issue_status: Optional[str] = Query(default=None, max_length=32),
+    rule_id: Optional[str] = Query(default=None, max_length=64),
+    roster_status: Optional[str] = Query(default=None, max_length=32),
+    admission_start: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    admission_end: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    min_los_days: Optional[int] = Query(default=None, ge=0, le=3650),
+    max_los_days: Optional[int] = Query(default=None, ge=0, le=3650),
+    page: int = Query(default=1, ge=1, le=10000),
+    page_size: int = Query(default=20, ge=1, le=200),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
+        request, current_user, require_manual_write=False
+    )
+    if isinstance(case_scope, DoctorCaseScope):
+        case_scope.require_filters(department=department, doctor=doctor)
+    elif isinstance(case_scope, DepartmentCaseScope) and department:
+        if _normalize_dept(department) != _normalize_dept(case_scope.normalized_department()):
+            raise HTTPException(status_code=403, detail="无权查看其他科室运行质控病历")
+
+    dataset = await run_in_threadpool(
+        _build_merged_records_dataset,
+        request,
+        source_id=resolved_source,
+        qc_date=qc_date,
+        actor=actor,
+        case_scope=case_scope,
+        restricted_viewer=restricted_viewer,
+    )
+    all_records = dataset["records"]
+    departments = sorted({_safe_str(r.get("department")) for r in all_records if _safe_str(r.get("department"))})
+    doctors = sorted({_safe_str(r.get("attending_doctor")) for r in all_records if _safe_str(r.get("attending_doctor"))})
+
+    filtered = list(all_records)
+    if department:
+        norm_d = _normalize_dept(department)
+        filtered = [r for r in filtered if _normalize_dept(r.get("department")) == norm_d]
+    if doctor:
+        norm_doc = _safe_str(doctor)
+        filtered = [r for r in filtered if _safe_str(r.get("attending_doctor")) == norm_doc]
+    if keyword:
+        kw = keyword.strip().lower()
+        filtered = [
+            r
+            for r in filtered
+            if kw in _safe_str(r.get("patient_name")).lower()
+            or kw in _safe_str(r.get("inpat_no")).lower()
+            or kw in _safe_str(r.get("visit_id")).lower()
+            or kw in _safe_str(r.get("patient_id")).lower()
+            or (r.get("bed_reliable") and kw in _safe_str(r.get("bed_no")).lower())
+        ]
+    if roster_status:
+        rs = roster_status.strip().upper()
+        filtered = [r for r in filtered if _safe_str(r.get("roster_status")).upper() == rs]
+    if rule_id:
+        rid = rule_id.strip().upper()
+        filtered = [
+            r
+            for r in filtered
+            if rid in {str(x).upper() for x in (r.get("rule_ids_with_issues") or [])}
+        ]
+    if issue_status and issue_status.strip().lower() not in {"", "all"}:
+        st = issue_status.strip().lower()
+        if st in {"has_issues", "confirmed_issues", "open"}:
+            filtered = [r for r in filtered if int(r.get("current_issue_count") or 0) > 0]
+        elif st == "new":
+            filtered = [r for r in filtered if int(r.get("new_issue_count") or 0) > 0]
+        elif st == "persisting":
+            filtered = [r for r in filtered if int(r.get("persisting_issue_count") or 0) > 0]
+        elif st == "rectified":
+            filtered = [r for r in filtered if int(r.get("rectified_issue_count") or 0) > 0]
+        elif st == "unverifiable":
+            filtered = (
+                []
+                if restricted_viewer
+                else [r for r in filtered if int(r.get("unverifiable_issue_count") or 0) > 0]
+            )
+        elif st in {"no_issues", "compliant", "clean"}:
+            filtered = [r for r in filtered if int(r.get("current_issue_count") or 0) == 0]
+    # 入院日期/住院天数仅作用户显式传入时的可选筛选，绝不施加默认截断
+    if admission_start:
+        filtered = [
+            r for r in filtered if (r.get("admission_date") or "") >= admission_start
+        ]
+    if admission_end:
+        filtered = [
+            r
+            for r in filtered
+            if r.get("admission_date") and r["admission_date"] <= admission_end
+        ]
+    if min_los_days is not None:
+        filtered = [
+            r
+            for r in filtered
+            if r.get("los_days") is not None and int(r["los_days"]) >= min_los_days
+        ]
+    if max_los_days is not None:
+        filtered = [
+            r
+            for r in filtered
+            if r.get("los_days") is not None and int(r["los_days"]) <= max_los_days
+        ]
+
+    filtered.sort(
+        key=lambda r: (
+            -int(r.get("current_issue_count") or 0),
+            -int(r.get("new_issue_count") or 0),
+            -int(r.get("persisting_issue_count") or 0),
+            -(int(r.get("los_days") or 0)),
+            _safe_str(r.get("visit_id")),
+        )
+    )
+    total = len(filtered)
+    offset = (page - 1) * page_size
+    page_items = filtered[offset : offset + page_size]
+
+    return success_response(
+        data={
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "qc_date": dataset["qc_date"],
+            "evaluation_cutoff": dataset["evaluation_cutoff"],
+            "data_cutoff_time": dataset["data_cutoff_time"],
+            "available_dates": dataset["available_dates"],
+            "departments": departments,
+            "doctors": doctors,
+        },
+        message="获取运行病历质控列表成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.get("/records/{visit_id}/tracking")
+async def get_running_qc_record_tracking(
+    request: Request,
+    visit_id: str,
+    institute_id: Optional[str] = Query(default=None, max_length=128),
+    patient_id: Optional[str] = Query(default=None, max_length=128),
+    source_id: Optional[str] = Query(default=None, max_length=64),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
+        request, current_user, require_manual_write=False
+    )
+
+    dataset = await run_in_threadpool(
+        _build_merged_records_dataset,
+        request,
+        source_id=resolved_source,
+        qc_date=None,
+        actor=actor,
+        case_scope=case_scope,
+        restricted_viewer=restricted_viewer,
+    )
+    matches = [
+        r
+        for r in dataset["records"]
+        if r["visit_id"] == visit_id
+        and (not institute_id or r["institute_id"] == institute_id)
+        and (not patient_id or r["patient_id"] == patient_id)
+    ]
+    if not matches:
+        # 严格校验权限，不暴露其他机构/医生病例存在性
+        raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail="存在多条同住院号病历，请传入完整 institute_id 与 patient_id",
+        )
+    case_row = matches[0]
+    iid, pid, vid = case_row["institute_id"], case_row["patient_id"], case_row["visit_id"]
+    tracking = _tracking_service(request)
+
+    tracks = await run_in_threadpool(
+        tracking.list_case_tracks,
+        source_id=resolved_source,
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+    )
+    if restricted_viewer:
+        # 医生/受限演示账号仅查看已确认问题（隐藏 unverifiable 工程态与内部原因码）
+        tracks = [
+            {
+                **t,
+                "last_reason_code": "",
+                "unverifiable_reason": None,
+                "evidence": {
+                    "source_document": (t.get("evidence") or {}).get("source_document", ""),
+                    "evidence_excerpt": (t.get("evidence") or {}).get("evidence_excerpt", ""),
+                },
+            }
+            for t in tracks
+            if t.get("track_status") in {"new", "persisting", "rectified"}
+        ]
+
+    counts = summarize_tracks_counts(tracks)
+    all_runs = await run_in_threadpool(
+        tracking.list_daily_runs,
+        source_id=resolved_source,
+        institute_id=iid,
+        limit=30,
+    )
+    history_runs: list[dict[str, Any]] = []
+    for run in all_runs:
+        case_snaps = (run.get("summary") or {}).get("case_snapshots") or []
+        case_snap = next(
+            (
+                c
+                for c in case_snaps
+                if isinstance(c, Mapping)
+                and _safe_str(c.get("institute_id")) == iid
+                and _safe_str(c.get("patient_id")) == pid
+                and _safe_str(c.get("visit_id")) == vid
+            ),
+            None,
+        )
+        if case_snap is None:
+            continue
+        history_runs.append(
+            {
+                "run_id": run["id"],
+                "qc_date": run["qc_date"],
+                "evaluation_cutoff": run["evaluation_cutoff"],
+                "completed_at": run.get("finished_at") or run.get("updated_at"),
+                "trigger_mode": run["trigger_mode"],
+                "task_status": run["task_status"],
+                "status": run["task_status"],
+                "job_id": case_snap.get("latest_job_id") or run.get("batch_job_id"),
+                "roster_status": case_snap.get("roster_status") or case_row["roster_status"],
+                "is_trial": bool(case_snap.get("is_trial", case_row["is_trial"])),
+                "current_issue_count": int(case_snap.get("current_issue_count") or 0),
+                "new_issue_count": int(case_snap.get("new_issue_count") or 0),
+                "persisting_issue_count": int(case_snap.get("persisting_issue_count") or 0),
+                "rectified_issue_count": int(case_snap.get("rectified_issue_count") or 0),
+                "unverifiable_issue_count": (
+                    0 if restricted_viewer else int(case_snap.get("unverifiable_issue_count") or 0)
+                ),
+            }
+        )
+
+    return success_response(
+        data={
+            "case_ref": {
+                "institute_id": iid,
+                "patient_id": pid,
+                "visit_id": vid,
+            },
+            "roster_status": case_row["roster_status"],
+            "is_trial": bool(case_row["is_trial"]),
+            "summary": {
+                "current_open": counts["current_open"],
+                "new_count": counts["new_count"],
+                "persisting_count": counts["persisting_count"],
+                "rectified_count": counts["rectified_count"],
+                "unverifiable_count": 0 if restricted_viewer else counts["unverifiable_count"],
+            },
+            "tracks": tracks,
+            "history_runs": history_runs,
+        },
+        message="获取跨日整改追踪成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+class ManualRecordRefInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    institute_id: str = Field(min_length=1, max_length=128)
+    patient_id: str = Field(min_length=1, max_length=128)
+    visit_id: str = Field(min_length=1, max_length=128)
+
+
+class ManualRunningQCRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_id: Optional[str] = Field(default=None, max_length=64)
+    record_refs: List[ManualRecordRefInput] = Field(min_length=1, max_length=200)
+    rule_ids: Optional[List[str]] = Field(default=None, max_length=100)
+    evaluation_cutoff: Optional[str] = Field(default=None, max_length=32)
+
+
+def _filter_running_rules_for_manual(rule_ids: Optional[Sequence[str]]) -> tuple[list[str], list[str]]:
+    """自动剔除 E 组 6 条终末专属规则与 28 条暂停规则。"""
+    try:
+        from ..services.running_qc_rules import (
+            RUNNING_TERMINAL_ONLY_RULE_IDS,
+            filter_running_executable_rule_ids,
+        )
+
+        terminal_only = frozenset(str(r).strip().upper() for r in RUNNING_TERMINAL_ONLY_RULE_IDS)
+        if rule_ids:
+            cleaned = [str(r).strip().upper() for r in rule_ids if str(r).strip()]
+            blocked = [r for r in cleaned if r in terminal_only]
+            return list(filter_running_executable_rule_ids(cleaned)), blocked
+        return [], []
+    except Exception:
+        terminal_only = FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS
+        if not rule_ids:
+            return [], []
+        cleaned = [str(r).strip().upper() for r in rule_ids if str(r).strip()]
+        blocked = [r for r in cleaned if r in terminal_only]
+        non_terminal = [r for r in cleaned if r not in terminal_only]
+        active, _paused = partition_luxian_0609_rule_scope(non_terminal) if non_terminal else ((), ())
+        return list(active), blocked
+
+
+async def _evaluate_single_running_case(
+    case: Any,
+    *,
+    rule_ids: Optional[Sequence[str]],
+    llm_client: Any,
+    settings: Any,
+    cache: Any = None,
+) -> list[dict[str, Any]]:
+    """优先调用 @rules-engine 的 evaluate_running_case，兼容降级到 evaluate_trial。"""
+    from ..services import running_qc as running_qc_mod
+
+    evaluate_fn = getattr(running_qc_mod, "evaluate_running_case", None)
+    if callable(evaluate_fn):
+        raw_result = await evaluate_fn(
+            case,
+            rule_ids=tuple(rule_ids) if rule_ids else None,
+            llm_client=llm_client,
+            settings=settings,
+            cache=cache,
+        )
+        if isinstance(raw_result, Mapping):
+            items = raw_result.get("results") or raw_result.get("items") or []
+            return [dict(item) for item in items if isinstance(item, Mapping)]
+        if isinstance(raw_result, Sequence):
+            return [dict(item) for item in raw_result if isinstance(item, Mapping)]
+        return []
+
+    # 兼容预研版 evaluate_trial（在 rules-engine 合并前提供可用适配）
+    checks = await evaluate_trial(case, llm_client=llm_client, settings=settings)
+    items: list[dict[str, Any]] = []
+    for chk in checks:
+        if not isinstance(chk, Mapping):
+            continue
+        phase = _safe_str(chk.get("phase"))
+        code = _safe_str(chk.get("code"))
+        if phase == "evaluated" and code:
+            status = (
+                "non_compliant"
+                if code == "S02"
+                else "compliant"
+                if code == "S01"
+                else "not_applicable"
+                if code == "S03"
+                else "data_gap"
+                if code == "S04"
+                else "uncertain"
+                if code == "S05"
+                else "not_executed"
+            )
+            items.append(
+                {
+                    "rule_id": chk.get("rule_id"),
+                    "status": status,
+                    "business_status_code": code,
+                    "business_status_label": chk.get("label", ""),
+                }
+            )
+        elif phase == "not_due":
+            items.append(
+                {
+                    "rule_id": chk.get("rule_id"),
+                    "status": "not_executed",
+                    "business_status_code": "S06",
+                    "reason_code": "evaluation_window_not_mature",
+                }
+            )
+        elif phase in {"need_coverage", "need_clock", "need_document"}:
+            items.append(
+                {
+                    "rule_id": chk.get("rule_id"),
+                    "status": "data_gap",
+                    "business_status_code": "S04",
+                    "reason_code": phase,
+                }
+            )
+    return items
+
+
+@router.post("/jobs/manual")
+async def create_manual_running_qc_job(
+    request: Request,
+    payload: ManualRunningQCRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    resolved_source = resolve_request_clinical_source_id(request, payload.source_id)
+    actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
+        request, current_user, require_manual_write=True
+    )
+
+    filtered_rule_ids, blocked_terminal_rules = _filter_running_rules_for_manual(payload.rule_ids)
+    if blocked_terminal_rules:
+        raise HTTPException(
+            status_code=422,
+            detail=f"运行病历质控不支持终末专属规则（E组）：{', '.join(blocked_terminal_rules)}",
+        )
+
+    dataset = await run_in_threadpool(
+        _build_merged_records_dataset,
+        request,
+        source_id=resolved_source,
+        qc_date=None,
+        actor=actor,
+        case_scope=case_scope,
+        restricted_viewer=restricted_viewer,
+    )
+    records_by_tri = {
+        (r["institute_id"], r["patient_id"], r["visit_id"]): r
+        for r in dataset["records"]
+    }
+
+    tracking = _tracking_service(request)
+    llm_client = getattr(request.app.state, "running_qc_llm_client", None)
+    if llm_client is None:
+        try:
+            from .qc_sichuan import get_qc_service
+
+            qc_svc = await get_qc_service()
+            llm_client = getattr(qc_svc, "adjudicator_client", None)
+        except Exception:
+            llm_client = None
+    cache = getattr(request.app.state, "running_qc_cache", None)
+    settings = get_settings()
+
+    run_uuid = str(uuid4())
+    now_shanghai = datetime.now(_SHANGHAI).replace(microsecond=0)
+    default_cutoff = payload.evaluation_cutoff or now_shanghai.isoformat()
+    qc_date = default_cutoff[:10]
+
+    blocked_cases: list[dict[str, Any]] = []
+    executed_cases: list[dict[str, Any]] = []
+    case_snapshots: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    seen_refs: set[tuple[str, str, str]] = set()
+    for ref_in in payload.record_refs:
+        ref = CaseRef(ref_in.institute_id.strip(), ref_in.patient_id.strip(), ref_in.visit_id.strip())
+        tri = tuple(ref)
+        if tri in seen_refs:
+            continue
+        seen_refs.add(tri)
+
+        # 权限核验：检查是否在授权数据集内或显式授权
+        rec = records_by_tri.get(tri)
+        if rec is None:
+            # 尝试直接按底册读取单份，仍必须通过角色/机构/医生范围核验
+            single_snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
+            matched_row = None
+            if isinstance(single_snap, Mapping):
+                for row in single_snap.get("rows") or []:
+                    if (
+                        isinstance(row, Mapping)
+                        and _safe_str(row.get("institute_id")) == ref.institute_id
+                        and _safe_str(row.get("patient_id")) == ref.patient_id
+                        and _safe_str(row.get("visit_id")) == ref.visit_id
+                    ):
+                        matched_row = row
+                        break
+            if matched_row is None:
+                raise HTTPException(status_code=404, detail=f"未找到病历 {ref.visit_id} 或无访问权限")
+            rec = _normalize_roster_row(
+                matched_row,
+                source_id=resolved_source,
+                as_of=_safe_str(single_snap.get("as_of"), default=default_cutoff),
+            )
+            if not _case_allowed_for_actor(rec, actor=actor, case_scope=case_scope):
+                raise HTTPException(status_code=403, detail=f"无权对病历 {ref.visit_id} 执行运行质控")
+
+        roster_status = _safe_str(rec.get("roster_status"), default="HIGH").upper()
+        if roster_status in _BLOCKED_ROSTER_STATUSES:
+            reason_map = {
+                "OUT": "该患者已出院，已停止运行病历质控，请转终末病历质控",
+                "CONFLICT": "该患者在院/出院状态存在冲突，已拦截运行质控",
+                "LEAVING": "该患者疑似离院，已拦截运行质控，待状态确认后处理",
+            }
+            blocked_cases.append(
+                {
+                    "record_ref": ref.as_dict(),
+                    "roster_status": roster_status,
+                    "reason": reason_map.get(roster_status, "在院状态不可执行运行质控"),
+                }
+            )
+            continue
+
+        if roster_status not in _ELIGIBLE_ROSTER_STATUSES:
+            blocked_cases.append(
+                {
+                    "record_ref": ref.as_dict(),
+                    "roster_status": roster_status,
+                    "reason": f"当前在院核验状态为 {roster_status}，尚未满足运行质控条件",
+                }
+            )
+            continue
+
+        is_trial = not bool(rec.get("verified_inpatient"))
+        try:
+            snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
+            case_obj = None
+            if isinstance(snap, Mapping):
+                try:
+                    case_obj = load_trial_case(snap, ref)
+                except ValueError:
+                    # 权威在院 (VERIFIED / verified_inpatient=True) 经 build_running_case_snapshot 构造
+                    matched_row = next(
+                        (
+                            row
+                            for row in (snap.get("rows") or [])
+                            if isinstance(row, Mapping)
+                            and _safe_str(row.get("institute_id")) == ref.institute_id
+                            and _safe_str(row.get("patient_id")) == ref.patient_id
+                            and _safe_str(row.get("visit_id")) == ref.visit_id
+                        ),
+                        None,
+                    )
+                    if matched_row is not None and (
+                        matched_row.get("verified_inpatient") is True
+                        or _safe_str(matched_row.get("status")).upper() == "VERIFIED"
+                    ):
+                        from ..services.running_qc import build_running_case_snapshot
+
+                        docs_map: dict[str, list[dict[str, Any]]] = {}
+                        for mat in matched_row.get("materials") or []:
+                            if (
+                                isinstance(mat, Mapping)
+                                and mat.get("source") == "clinical"
+                                and isinstance(mat.get("data"), Mapping)
+                            ):
+                                docs_map.setdefault(str(mat.get("kind") or ""), []).append(
+                                    dict(mat["data"])
+                                )
+                        cov = (matched_row.get("coverage") or {}).get("clinical") or {}
+                        case_obj = build_running_case_snapshot(
+                            ref=ref,
+                            cutoff=_safe_str(snap.get("as_of"), default=default_cutoff),
+                            admission=matched_row.get("admission_at") or matched_row.get("admission_datetime"),
+                            documents=docs_map,
+                            status="HIGH",
+                            source_id=resolved_source,
+                            complete_sources=cov.get("complete_sources") or (),
+                            verified_inpatient=True,
+                            is_trial=False,
+                        )
+            if case_obj is None:
+                raise ValueError("running_roster_snapshot_unavailable")
+            case_cutoff = case_obj.cutoff.isoformat(timespec="seconds")
+            eval_items = await _evaluate_single_running_case(
+                case_obj,
+                rule_ids=filtered_rule_ids or None,
+                llm_client=llm_client,
+                settings=settings,
+                cache=cache,
+            )
+            # 规范化七态字段并推进跨日整改追踪
+            normalized_items = [
+                ensure_seven_state_fields(item) if "rule_id" in item else item
+                for item in eval_items
+            ]
+            ctx = CaseEvaluationContext(
+                source_id=resolved_source,
+                institute_id=ref.institute_id,
+                patient_id=ref.patient_id,
+                visit_id=ref.visit_id,
+                qc_date=case_cutoff[:10],
+                evaluation_cutoff=case_cutoff,
+                rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
+                roster_status=roster_status,
+                is_trial=is_trial,
+                run_id=run_uuid,
+                job_id=f"manual-running-{run_uuid[:12]}",
+                department=_safe_str(rec.get("department")),
+                attending_doctor=_safe_str(rec.get("attending_doctor")),
+            )
+            track_res = await run_in_threadpool(
+                tracking.record_case_evaluation,
+                ctx,
+                normalized_items,
+                evaluated_rule_ids=filtered_rule_ids or None,
+            )
+            counts = track_res["counts"]
+            snap_entry = {
+                **rec,
+                "is_trial": is_trial,
+                "latest_qc_time": now_shanghai.isoformat(),
+                "evaluation_cutoff": case_cutoff,
+                "qc_status": "completed",
+                "current_issue_count": counts["current_open"],
+                "new_issue_count": counts["new_issues"],
+                "persisting_issue_count": counts["persisting_issues"],
+                "rectified_issue_count": counts["rectified_issues"],
+                "unverifiable_issue_count": counts["unverifiable_issues"],
+                "abnormal_count": counts["abnormal_count"],
+                "latest_job_id": ctx.job_id,
+                "rule_ids_with_issues": sorted(
+                    {
+                        t["rule_id"]
+                        for t in track_res["tracks"]
+                        if t.get("track_status") in {"new", "persisting"}
+                    }
+                ),
+            }
+            case_snapshots.append(snap_entry)
+            executed_cases.append(
+                {
+                    "record_ref": ref.as_dict(),
+                    "roster_status": roster_status,
+                    "is_trial": is_trial,
+                    "evaluation_cutoff": case_cutoff,
+                    "qc_status": "completed",
+                    "counts": {
+                        "current_open": counts["current_open"],
+                        "new_issues": counts["new_issues"],
+                        "persisting_issues": counts["persisting_issues"],
+                        "rectified_issues": counts["rectified_issues"],
+                        "unverifiable_issues": 0 if restricted_viewer else counts["unverifiable_issues"],
+                    },
+                }
+            )
+        except Exception as exc:
+            # 单病例异常隔离，不影响批量中的其他病例
+            logger.warning("手动运行质控单病例异常 visit_id=%s", ref.visit_id, exc_info=True)
+            errors.append(
+                {
+                    "record_ref": ref.as_dict(),
+                    "error": "technical_error" if restricted_viewer else str(exc)[:200],
+                }
+            )
+            case_snapshots.append(
+                {
+                    **rec,
+                    "is_trial": is_trial,
+                    "latest_qc_time": now_shanghai.isoformat(),
+                    "evaluation_cutoff": default_cutoff,
+                    "qc_status": "failed",
+                    "abnormal_count": int(rec.get("abnormal_count") or 0) + 1,
+                }
+            )
+
+    if not executed_cases and not errors and blocked_cases:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "running_qc_cases_blocked",
+                "message": "所选病历均处于已出院、疑似离院或状态冲突，已拦截运行质控",
+                "blocked_cases": blocked_cases,
+            },
+        )
+
+    if case_snapshots:
+        inst_id = case_snapshots[0]["institute_id"]
+        task_status = (
+            "completed"
+            if not errors
+            else ("partial_failed" if executed_cases else "failed")
+        )
+        run_counts = {
+            "enrolled_cases": len(case_snapshots),
+            "confirmed_issue_cases": sum(
+                1 for c in case_snapshots if int(c.get("current_issue_count") or 0) > 0
+            ),
+            "new_issues": sum(int(c.get("new_issue_count") or 0) for c in case_snapshots),
+            "persisting_issues": sum(int(c.get("persisting_issue_count") or 0) for c in case_snapshots),
+            "rectified_issues": sum(int(c.get("rectified_issue_count") or 0) for c in case_snapshots),
+            "unverifiable_issues": sum(int(c.get("unverifiable_issue_count") or 0) for c in case_snapshots),
+            "uncompleted_or_abnormal": len(errors)
+            + sum(int(c.get("abnormal_count") or 0) for c in case_snapshots),
+        }
+        try:
+            await run_in_threadpool(
+                tracking.upsert_daily_run,
+                run_key=f"manual:{resolved_source}:{inst_id}:{qc_date}:{run_uuid}",
+                source_id=resolved_source,
+                institute_id=inst_id,
+                qc_date=qc_date,
+                evaluation_cutoff=case_snapshots[0].get("evaluation_cutoff") or default_cutoff,
+                data_cutoff_time=default_cutoff,
+                trigger_mode="manual",
+                batch_job_id=f"manual-running-{run_uuid[:12]}",
+                task_status=task_status,
+                is_trial=all(bool(c.get("is_trial")) for c in case_snapshots),
+                rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
+                rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                counts=run_counts,
+                data_warnings=(
+                    ["包含高可信推定在院（HIGH）隔离试评结果，不计入正式评分。"]
+                    if any(bool(c.get("is_trial")) for c in case_snapshots)
+                    else []
+                ),
+                summary_payload={"case_snapshots": case_snapshots},
+                created_by=actor.get("actor_id"),
+            )
+        except Exception:
+            logger.warning("写入手动运行质控账本失败", exc_info=True)
+
+    rejected_flat = [
+        {
+            "institute_id": b["record_ref"]["institute_id"],
+            "patient_id": b["record_ref"]["patient_id"],
+            "visit_id": b["record_ref"]["visit_id"],
+            "roster_status": b["roster_status"],
+            "reason": b["reason"],
+        }
+        for b in blocked_cases
+    ]
+    overall_status = (
+        "completed"
+        if not errors
+        else ("partial_failed" if executed_cases else "failed")
+    )
+    return success_response(
+        data={
+            "run_id": run_uuid,
+            "job_id": f"manual-running-{run_uuid[:12]}",
+            "status": overall_status,
+            "trigger_mode": "manual",
+            "is_trial": any(bool(c.get("is_trial")) for c in executed_cases),
+            "evaluation_cutoff": (
+                executed_cases[0]["evaluation_cutoff"] if executed_cases else default_cutoff
+            ),
+            "accepted_count": len(executed_cases) + len(errors),
+            "completed_count": len(executed_cases),
+            "rejected_count": len(blocked_cases),
+            "rejected": rejected_flat,
+            "results": executed_cases,
+            "executed_count": len(executed_cases),
+            "blocked_count": len(blocked_cases),
+            "error_count": len(errors),
+            "executed_cases": executed_cases,
+            "blocked_cases": blocked_cases,
+            "errors": [] if restricted_viewer else errors,
+            "message": "手动运行病历质控执行完成",
+        },
+        message="手动运行病历质控执行完成",
+        trace_id=get_trace_id(request),
+    )
+
+
+class RunningScheduleUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    timezone: str = Field(default=DEFAULT_RUNNING_TIMEZONE, min_length=1, max_length=64)
+    evaluation_cutoff_time: str = Field(
+        default=DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME,
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
+    run_time: str = Field(
+        default=DEFAULT_RUNNING_RUN_TIME,
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
+    institute_id: Optional[str] = Field(default=None, max_length=128)
+    department: str = Field(default="", max_length=100)
+    rule_ids: List[str] = Field(default_factory=list, max_length=200)
+    max_records: int = Field(default=1000, ge=1, le=1000)
+    revision: Optional[int] = Field(default=None, ge=1)
+
+
+@router.get("/schedule")
+async def get_running_qc_schedule(
+    request: Request,
+    institute_id: Optional[str] = Query(default=None, max_length=128),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    roles = extract_normalized_roles(current_user)
+    if not (roles & _SCHEDULE_VIEW_ROLES) and not is_demo_business_full_access(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员或质控主管可查看凌晨定时调度配置")
+    actor = resolve_ward_assistant_actor(current_user, require_write=False)
+    target_inst = (
+        _safe_str(institute_id)
+        if actor.get("is_global_institute")
+        else _safe_str(actor.get("institute_id"))
+    )
+    if not actor.get("is_global_institute") and institute_id and _safe_str(institute_id) != target_inst:
+        raise HTTPException(status_code=403, detail="无权查看其他机构的运行质控调度配置")
+
+    demo_restricted = is_restricted_demo_account(current_user)
+    can_edit = bool(roles & _SCHEDULE_WRITE_ROLES) and not demo_restricted
+    readonly_reason = (
+        None
+        if can_edit
+        else (
+            "演示账号禁止修改凌晨定时调度配置"
+            if demo_restricted
+            else "仅系统管理员可修改凌晨定时调度配置，当前角色为只读视图"
+        )
+    )
+    data = await run_in_threadpool(
+        _resolve_schedule_summary,
+        request,
+        institute_id=target_inst or None,
+        actor_id=actor.get("actor_id"),
+        can_edit=can_edit,
+        readonly_reason=readonly_reason,
+    )
+    return success_response(
+        data=data,
+        message="获取运行病历定时调度配置成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.put("/schedule")
+async def update_running_qc_schedule(
+    request: Request,
+    payload: RunningScheduleUpdateRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    if is_restricted_demo_account(current_user):
+        raise HTTPException(status_code=403, detail="演示账号禁止修改凌晨定时调度配置")
+    roles = extract_normalized_roles(current_user)
+    if not (roles & _SCHEDULE_WRITE_ROLES):
+        raise HTTPException(status_code=403, detail="仅系统管理员可修改凌晨定时调度配置")
+    store = _schedule_store(request)
+    if store is None:
+        raise HTTPException(status_code=503, detail="定时质控存储未就绪")
+
+    actor = resolve_ward_assistant_actor(current_user, require_write=True)
+    actor_id = actor["actor_id"]
+    target_inst = (
+        _safe_str(payload.institute_id) or _safe_str(actor.get("institute_id")) or "DEFAULT"
+        if actor.get("is_global_institute")
+        else _safe_str(actor.get("institute_id"))
+    )
+    if not actor.get("is_global_institute") and payload.institute_id and _safe_str(payload.institute_id) != target_inst:
+        raise HTTPException(status_code=403, detail="仅可修改本机构的运行质控调度配置")
+
+    _, blocked_terminal = _filter_running_rules_for_manual(payload.rule_ids)
+    if blocked_terminal:
+        raise HTTPException(
+            status_code=422,
+            detail=f"运行病历定时调度不可包含终末专属规则（E组）：{', '.join(blocked_terminal)}",
+        )
+
+    try:
+        definition = default_running_schedule_definition(
+            target_inst,
+            enabled=payload.enabled,
+            timezone_name=payload.timezone,
+            evaluation_cutoff_time=payload.evaluation_cutoff_time,
+            run_time=payload.run_time,
+            department=payload.department,
+            rule_ids=payload.rule_ids,
+            max_records=payload.max_records,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    now = datetime.now(timezone.utc)
+    existing = store.find_running_plan(
+        institute_id=target_inst,
+        owner_id=actor_id,
+        all_owners=True,
+    )
+    try:
+        if existing is None:
+            plan_id = store.save(actor_id, definition, now)
+        else:
+            rev = payload.revision if payload.revision is not None else int(existing["revision"])
+            plan_id = store.save(
+                actor_id,
+                definition,
+                now,
+                plan_id=existing["id"],
+                revision=rev,
+                all_owners=True,
+            )
+        saved_row = store.current(plan_id)
+    except PlanConflict as exc:
+        raise HTTPException(status_code=409, detail="定时配置已被其他会话更新，请刷新后重试") from exc
+    except sa.exc.SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="定时调度配置保存失败，请检查064迁移") from exc
+
+    projected = daily_qc_service.project_plan(saved_row)
+    return success_response(
+        data={
+            "plan_id": projected["id"],
+            "revision": int(projected["revision"]),
+            "enabled": bool(projected["enabled"]),
+            "timezone": projected["timezone"],
+            "evaluation_cutoff_time": projected["evaluation_cutoff_time"],
+            "run_time": projected["run_time"],
+            "next_due": projected["next_run_at"],
+            "last_run_status": projected["last_status"],
+            "last_job_id": projected["last_job_id"],
+            "scheduler_enabled": bool(get_settings().QC_DAILY_SCHEDULER_ENABLED),
+            "can_edit": True,
+            "institute_id": projected["institute_id"],
+            "rule_set_key": projected["rule_set_key"],
+            "max_records": projected["max_records"],
+        },
+        message="更新运行病历定时调度配置成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.get("/rules-matrix")
+async def get_running_qc_rules_matrix(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    _ = resolve_ward_assistant_actor(current_user, require_write=False)
+    from ..services.running_qc_rules import build_running_rules_matrix
+
+    raw_matrix = build_running_rules_matrix()
+    catalog_summary = raw_matrix.get("catalog_summary") or {}
+    raw_rules = raw_matrix.get("rules") or []
+    items = [
+        {
+            "rule_id": r["rule_id"],
+            "rule_name": r.get("title") or r.get("qc_point") or r["rule_id"],
+            "qc_point": r.get("qc_point") or "",
+            "source_document": r.get("source_document") or "",
+            "group": r["group"],
+            "group_label": r.get("group_label") or "",
+            "running_status": r["status"],
+            "status_label": r.get("status_label") or "",
+            "is_timeliness": bool(r.get("is_timeliness")),
+            "executable_in_running": bool(r.get("running_executable")),
+            "in_running_score_denominator": bool(r.get("in_running_score_denominator")),
+            "source_keys": list(r.get("required_source_keys") or []),
+            "required_fields": list(r.get("minimal_data_fields") or []),
+            "contract_requirements": list(r.get("data_contract_requirements") or []),
+            "block_reason": r.get("blocker_reason") or None,
+            "note": r.get("timeliness_window_desc") or None,
+        }
+        for r in raw_rules
+    ]
+    summary = {
+        "total_active_rules": int(catalog_summary.get("formal_active_rules") or len(items)),
+        "total_paused_rules": int(catalog_summary.get("paused_rules_in_master") or 0),
+        "total_master_rules": int(catalog_summary.get("master_total_rules") or 0),
+        "group_counts": dict(raw_matrix.get("group_counts") or {}),
+        "status_counts": dict(raw_matrix.get("status_counts") or {}),
+        "executable_count": int(catalog_summary.get("running_executable_total") or 0),
+        "terminal_only_count": int(catalog_summary.get("running_terminal_only_count") or 0),
+        "blocked_count": int(catalog_summary.get("running_blocked_count") or 0),
+    }
+    matrix = {
+        **raw_matrix,
+        "rule_set_key": DEFAULT_RUNNING_RULE_SET_KEY,
+        "summary": summary,
+        "items": items,
+    }
+    return success_response(
+        data=matrix,
+        message="获取运行病历55条规则适配矩阵成功",
+        trace_id=get_trace_id(request),
+    )

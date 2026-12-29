@@ -955,6 +955,9 @@ def _typed_basic_decisions(
             # 日期级出院恰在截止日：无法证明出院早于或晚于截止时刻，不能当作“未到期”。
             return gap(rule_id, "authoritative_time_missing")
         if maturity_state == "not_reached":
+            if horizon_row.get("record_scene") == "running":
+                # running 场景下 02-01-02 与 01-01-01/01-02-01/02-01-01 一致归为 S06，不改变 final 行为。
+                return gap(rule_id, "evaluation_window_not_mature")
             return (
                 not_applicable(rule_id, "evaluation_window_not_mature")
                 if rule_id == "LX0609-02-01-02"
