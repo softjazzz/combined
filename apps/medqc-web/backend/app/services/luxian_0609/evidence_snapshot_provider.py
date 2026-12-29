@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.execution_timing import timed
 
+from ..discharge_time import hospital_business_time
 from .evidence_snapshot import (
     EVIDENCE_SNAPSHOT_SCHEMA_VERSION,
     Luxian0609EvidenceSnapshot,
@@ -833,6 +834,18 @@ def build_luxian_0609_evidence_read_session(
                 visit_id=visit_id,
                 expected_horizon_date=horizon_date,
             )
+            if horizon_record_scene and "running_as_of" in evaluation_horizon_snapshot:
+                # 试评精确时刻仅随已核验的任务、住院三键和冻结日生效。旧快照保持日期精度。
+                try:
+                    cutoff = datetime.fromisoformat(evaluation_horizon_snapshot["running_as_of"])
+                    if cutoff.tzinfo is None:
+                        raise ValueError("missing time zone")
+                    local_time = hospital_business_time(cutoff)
+                    if local_time.date() != horizon_date:
+                        raise ValueError("different business date")
+                    horizon_datetime = local_time
+                except (TypeError, ValueError):
+                    horizon_record_scene = ""
             if evaluation_horizon_snapshot is not None and not horizon_record_scene:
                 horizon_date = None
                 resolved_horizon_reason = "authoritative_time_conflict"

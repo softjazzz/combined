@@ -141,6 +141,7 @@ const props = defineProps<{
   selectedCount?: number
   statusTarget?: string
   inlineResultViewer?: boolean
+  inspectionBlocked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -193,7 +194,7 @@ const isBusy = computed(() => state.value === 'creating' || state.value === 'run
 const normalizedRecordRefs = computed(() => normalizeRecordRefs(props.recordRefs))
 const confirmRecordCount = computed(() => normalizedRecordRefs.value.length)
 const isTriggerDisabled = computed(
-  () => isBusy.value || isSourcePending.value || normalizedRecordRefs.value.length === 0,
+  () => props.inspectionBlocked === true || isBusy.value || isSourcePending.value || normalizedRecordRefs.value.length === 0,
 )
 const confirmTitle = computed(
   () => `将对已勾选的 ${confirmRecordCount.value} 份病历执行质控，是否继续？`,
@@ -352,7 +353,7 @@ async function pollJob(jobId: string, generation = sessionGeneration, key = stor
 }
 
 async function startSelectedQc() {
-  if (isBusy.value || isSourcePending.value || normalizedRecordRefs.value.length === 0) return
+  if (isTriggerDisabled.value) return
   const generation = sessionGeneration
   const key = storageKey()
   frozenRecordRefs.value = normalizedRecordRefs.value.map((item) => ({ ...item }))

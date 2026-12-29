@@ -52,6 +52,7 @@
             :source-id="sourceId"
             :care-phase="carePhase"
             :record-refs="selectedQcRecordRefs"
+            :inspection-blocked="isInpatient && selectedCount === 1 && inspectionFormal === false"
             :selected-count="selectedCount"
             :status-target="`#qc-record-result-task-status-${carePhase}`"
             :inline-result-viewer="true"
@@ -184,7 +185,11 @@
           >
             查询
           </Button>
-          <Button :disabled="loading" data-testid="qc-result-reset-filters" @click="resetVisibleFilters">
+          <Button
+            :disabled="loading"
+            data-testid="qc-result-reset-filters"
+            @click="resetVisibleFilters"
+          >
             重置
           </Button>
         </div>
@@ -252,6 +257,13 @@
         </div>
       </div>
 
+      <RunningInspectionPanel
+        v-if="isInpatient && !readonlyDepartmentMode && !batchQcResults && sourceId
+          && !loading && selectedCount === 1 && selectedQcRecordRefs.length === 1"
+        :source-id="sourceId"
+        :record="selectedQcRecordRefs[0]"
+        @formal="inspectionFormal = $event"
+      />
       <p
         v-if="detailNotice || exportNotice"
         class="qc-record-result-list-view__notice"
@@ -271,7 +283,10 @@
         @open-record="handleOpenBatchQcResult"
         @exit="exitBatchQcResults"
       />
-      <div v-else class="review-workbench-split">
+      <div
+        v-else
+        class="review-workbench-split"
+      >
         <div
           class="review-workbench-list"
           :aria-busy="loading"
@@ -331,12 +346,12 @@
               :active-record-key="activePreviewKey"
               :rows="rows"
               :selected-record-keys="selectedRecordKeys"
+              :show-brief-action="canOpenRecordBrief"
               @open-result="handleSelectPreview"
               @open-full="handleOpenResult"
               @open-record="handleOpenMedicalRecord"
               @open-brief="handleOpenRecordBrief"
               @open-workstation="handleOpenDoctorWorkstation"
-              :show-brief-action="canOpenRecordBrief"
               @update:selected-record-keys="updateSelectedRecordKeys"
             />
             <Empty
@@ -428,6 +443,7 @@ import QcRecordResultAnalysisPanel from './components/qc/QcRecordResultAnalysisP
 import QcRecordReviewPreview from './components/qc/QcRecordReviewPreview.vue'
 import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.vue'
 import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
+import RunningInspectionPanel from './components/qc/RunningInspectionPanel.vue'
 import QcRunSelectedControl, {
   type SelectedQcRecordRef,
 } from './components/qc/QcRunSelectedControl.vue'
@@ -531,6 +547,7 @@ let hasInitialMountFetch = false
 let lastRequestedCarePhase: QcRecordCarePhase | null = null
 let lastResolvedSourceId = ''
 
+const inspectionFormal = ref<boolean | null>(null)
 const isInpatient = computed(() => props.carePhase === 'inpatient')
 const pageTitle = computed(() => (isInpatient.value ? '运行病历质控' : '终末病历质控'))
 const scopeLabel = computed(() => (isInpatient.value ? '固定范围：在院' : '固定范围：已出院'))

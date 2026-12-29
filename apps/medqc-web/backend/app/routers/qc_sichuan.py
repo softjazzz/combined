@@ -2443,6 +2443,90 @@ async def stop_luxian_0609_task_recovery_monitor() -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
+class RunningInspectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    institute_id: str = Field(min_length=1, max_length=256)
+    patient_id: str = Field(min_length=1, max_length=256)
+    visit_id: str = Field(min_length=1, max_length=256)
+    source_id: str = Field(min_length=1, max_length=100)
+    # 只有用户明确点击试评，才可调用执行器。时间从服务端快照取得。
+    evaluate_snapshot: str | None = Field(default=None, max_length=40)
+
+
+@router.post("/workspace/running-inspection")
+async def inspect_running_record(
+    request: Request,
+    payload: RunningInspectionRequest,
+    current_user: Dict[str, Any] = Depends(require_product_activation),
+    _role_guard: Dict[str, Any] = Depends(
+        require_roles("admin", "qc_manager", "sync_admin", "super_admin")
+    ),
+):
+    """独立预检。只读当前授权病例，未接入底册时不给未核实病例放行。"""
+    from ..services.ward_assistant.access import (
+        authorize_ward_case, resolve_request_clinical_source_id,
+    )
+    from ..services.running_qc import load_trial_case, trial_view, evaluate_trial
+    from ..services.clinical_scene_admission import scene_rejection
+    from ..services.saved_result_access import saved_result_institute_scope
+    from ..services.ordinary_case_owner import require_batch_case_institutes, verified_batch_aliases
+
+    if not _extract_user_roles(current_user).intersection(_QC_SICHUAN_OPERATOR_ROLES):
+        raise HTTPException(403, "无权进行运行质控预检")
+    source = resolve_request_clinical_source_id(request, payload.source_id)
+    ref = CaseRef(payload.institute_id, payload.patient_id, payload.visit_id)
+    institute = await run_in_threadpool(saved_result_institute_scope, _current_user_id(current_user))
+    aliases = frozenset()
+    if institute is not None and ref.institute_id != institute:
+        aliases = await run_in_threadpool(verified_batch_aliases, current_user, institute, (ref,))
+    require_batch_case_institutes(institute, (ref,), aliases)
+    await run_in_threadpool(authorize_ward_case, request, current_user, **ref.as_dict(), require_write=False)
+    workspace = _sichuan_workspace_service(readonly=True)
+    records, rejected = await run_in_threadpool(
+        workspace.collect_records_for_admission, scope="running", department=None, doctor=None,
+        date_field="admission", start_date=None, end_date=None, keyword=None, record_ids=None,
+        record_refs=(ref,), institute_id=institute, verified_aliases=aliases,
+    )
+    if len(records) != 1 or CaseRef.from_mapping(records[0]) != ref:
+        raise HTTPException(404, "所选住院记录不可用")
+    record = records[0]
+    verified = (not rejected and not scene_rejection(record, "running")
+                and record.get("qc_scene_reason") == "verified_inpatient_state")
+    blocked = (record.get("qc_scope") == "final" or record.get("qc_discharge_datetime")
+               or record.get("qc_discharge_time_status") in {"present", "conflict"}
+               or record.get("qc_scene_reason") in {"discharge_state_conflict", "discharge_document_unconfirmed"})
+    base = {"formal": bool(verified and not blocked), "checks": [],
+            "status": "BLOCKED" if blocked else "VERIFIED" if verified else "UNVERIFIED"}
+    # 仅由服务端注册按临床来源和住院三键授权的读取器。禁止从请求接收名单、正文和状态。
+    reader = getattr(request.app.state, "running_roster_reader", None)
+    if (blocked or verified or reader is None or _is_confirmed_issues_only_viewer(current_user)):
+        if payload.evaluate_snapshot is not None:
+            raise HTTPException(409, "状态已变更或未开放试评，请重新核验")
+        return success_response(data=base)
+    try:
+        snapshot = await run_in_threadpool(reader, source, ref)
+        if snapshot is None and payload.evaluate_snapshot is None:
+            return success_response(data=base)
+        case = load_trial_case(snapshot, ref)
+        view = trial_view(case)
+        if payload.evaluate_snapshot is not None:
+            if (case.status != "HIGH" or payload.evaluate_snapshot != view["as_of"]
+                    or not any(item["phase"] == "ready" for item in view["checks"])):
+                raise HTTPException(409, "资料已变化或尚未具备试评条件，请重新核验")
+            qc = await get_qc_service()
+            settings = resolve_mainline_rule_decision_settings(get_settings())
+            checks = await evaluate_trial(case, llm_client=qc.adjudicator_client, settings=settings)
+            latest = load_trial_case(await run_in_threadpool(reader, source, ref), ref)
+            if latest != case:
+                raise HTTPException(409, "资料已变化，请重新核验")
+            view = trial_view(case, checks)
+        return success_response(data=view)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "在院试评暂不可用，请重新核验") from None
+
+
 @router.post("/workspace/batch-jobs")
 async def create_workspace_batch_job(
     request: Request,
