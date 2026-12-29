@@ -431,7 +431,11 @@ async function requestJson<T>(
     return { success: false, message: fallbackMessage }
   }
   try {
-    const res = await client.request<T>({ ...config, skipErrorToast: true })
+    const requestConfig: ApiRequestConfig = {
+      ...config,
+      skipErrorToast: true,
+    }
+    const res = await client.request<T>(requestConfig)
     const normalized = normalizeApiSuccess<T>(res?.data)
     if (!normalized.success || normalized.data === undefined || normalized.data === null) {
       return {
@@ -514,14 +518,15 @@ export async function exportRunningQcAnalyticsExcel(
     return { success: false, message: '导出服务不可用' }
   }
   try {
-    const res = await client.request<Blob>({
+    const requestConfig: ApiRequestConfig = {
       method: 'GET',
       url: '/api/v1/qc/running/analytics/export',
       params: cleanParams({ ...query }),
       responseType: 'blob',
       timeout: SICHUAN_WORKSPACE_QUERY_TIMEOUT_MS,
       skipErrorToast: true,
-    })
+    }
+    const res = await client.request<Blob>(requestConfig)
     const disposition = String(res.headers?.['content-disposition'] || '')
     const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
     const fallbackName = `运行病历质控每日报表-${query.qc_date || query.end_date || '最新'}.xlsx`
