@@ -29,7 +29,7 @@ from .running_qc_analytics_store import (
     classify_aging_bucket,
     compute_age_days,
 )
-from .running_qc_tracking import RunningQCTrackingService
+from .running_qc_tracking import RunningQCTrackingService, _parse_comparable_instant
 
 
 UNVERIFIED_ATTRIBUTION_KEY = "__UNVERIFIED__"
@@ -456,30 +456,35 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             continue
 
         history = [h for h in (tr.get("history") or []) if isinstance(h, Mapping)]
-        # 优先精确匹配 run_id；无精确匹配时仅允许当日无显式冲突 run_id 且不晚于批次截止时刻的记录
+        cutoff_dt = _parse_comparable_instant(cutoff) if cutoff else None
+
+        def _hist_sort_key(h: Mapping[str, Any]) -> tuple[float, str, str]:
+            dt = _parse_comparable_instant(h.get("checked_at"))
+            ts = dt.timestamp() if dt is not None else float("-inf")
+            return (ts, _safe_str(h.get("checked_at")), _safe_str(h.get("run_id")))
+
+        # 优先精确匹配 run_id；无精确匹配时仅允许当日无显式冲突 run_id 且带时区解析后明确 <= 批次截止时刻的记录
         exact_run_matches = [
             h for h in history if run_id and _safe_str(h.get("run_id")) == run_id
         ]
         if exact_run_matches:
-            exact_run_matches.sort(
-                key=lambda h: (_safe_str(h.get("checked_at")), _safe_str(h.get("run_id")))
-            )
+            exact_run_matches.sort(key=_hist_sort_key)
             matched_hist = exact_run_matches[-1]
         else:
-            same_day_untagged = [
-                h
-                for h in history
-                if _safe_str(h.get("qc_date"))[:10] == qc_date
-                and not _safe_str(h.get("run_id"))
-                and (
-                    not cutoff
-                    or not _safe_str(h.get("checked_at"))
-                    or _safe_str(h.get("checked_at")) <= cutoff
-                )
-            ]
+            same_day_untagged: list[Mapping[str, Any]] = []
+            for h in history:
+                if _safe_str(h.get("qc_date"))[:10] != qc_date:
+                    continue
+                if _safe_str(h.get("run_id")):
+                    continue
+                if cutoff:
+                    h_dt = _parse_comparable_instant(h.get("checked_at"))
+                    if cutoff_dt is None or h_dt is None or h_dt > cutoff_dt:
+                        continue
+                same_day_untagged.append(h)
             if not same_day_untagged:
                 continue
-            same_day_untagged.sort(key=lambda h: _safe_str(h.get("checked_at")))
+            same_day_untagged.sort(key=_hist_sort_key)
             matched_hist = same_day_untagged[-1]
         cmeta = case_meta_by_tri.get(tri)
         state = _safe_str(matched_hist.get("track_status")).lower()
@@ -491,28 +496,29 @@ def _project_fallback_cases_and_issues_from_legacy_run(
         first_seen = _safe_str(tr.get("first_seen_date"), default=qc_date)[:10]
         age_days = compute_age_days(first_seen, qc_date)
         ev = tr.get("evidence") if isinstance(tr.get("evidence"), Mapping) else {}
-        # 严格按历史批次当时证据取值：绝不向历史日借用后续业务日覆盖后的最新 summary_text / evidence_excerpt
+        # 严格按当次历史证据归属取值：
+        # 1) 历史条目显式携带当次证据字段时直接读取，若当次无具体证据则标记 historical_evidence_unverifiable=True；
+        # 2) 无内嵌证据字段的旧历史行，仅当 evidence_json 本身由本 run_id 写入（evidence_run_id == run_id）时采信，
+        #    绝不因 S01/S07 更新了 latest_run_id 而借用首日旧缺陷引文
         has_embedded_hist_evidence = any(
             k in matched_hist
             for k in ("summary_text", "evidence_excerpt", "source_document", "remediation_suggestion")
         )
-        is_exact_latest_run = bool(
-            run_id
-            and _safe_str(tr.get("latest_run_id")) == run_id
-            and _safe_str(tr.get("last_checked_date"))[:10] == qc_date
+        evidence_authored_by_run = bool(
+            run_id and _safe_str(ev.get("evidence_run_id")) == run_id
         )
         if has_embedded_hist_evidence:
             hist_summary = _safe_str(matched_hist.get("summary_text"))
             hist_excerpt = _safe_str(matched_hist.get("evidence_excerpt"))
             hist_source_doc = _safe_str(matched_hist.get("source_document")) or rm.get("source_document") or ""
             hist_remediation = _safe_str(matched_hist.get("remediation_suggestion"))
-            hist_evidence_unverifiable = False
-        elif is_exact_latest_run:
+            hist_evidence_unverifiable = not bool(hist_summary or hist_excerpt)
+        elif evidence_authored_by_run:
             hist_summary = _safe_str(tr.get("summary_text"))
             hist_excerpt = _safe_str(ev.get("evidence_excerpt"))
             hist_source_doc = _safe_str(ev.get("source_document")) or rm.get("source_document") or ""
             hist_remediation = _safe_str(ev.get("remediation_suggestion"))
-            hist_evidence_unverifiable = False
+            hist_evidence_unverifiable = not bool(hist_summary or hist_excerpt)
         else:
             hist_summary = ""
             hist_excerpt = ""

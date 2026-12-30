@@ -538,7 +538,11 @@ def _build_merged_records_dataset(
                 frozen_case_keys.add(key)
 
     # 2. 合并在线授权底册快照（历史日期查询严禁混入未来日期新入院患者；仅补齐截面时点前已在院病例）
-    if isinstance(roster_snapshot, Mapping) and isinstance(roster_snapshot.get("rows"), Sequence):
+    live_roster_active = isinstance(roster_snapshot, Mapping) and isinstance(
+        roster_snapshot.get("rows"), Sequence
+    )
+    live_roster_keys: set[tuple[str, str, str]] = set()
+    if live_roster_active:
         cutoff_dt_bound: Optional[datetime] = None
         try:
             cutoff_dt_bound = datetime.fromisoformat(evaluation_cutoff.replace("Z", "+00:00"))
@@ -559,6 +563,7 @@ def _build_merged_records_dataset(
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if not all(key):
                 continue
+            live_roster_keys.add(key)
             # 过滤在选定评价截面之后才入院的患者（杜绝历史日出现未来新入院患者）
             adm_raw = _safe_str(raw_row.get("admission_at") or raw_row.get("admission_datetime") or item.get("admission_datetime"))
             if cutoff_dt_bound is not None and adm_raw:
@@ -576,22 +581,54 @@ def _build_merged_records_dataset(
                 records_by_key[key] = item
             else:
                 existing = records_by_key[key]
-                for meta_field in (
-                    "bed_no",
-                    "bed_reliable",
-                    "patient_name",
-                    "sex",
-                    "age",
-                    "inpat_no",
-                    "department",
-                    "department_confidence",
-                    "attending_doctor",
-                    "admission_date",
-                    "admission_datetime",
-                    "los_days",
-                ):
-                    if not existing.get(meta_field) and item.get(meta_field) is not None:
-                        existing[meta_field] = item[meta_field]
+                # 非历史日期查询（当前实时视图）时，必须以在线权威底册快照的当前归属与在院状态为准，
+                # 严禁保留凌晨旧批次科室导致转科后原科室仍可越权读取新科室缺陷（归属不明时亦不得沿用旧科室）
+                if not qc_date and not is_historical_date_query:
+                    existing["department"] = item["department"]
+                    existing["department_confidence"] = item["department_confidence"]
+                    existing["attending_doctor"] = item["attending_doctor"]
+                    existing["roster_status"] = item["roster_status"]
+                    existing["verified_inpatient"] = item["verified_inpatient"]
+                    existing["is_trial"] = item["is_trial"]
+                    existing["bed_reliable"] = item["bed_reliable"]
+                    existing["bed_no"] = item["bed_no"]
+                    for meta_field in (
+                        "patient_name",
+                        "sex",
+                        "age",
+                        "inpat_no",
+                        "admission_date",
+                        "admission_datetime",
+                        "los_days",
+                    ):
+                        if item.get(meta_field) not in (None, ""):
+                            existing[meta_field] = item[meta_field]
+                else:
+                    for meta_field in (
+                        "bed_no",
+                        "bed_reliable",
+                        "patient_name",
+                        "sex",
+                        "age",
+                        "inpat_no",
+                        "department",
+                        "department_confidence",
+                        "attending_doctor",
+                        "admission_date",
+                        "admission_datetime",
+                        "los_days",
+                    ):
+                        if not existing.get(meta_field) and item.get(meta_field) is not None:
+                            existing[meta_field] = item[meta_field]
+
+    # 当前实时视图下，若在线权威底册已返回但某凌晨快照病例已不在其中（归属不明/已缺失），
+    # 严禁继续沿用旧批次科室或医生归属对受限科室/医生放行
+    if live_roster_active and not qc_date and not is_historical_date_query:
+        for key in frozen_case_keys:
+            if key not in live_roster_keys and key in records_by_key:
+                records_by_key[key]["department"] = ""
+                records_by_key[key]["department_confidence"] = "unknown"
+                records_by_key[key]["attending_doctor"] = ""
 
     # 3. 若既无运行快照又无在线底册，兜底查询 CDM 在院病历（同样无入院日期截断）
     if not records_by_key and not is_historical_date_query:
@@ -650,6 +687,12 @@ def _build_merged_records_dataset(
                 t
                 for t in tracks_by_case.get(key, [])
                 if bool(t.get("is_trial")) == bool(rec.get("is_trial"))
+                and (
+                    not isinstance(case_scope, DepartmentCaseScope)
+                    or not _safe_str(t.get("department"))
+                    or _normalize_dept(t.get("department"))
+                    == _normalize_dept(case_scope.normalized_department())
+                )
             ]
         )
         if case_tracks:
@@ -1031,6 +1074,39 @@ async def get_running_qc_record_tracking(
         )
     case_row = matches[0]
     iid, pid, vid = case_row["institute_id"], case_row["patient_id"], case_row["visit_id"]
+
+    # 读取端再按单例权威快照复核当前归属权限（防止名单与单例存在转科/归属变更时间差；归属不明严禁借旧名单放行）
+    live_single_snap = await run_in_threadpool(
+        _read_roster_snapshot, request, resolved_source, CaseRef(iid, pid, vid)
+    )
+    if isinstance(live_single_snap, Mapping):
+        live_single_matches = [
+            r
+            for r in (live_single_snap.get("rows") or [])
+            if isinstance(r, Mapping)
+            and _safe_str(r.get("institute_id")) == iid
+            and _safe_str(r.get("patient_id")) == pid
+            and _safe_str(r.get("visit_id")) == vid
+        ]
+        if len(live_single_matches) == 1:
+            live_case_rec = _normalize_roster_row(
+                live_single_matches[0],
+                source_id=resolved_source,
+                as_of=_safe_str(live_single_snap.get("as_of"), default=dataset["evaluation_cutoff"]),
+            )
+            if not _case_allowed_for_actor(live_case_rec, actor=actor, case_scope=case_scope):
+                raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
+            case_row = {
+                **case_row,
+                "department": live_case_rec["department"],
+                "attending_doctor": live_case_rec["attending_doctor"],
+                "roster_status": live_case_rec["roster_status"],
+                "verified_inpatient": live_case_rec["verified_inpatient"],
+                "is_trial": live_case_rec["is_trial"],
+            }
+        elif isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope)):
+            raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
+
     tracking = _tracking_service(request)
 
     tracks = await run_in_threadpool(
@@ -1041,6 +1117,15 @@ async def get_running_qc_record_tracking(
         visit_id=vid,
         is_trial=bool(case_row["is_trial"]),
     )
+    if isinstance(case_scope, DepartmentCaseScope):
+        # 科室角色严禁读取明确归属其他科室的追踪问题与历史明细
+        allowed_dept = _normalize_dept(case_scope.normalized_department())
+        tracks = [
+            t
+            for t in tracks
+            if not _safe_str(t.get("department"))
+            or _normalize_dept(t.get("department")) == allowed_dept
+        ]
     if restricted_viewer:
         # 医生/受限演示账号仅查看已确认问题（顶层与嵌套历史统一隐藏 S04-S07、unverifiable 及内部原因码）
         sanitized_tracks: list[dict[str, Any]] = []

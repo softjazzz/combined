@@ -1403,3 +1403,442 @@ def test_r4_historical_evidence_isolation_cross_day_replay_and_late_first_submis
     assert tr_after_late["track_status"] == "rectified"
     assert tr_after_late["last_checked_date"] == CUT3[:10]
     engine.dispose()
+
+
+def test_r5_s1_transfer_after_dawn_read_permission_and_unknown_attribution(monkeypatch):
+    """R5 S1：凌晨 A 科入账后中午转 B 科并复查，读取端按当前权威归属授权；归属不明严禁借旧名单放行。"""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy.pool import StaticPool
+    from app.routers import running_qc_workspace as ws_router
+    from app.services import running_qc_scheduled_pipeline as pipe
+
+    DepartmentCaseScope = ws_router.DepartmentCaseScope
+
+    engine = sa.create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    create_running_qc_tracking_tables(engine)
+    create_running_qc_analytics_snapshot_tables(engine)
+    tracking = RunningQCTrackingService(factory)
+
+    dawn_case = {
+        **REF,
+        "patient_name": "测试患者",
+        "department": "A",
+        "department_confidence": "verified",
+        "attending_doctor": "王医生",
+        "roster_status": "VERIFIED",
+        "verified_inpatient": True,
+        "is_trial": False,
+        "bed_no": "A-01",
+        "bed_reliable": True,
+    }
+    dawn_item = {
+        **REF,
+        "rule_id": RULE,
+        "rule_name": "入院记录时限",
+        "status": "non_compliant",
+        "business_status_code": "S02",
+        "reason_code": "missing_doc",
+        "customer_conclusion": "A_EARLY",
+        "evidence_excerpt": "A_EARLY_QUOTE",
+    }
+    pipe.sync_running_batch_to_tracking_and_analytics(
+        factory,
+        run_key="scheduled-r5-s1-early-A",
+        source_id=SRC,
+        institute_id=INST,
+        qc_date=DAY1,
+        evaluation_cutoff=CUT1,
+        evaluated_rule_ids=[RULE],
+        frozen_cases=[dawn_case],
+        items=[dawn_item],
+    )
+
+    live_state: dict[str, Any] = {
+        "rows": [
+            {
+                **dawn_case,
+                "department": "B",
+                "attending_doctor": "李医生",
+                "bed_no": "B-02",
+            }
+        ],
+        "as_of": f"{DAY1}T12:00:00+08:00",
+    }
+
+    def _read_roster_snap(_req, _source_id: str, case_ref=None, _as_of=None):
+        rows = live_state["rows"]
+        if case_ref is not None:
+            rows = [
+                r
+                for r in rows
+                if r["institute_id"] == case_ref.institute_id
+                and r["patient_id"] == case_ref.patient_id
+                and r["visit_id"] == case_ref.visit_id
+            ]
+        return {
+            "source_id": SRC,
+            "as_of": live_state["as_of"],
+            "rows": deepcopy(rows),
+            "materials": {},
+        }
+
+    async def _fake_eval(case, **_kw):
+        return [
+            {
+                **REF,
+                "rule_id": RULE,
+                "rule_name": "入院记录时限",
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "missing_doc",
+                "customer_conclusion": "B_LATER",
+                "evidence_excerpt": "B_LATER_QUOTE",
+            }
+        ]
+
+    current_user_holder: dict[str, Any] = {
+        "user": {"id": "admin-1", "roles": ["admin"], "institute_id": INST},
+        "scope": None,
+    }
+
+    app = FastAPI()
+    app.include_router(ws_router.router)
+    app.state.running_qc_tracking_service = tracking
+    app.dependency_overrides[ws_router.get_current_user] = lambda: current_user_holder["user"]
+
+    from app.services import running_qc as running_qc_mod
+
+    monkeypatch.setattr(ws_router, "_read_roster_snapshot", _read_roster_snap)
+    monkeypatch.setattr(ws_router, "_evaluate_single_running_case", _fake_eval)
+    monkeypatch.setattr(
+        running_qc_mod,
+        "load_running_case",
+        lambda _snap, _ref, allow_verified=True: SimpleNamespace(
+            **REF,
+            is_trial=False,
+            cutoff=datetime.fromisoformat(live_state["as_of"]),
+            roster_status="VERIFIED",
+            as_of=live_state["as_of"],
+            evaluation_cutoff=live_state["as_of"],
+            data_cutoff_time=live_state["as_of"],
+            material_digest="r5-digest-b",
+            department="B",
+            attending_doctor="李医生",
+            materials={},
+        ),
+    )
+    monkeypatch.setattr(
+        ws_router,
+        "resolve_request_clinical_source_id",
+        lambda _req, sid=None: sid or SRC,
+    )
+    monkeypatch.setattr(
+        ws_router,
+        "_resolve_actor_and_scope",
+        lambda _req, u, require_manual_write=False: (
+            {
+                "actor_id": u["id"],
+                "roles": u["roles"],
+                "institute_id": INST,
+                "is_global_institute": False,
+                "is_privileged": "admin" in u["roles"],
+            },
+            current_user_holder["scope"],
+            False,
+        ),
+    )
+
+    with TestClient(app) as client:
+        # 管理员对转至 B 科的患者执行手动复查，写入 B_LATER / B_LATER_QUOTE
+        recheck = client.post(
+            "/api/v1/qc/running/jobs/manual",
+            json={"record_refs": [REF], "rule_ids": [RULE]},
+        )
+        assert recheck.status_code == 200
+
+        # 原 A 科主任不得读取 B 科新缺陷或实时列表
+        current_user_holder["user"] = {"id": "dir-A", "roles": ["department_director"], "institute_id": INST}
+        current_user_holder["scope"] = DepartmentCaseScope(institute_id=INST, department="A")
+        resp_a = client.get(f"/api/v1/qc/running/records/{REF['visit_id']}/tracking", params={"institute_id": INST, "patient_id": REF["patient_id"]})
+        assert resp_a.status_code == 404
+        assert "B_LATER" not in resp_a.text
+        assert "B_LATER_QUOTE" not in resp_a.text
+        list_a_live = client.get("/api/v1/qc/running/records")
+        assert list_a_live.status_code == 200
+        assert list_a_live.json()["data"]["items"] == []
+
+        # 历史日期查询（显式 qc_date=DAY1）仍按凌晨冻结快照返回 A 科当时归属，不泄露 B 科新缺陷
+        list_a_hist = client.get("/api/v1/qc/running/records", params={"qc_date": DAY1})
+        assert list_a_hist.status_code == 200
+        assert len(list_a_hist.json()["data"]["items"]) == 1
+        assert list_a_hist.json()["data"]["items"][0]["department"] == "A"
+
+        # 现 B 科主任可正常查看当下结果及 B_LATER 引文
+        current_user_holder["user"] = {"id": "dir-B", "roles": ["department_director"], "institute_id": INST}
+        current_user_holder["scope"] = DepartmentCaseScope(institute_id=INST, department="B")
+        resp_b = client.get(f"/api/v1/qc/running/records/{REF['visit_id']}/tracking", params={"institute_id": INST, "patient_id": REF["patient_id"]})
+        assert resp_b.status_code == 200
+        assert "B_LATER" in resp_b.text
+        assert "B_LATER_QUOTE" in resp_b.text
+
+        # 无关 C 科主任继续拒绝
+        current_user_holder["user"] = {"id": "dir-C", "roles": ["department_director"], "institute_id": INST}
+        current_user_holder["scope"] = DepartmentCaseScope(institute_id=INST, department="C")
+        resp_c = client.get(f"/api/v1/qc/running/records/{REF['visit_id']}/tracking", params={"institute_id": INST, "patient_id": REF["patient_id"]})
+        assert resp_c.status_code == 404
+
+        # 实时归属不明（空科室或底册缺失）时严禁借凌晨 A 科旧名单放行
+        live_state["rows"] = [{**dawn_case, "department": "", "department_confidence": "unknown"}]
+        current_user_holder["scope"] = DepartmentCaseScope(institute_id=INST, department="A")
+        assert client.get(f"/api/v1/qc/running/records/{REF['visit_id']}/tracking", params={"institute_id": INST, "patient_id": REF["patient_id"]}).status_code == 404
+        live_state["rows"] = []
+        assert client.get(f"/api/v1/qc/running/records/{REF['visit_id']}/tracking", params={"institute_id": INST, "patient_id": REF["patient_id"]}).status_code == 404
+
+    engine.dispose()
+
+
+def test_r5_s2_legacy_fallback_evidence_attribution_and_timezone_comparison():
+    """R5 S2：整改/无法核实状态转换严禁借用首日旧引文；无批次号回退按带时区时间比较，缺失/非法时间不采信。"""
+    from sqlalchemy.pool import StaticPool
+    from app.services import running_qc_analytics as analytics_mod
+    from app.services import running_qc_scheduled_pipeline as pipe
+
+    for second_status, extra_fields, expect_unverifiable, expect_summary, expect_excerpt in [
+        ("S01", {"customer_conclusion": "Summary day2", "evidence_excerpt": "Evidence day2"}, False, "Summary day2", "Evidence day2"),
+        ("S01", {"customer_conclusion": "", "evidence_excerpt": ""}, None, None, ""),
+        ("S07", {"customer_conclusion": "Summary day2", "evidence_excerpt": "Evidence day2"}, False, "Summary day2", "Evidence day2"),
+        ("S07", {"customer_conclusion": "", "evidence_excerpt": ""}, None, None, ""),
+    ]:
+        engine = sa.create_engine(
+            "sqlite://",
+            poolclass=StaticPool,
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+        factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        create_running_qc_tracking_tables(engine)
+        create_running_qc_analytics_snapshot_tables(engine)
+        tracking = RunningQCTrackingService(factory)
+
+        case_meta = {**REF, "department": "心血管内科", "attending_doctor": "张明", "roster_status": "VERIFIED", "is_trial": False}
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key="r5-s2-d1",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=DAY1,
+            evaluation_cutoff=CUT1,
+            evaluated_rule_ids=[RULE],
+            frozen_cases=[case_meta],
+            items=[
+                {
+                    **REF,
+                    "rule_id": RULE,
+                    "status": "non_compliant",
+                    "business_status_code": "S02",
+                    "reason_code": "missing_doc",
+                    "customer_conclusion": "Summary day1",
+                    "evidence_excerpt": "Evidence day1",
+                }
+            ],
+        )
+        d2_item = (
+            {
+                **REF,
+                "rule_id": RULE,
+                "status": "compliant",
+                "business_status_code": "S01",
+                **extra_fields,
+            }
+            if second_status == "S01"
+            else {
+                **REF,
+                "rule_id": RULE,
+                "status": "technical_error",
+                "business_status_code": "S07",
+                "reason_code": "model_invalid_output",
+                **extra_fields,
+            }
+        )
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key="r5-s2-d2",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=CUT2[:10],
+            evaluation_cutoff=CUT2,
+            evaluated_rule_ids=[RULE],
+            frozen_cases=[case_meta],
+            items=[d2_item],
+        )
+        tr = tracking.list_case_tracks(source_id=SRC, **REF)[0]
+        hrun = {
+            "id": tr["latest_run_id"],
+            "source_id": SRC,
+            "institute_id": INST,
+            "qc_date": CUT2[:10],
+            "evaluation_cutoff": CUT2,
+            "trigger_mode": "scheduled",
+            "summary": {"case_snapshots": [case_meta]},
+        }
+        _, issues = analytics_mod._project_fallback_cases_and_issues_from_legacy_run(hrun, [tr])
+        assert len(issues) == 1
+        if expect_summary is not None:
+            assert issues[0]["summary_text"] == expect_summary
+        assert issues[0]["evidence_excerpt"] == expect_excerpt
+        if expect_unverifiable is not None:
+            assert issues[0]["historical_evidence_unverifiable"] is expect_unverifiable
+        assert issues[0]["summary_text"] != "Summary day1"
+        assert issues[0]["evidence_excerpt"] != "Evidence day1"
+
+        # 模拟旧版无内嵌证据字段的历史行（但 latest_run_id 已被 Day2 S01/S07 更新）：严禁借用首日 evidence
+        stripped_hist = [
+            {k: v for k, v in h.items() if k not in {"summary_text", "evidence_excerpt", "source_document", "remediation_suggestion"}}
+            for h in tr["history"]
+        ]
+        _, legacy_issues = analytics_mod._project_fallback_cases_and_issues_from_legacy_run(
+            hrun, [{**tr, "history": stripped_hist}]
+        )
+        assert len(legacy_issues) == 1
+        assert legacy_issues[0]["summary_text"] == ""
+        assert legacy_issues[0]["evidence_excerpt"] == ""
+        assert legacy_issues[0]["historical_evidence_unverifiable"] is True
+
+        # 时区比较：2026-04-11T00:01:00Z (=08:01+08) 晚于 01:00+08，必须排除；缺失/非法时间戳必须排除；16:30Z (=次日00:30+08) 允许
+        tz_run = {**hrun, "id": "legacy-tz-run", "qc_date": DAY1, "evaluation_cutoff": f"{DAY1}T01:00:00+08:00"}
+        _, tz_later = analytics_mod._project_fallback_cases_and_issues_from_legacy_run(
+            tz_run,
+            [{**tr, "history": [{"qc_date": DAY1, "checked_at": f"{DAY1}T00:01:00Z", "track_status": "new", "business_status_code": "S02", "summary_text": "later"}]}],
+        )
+        assert tz_later == []
+        _, tz_missing = analytics_mod._project_fallback_cases_and_issues_from_legacy_run(
+            tz_run,
+            [{**tr, "history": [{"qc_date": DAY1, "checked_at": "", "track_status": "new", "business_status_code": "S02", "summary_text": "missing"}]}],
+        )
+        assert tz_missing == []
+        _, tz_earlier = analytics_mod._project_fallback_cases_and_issues_from_legacy_run(
+            tz_run,
+            [{**tr, "history": [{"qc_date": DAY1, "checked_at": "2026-04-10T16:30:00Z", "track_status": "new", "business_status_code": "S02", "summary_text": "valid", "evidence_excerpt": "valid_q"}]}],
+        )
+        assert len(tz_earlier) == 1
+        assert tz_earlier[0]["summary_text"] == "valid"
+        engine.dispose()
+
+
+def test_r5_b3_out_of_order_late_first_submission_and_newer_ok_first():
+    """R5 B3：乱序迟到首交 S01/S07/S02 按当时前态入账且不覆写较新冻结日或当前追踪；较新日先合规时旧日迟到违规不复活开放缺陷。"""
+    from sqlalchemy.pool import StaticPool
+    from app.services import running_qc_scheduled_pipeline as pipe
+
+    cuts = {1: CUT1, 2: CUT2, 3: CUT3}
+    case_meta = {**REF, "department": "心血管内科", "attending_doctor": "张明", "roster_status": "VERIFIED", "is_trial": False}
+
+    def _run_sequence(pairs: list[tuple[int, str]]):
+        engine = sa.create_engine(
+            "sqlite://",
+            poolclass=StaticPool,
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+        factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        create_running_qc_tracking_tables(engine)
+        snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+        tracking = RunningQCTrackingService(factory)
+        outputs = []
+        for day_idx, st in pairs:
+            c = cuts[day_idx]
+            raw_item = (
+                {
+                    **REF,
+                    "rule_id": RULE,
+                    "status": "non_compliant",
+                    "business_status_code": "S02",
+                    "reason_code": "missing_doc",
+                }
+                if st == "S02"
+                else (
+                    {
+                        **REF,
+                        "rule_id": RULE,
+                        "status": "compliant",
+                        "business_status_code": "S01",
+                    }
+                    if st == "S01"
+                    else {
+                        **REF,
+                        "rule_id": RULE,
+                        "status": "technical_error",
+                        "business_status_code": "S07",
+                        "reason_code": "model_invalid_output",
+                    }
+                )
+            )
+            raw_item["customer_conclusion"] = f"Summary day{day_idx}"
+            raw_item["evidence_excerpt"] = f"Evidence day{day_idx}"
+            saved = pipe.sync_running_batch_to_tracking_and_analytics(
+                factory,
+                run_key=f"r5-b3-scheduled-{day_idx}",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date=c[:10],
+                evaluation_cutoff=c,
+                evaluated_rule_ids=[RULE],
+                frozen_cases=[case_meta],
+                items=[raw_item],
+            )
+            with factory() as ses:
+                snaps = [
+                    (str(r["qc_date"]), r["issue_state"], r.get("evidence_excerpt"))
+                    for r in ses.execute(sa.select(snap_tables[1])).mappings().all()
+                ]
+            live_tracks = tracking.list_case_tracks(source_id=SRC, **REF)
+            outputs.append(
+                {
+                    "day": day_idx,
+                    "counts": saved["counts"],
+                    "snapshots": snaps,
+                    "live": [(t["track_status"], t["last_checked_date"]) for t in live_tracks],
+                    "history_dates": [h["qc_date"] for h in live_tracks[0]["history"]] if live_tracks else [],
+                }
+            )
+        engine.dispose()
+        return outputs
+
+    # 1) D1 S02 -> D3 S01 -> D2 S01（迟到整改首交）
+    ooo = _run_sequence([(1, "S02"), (3, "S01"), (2, "S01")])
+    assert ooo[2]["counts"]["rectified_issues"] == 1
+    assert (CUT2[:10], "rectified", "Evidence day2") in ooo[2]["snapshots"]
+    assert (CUT3[:10], "rectified", "Evidence day3") in ooo[2]["snapshots"]
+    assert ooo[2]["live"] == [("rectified", CUT3[:10])]
+    assert ooo[2]["history_dates"] == [DAY1, CUT2[:10], CUT3[:10]]
+
+    # 2) D1 S02 -> D3 S02 -> D2 S01（迟到整改不影响 D3 持续状态）
+    rec = _run_sequence([(1, "S02"), (3, "S02"), (2, "S01")])
+    assert rec[2]["counts"]["rectified_issues"] == 1
+    assert (CUT2[:10], "rectified", "Evidence day2") in rec[2]["snapshots"]
+    assert rec[2]["live"] == [("persisting", CUT3[:10])]
+    assert rec[2]["history_dates"] == [DAY1, CUT2[:10], CUT3[:10]]
+
+    # 3) D1 S02 -> D3 S02 -> D2 S07（迟到无法核实首交）
+    err = _run_sequence([(1, "S02"), (3, "S02"), (2, "S07")])
+    assert err[2]["counts"]["unverifiable_issues"] == 1
+    assert err[2]["counts"]["uncompleted_or_abnormal"] == 1
+    assert (CUT2[:10], "unverifiable", "Evidence day2") in err[2]["snapshots"]
+    assert err[2]["live"] == [("persisting", CUT3[:10])]
+    assert err[2]["history_dates"] == [DAY1, CUT2[:10], CUT3[:10]]
+
+    # 4) D3 S01 -> D1 S02（较新日先合规无缺陷行，旧日迟到违规不得复活当前开放缺陷）
+    ok_first = _run_sequence([(3, "S01"), (1, "S02")])
+    assert ok_first[0]["live"] == []
+    assert ok_first[1]["counts"]["new_issues"] == 1
+    assert ok_first[1]["snapshots"] == [(DAY1, "new", "Evidence day1")]
+    assert ok_first[1]["live"] == []
