@@ -986,14 +986,6 @@ _SNAPSHOT_SOURCE_FIELDS.update({
         "document_status",
         "record_content",
     ),
-    "nursing_record": (
-        "document_id",
-        "document_title",
-        *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
-        "last_modified_datetime",
-        "record_content",
-        "document_status",
-    ),
     "surgery_safecheck_record": (
         "document_id",
         "document_title",
@@ -1003,6 +995,9 @@ _SNAPSHOT_SOURCE_FIELDS.update({
         "record_content",
     ),
 })
+
+
+_RUNNING_ONLY_SNAPSHOT_SOURCE_KEYS = frozenset({"nursing_record"})
 
 
 class SourceEvidenceUnavailable(Exception):
@@ -1127,7 +1122,10 @@ class SnapshotSourceRows:
         material_scope: Mapping[str, Any] | None = None,
     ) -> SnapshotSourceRows:
         normalized_source = str(source_key or "").strip().lower()
-        if normalized_source not in _SNAPSHOT_SOURCE_FIELDS:
+        if (
+            normalized_source not in _SNAPSHOT_SOURCE_FIELDS
+            and normalized_source not in _RUNNING_ONLY_SNAPSHOT_SOURCE_KEYS
+        ):
             raise SourceEvidenceUnavailable()
         if isinstance(limit_rows, bool) or not isinstance(limit_rows, int) or limit_rows < 1:
             raise ValueError("limit_rows must be a positive int")

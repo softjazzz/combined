@@ -1846,7 +1846,6 @@ def test_snapshot_reader_whitelist_preserves_historical_fields_outside_current_p
         "exam_master",
         "inpat_drug_order",
         "inpat_nondrug_order",
-        "nursing_record",
         "surgery_application",
         "inpat_registration",
         "labtest_master",
