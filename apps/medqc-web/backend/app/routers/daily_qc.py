@@ -13,6 +13,7 @@ from ..core.response import success_response
 from ..services.daily_qc import service
 from ..services.daily_qc.contracts import PlanInput
 from ..services.daily_qc.store import PlanConflict
+from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
 
 
 router = APIRouter(prefix="/api/v1/qc/daily-schedules", tags=["daily-qc-schedules"])
@@ -26,9 +27,21 @@ def store_dependency():
 
 
 def authorized(current_user=Depends(get_current_user), store=Depends(store_dependency)):
+    if is_restricted_demo_account(current_user):
+        raise HTTPException(403, "演示账号禁止修改定时质控配置")
     actor_id = str(current_user.get("id") or "")
     person = service.require_manager(store, actor_id)
     return store, actor_id, service.can_manage_all_owners(person)
+
+
+def authorized_viewer(
+    current_user=Depends(get_current_user), store=Depends(store_dependency)
+):
+    actor_id = str(current_user.get("id") or "")
+    person = service.require_schedule_viewer(store, actor_id)
+    all_owners = service.can_view_all_schedule_owners(person)
+    scoped_inst = service._scoped_institute(person)
+    return store, actor_id, all_owners, scoped_inst
 
 
 @router.get("/options")
@@ -47,13 +60,19 @@ def options(
 
 
 @router.get("")
-def list_plans(request: Request, context=Depends(authorized)):
-    store, actor, all_owners = context
+def list_plans(request: Request, context=Depends(authorized_viewer)):
+    store, actor, all_owners, scoped_inst = context
     try:
         rows = [
             service.project_plan(row)
             for row in store.list(actor, all_owners=all_owners)
         ]
+        if scoped_inst is not None and all_owners:
+            rows = [
+                row
+                for row in rows
+                if str(row.get("institute_id") or "") == scoped_inst
+            ]
     except SQLAlchemyError as exc:
         raise HTTPException(503, "定时质控存储未就绪，请先执行064迁移") from exc
     return success_response(
@@ -121,9 +140,16 @@ def delete_plan(plan_id: UUID, context=Depends(authorized)):
 
 
 @router.get("/{plan_id}/runs")
-def history(plan_id: UUID, context=Depends(authorized)):
-    store, actor, all_owners = context
+def history(plan_id: UUID, context=Depends(authorized_viewer)):
+    store, actor, all_owners, scoped_inst = context
     try:
+        if scoped_inst is not None and all_owners:
+            plan_row = store.current(str(plan_id))
+            if not plan_row:
+                raise KeyError("plan_not_found")
+            plan_def = service.project_plan(plan_row)
+            if str(plan_def.get("institute_id") or "") != scoped_inst:
+                raise KeyError("plan_not_found")
         return success_response(
             {
                 "items": [

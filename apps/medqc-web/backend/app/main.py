@@ -387,9 +387,11 @@ def create_app() -> FastAPI:
     app.include_router(payment_monitoring_router.router)
     app.include_router(product_activation_router.router)
     app.include_router(quality_reports_router.router)
-    from .routers import daily_qc
+    from .routers import daily_qc, running_qc_analytics, running_qc_workspace
 
     app.include_router(daily_qc.router)
+    app.include_router(running_qc_workspace.router)
+    app.include_router(running_qc_analytics.router)
     app.include_router(staff_work_analysis_router.router)
     app.include_router(manual_quality_reports_router.router)
     app.include_router(manual_defect_reviews_router.router)

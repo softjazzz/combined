@@ -23,6 +23,7 @@ from ...database.models.cdm import (
 from ..case_identity import CaseRef, CaseRefInput, normalize_case_refs
 from ..discharge_time import select_discharge_time
 from ..clinical_scene_admission import resolve_scene
+from ..luxian_0609.clinical_material_policy import is_valid_admission_record_content
 from ..validation_material_source import is_explicitly_invalid_document_status
 
 CUSTOMER_TEST_INSTITUTE_ID = "CUSTOMER_TEST"
@@ -49,6 +50,48 @@ _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 def _shanghai_today() -> date:
     return datetime.now(_SHANGHAI_TZ).date()
+
+
+def _parse_cutoff_bounds(raw: Optional[str]) -> tuple[Optional[datetime], Optional[datetime]]:
+    """解析运行质控冻结截止时刻，返回 ``(cutoff_utc, cutoff_local)``。"""
+    text = _safe_text(raw)
+    if not text:
+        return None, None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_SHANGHAI_TZ)
+    return dt.astimezone(timezone.utc), dt.astimezone(_SHANGHAI_TZ)
+
+
+def _value_after_running_cutoff(
+    value: Any,
+    cutoff_utc: Optional[datetime],
+    cutoff_local: Optional[datetime],
+) -> bool:
+    if cutoff_utc is None or cutoff_local is None or value in (None, ""):
+        return False
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=_SHANGHAI_TZ)
+        return dt.astimezone(timezone.utc) > cutoff_utc
+    if isinstance(value, date):
+        return value > cutoff_local.date()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_SHANGHAI_TZ)
+            return dt.astimezone(timezone.utc) > cutoff_utc
+        except ValueError:
+            parsed_day = _as_date(text)
+            if parsed_day is not None:
+                return parsed_day > cutoff_local.date()
+    return False
 
 
 def _escape_like(value: str) -> str:
@@ -408,11 +451,13 @@ class RecordRepository:
         start_date: Optional[str],
         end_date: Optional[str],
         keyword: Optional[str],
+        running_as_of: Optional[str] = None,
         _metadata_only: bool = False,
         _private_identity_collector: Callable[[str, Any], None] | None = None,
         _load_verified_status: bool = True,
     ) -> List[Dict[str, Any]]:
         """按三坐标读取原始临床执行锚点，禁止按 visit 串病例。"""
+        cutoff_utc, cutoff_local = _parse_cutoff_bounds(running_as_of)
         missing_refs = [
             ref for ref in normalize_case_refs(record_refs) if ref not in excluded_record_refs
         ]
@@ -441,7 +486,8 @@ class RecordRepository:
             "name", "mr_no", "inpat_no", "discharge_dept_name", "admission_dept_name",
             "admission_datetime", "discharge_datetime"))
         admission_rows = source_rows(AdmissionRecord, ("institute_id", "patient_id", "visit_id",
-            "name", "mr_no", "inpat_no", "dept_name", "attending_physician_sign", "admission_datetime"))
+            "name", "mr_no", "inpat_no", "dept_name", "attending_physician_sign",
+            "admission_datetime", "document_status"))
         _capture_private_orm_identities(_private_identity_collector, "discharge_record", discharge_rows)
         _capture_private_orm_identities(_private_identity_collector, "inpat_registration", registration_rows)
         _capture_private_orm_identities(_private_identity_collector, "admission_record", admission_rows)
@@ -469,13 +515,16 @@ class RecordRepository:
             except (OperationalError, ProgrammingError):
                 projection_rows = []
             for row in projection_rows:
+                verified_at_val = getattr(row, "verified_at", None)
+                if _value_after_running_cutoff(verified_at_val, cutoff_utc, cutoff_local):
+                    continue
                 ref = CaseRef.from_mapping(row.__dict__)
                 existing = projection_by_ref.get(ref)
                 if existing is None or (
-                    getattr(row, "verified_at", None) is not None
+                    verified_at_val is not None
                     and (
                         getattr(existing, "verified_at", None) is None
-                        or getattr(row, "verified_at", None) > getattr(existing, "verified_at", None)
+                        or verified_at_val > getattr(existing, "verified_at", None)
                     )
                 ):
                     projection_by_ref[ref] = row
@@ -486,10 +535,13 @@ class RecordRepository:
         anchor_by_ref: Dict[CaseRef, Any] = {}
         registration_by_ref: Dict[CaseRef, Any] = {}
         admission_by_ref: Dict[CaseRef, Any] = {}
+        admission_rows_by_ref: Dict[CaseRef, List[Any]] = {}
         for row in registration_rows:
             registration_by_ref.setdefault(CaseRef.from_mapping(row.__dict__), row)
         for row in admission_rows:
-            admission_by_ref.setdefault(CaseRef.from_mapping(row.__dict__), row)
+            ref = CaseRef.from_mapping(row.__dict__)
+            admission_rows_by_ref.setdefault(ref, []).append(row)
+            admission_by_ref.setdefault(ref, row)
         for row in [*registration_rows, *admission_rows]:
             ref = CaseRef.from_mapping(row.__dict__)
             anchor_by_ref.setdefault(ref, row)
@@ -568,13 +620,32 @@ class RecordRepository:
 
             discharge_source = discharge_by_ref.get(ref)
             death_source = death_by_ref.get(ref)
+            # 指定运行质控冻结截止时刻（如午夜 00:00）时，屏蔽晚于截止时刻的出院/死亡事实，
+            # 严禁以查询时已出院的状态倒推覆盖午夜在院冻结名单。
+            reg_discharge_dt = getattr(registration_source, "discharge_datetime", None)
+            if _value_after_running_cutoff(reg_discharge_dt, cutoff_utc, cutoff_local):
+                reg_discharge_dt = None
+            effective_discharge_source = discharge_source
+            if effective_discharge_source is not None and cutoff_utc is not None:
+                disc_t = getattr(effective_discharge_source, "discharge_time", None)
+                disc_d = getattr(effective_discharge_source, "discharge_date", None)
+                if _value_after_running_cutoff(disc_t or disc_d, cutoff_utc, cutoff_local):
+                    effective_discharge_source = None
+            effective_death_source = death_source
+            if effective_death_source is not None and cutoff_utc is not None:
+                if _value_after_running_cutoff(
+                    getattr(effective_death_source, "death_datetime", None),
+                    cutoff_utc,
+                    cutoff_local,
+                ):
+                    effective_death_source = None
             discharge_selection = select_discharge_time(
-                registration=getattr(registration_source, "discharge_datetime", None),
-                document_date=getattr(discharge_source, "discharge_date", None),
-                document_time=getattr(discharge_source, "discharge_time", None),
-                document_status=getattr(discharge_source, "document_status", None),
-                death_time=getattr(death_source, "death_datetime", None),
-                death_status=getattr(death_source, "document_status", None),
+                registration=reg_discharge_dt,
+                document_date=getattr(effective_discharge_source, "discharge_date", None),
+                document_time=getattr(effective_discharge_source, "discharge_time", None),
+                document_status=getattr(effective_discharge_source, "document_status", None),
+                death_time=getattr(effective_death_source, "death_datetime", None),
+                death_status=getattr(effective_death_source, "document_status", None),
             )
             discharge_datetime = discharge_selection.value
             verified_status, verified_source, verified_at = _resolve_verified_projection_status(
@@ -582,9 +653,9 @@ class RecordRepository:
             )
             scene = resolve_scene(
                 discharge=discharge_selection,
-                document_present=(discharge_source is not None or death_source is not None),
+                document_present=(effective_discharge_source is not None or effective_death_source is not None),
                 document_invalid=is_explicitly_invalid_document_status(
-                    getattr(discharge_source, "document_status", None)
+                    getattr(effective_discharge_source, "document_status", None)
                 ),
                 verified_status=verified_status,
             )
@@ -633,10 +704,77 @@ class RecordRepository:
                     if value
                 ):
                     continue
-            # 展示来源与入院业务时间分别取值，登记空值不能遮蔽入院文书。
-            admission_datetime = getattr(
-                admission_by_ref.get(ref), "admission_datetime", None
-            ) or getattr(registration_by_ref.get(ref), "admission_datetime", None)
+            # 严格区分有效非空入院记录（A）与可靠住院登记时间（B）：
+            # 空白/删除/撤销/作废入院文书及其残留时间绝不能单独构成入院依据。
+            candidate_adm_rows = [
+                adm_row
+                for adm_row in admission_rows_by_ref.get(ref, [])
+                if not _value_after_running_cutoff(
+                    getattr(adm_row, "admission_datetime", None),
+                    cutoff_utc,
+                    cutoff_local,
+                )
+            ]
+            valid_status_adm_rows = [
+                adm_row
+                for adm_row in candidate_adm_rows
+                if not is_explicitly_invalid_document_status(
+                    getattr(adm_row, "document_status", None)
+                )
+                and (
+                    getattr(adm_row, "document_status", None) is None
+                    or isinstance(getattr(adm_row, "document_status", None), str)
+                )
+            ]
+            valid_admission_doc_rows = (
+                valid_status_adm_rows
+                if _metadata_only
+                else [
+                    adm_row
+                    for adm_row in valid_status_adm_rows
+                    if is_valid_admission_record_content(adm_row)
+                ]
+            )
+            has_valid_admission_record = bool(valid_admission_doc_rows)
+            display_doc_admission_datetime = next(
+                (
+                    getattr(adm_row, "admission_datetime", None)
+                    for adm_row in valid_status_adm_rows
+                    if getattr(adm_row, "admission_datetime", None) not in (None, "")
+                ),
+                None,
+            )
+            basis_doc_admission_datetime = next(
+                (
+                    getattr(adm_row, "admission_datetime", None)
+                    for adm_row in valid_admission_doc_rows
+                    if getattr(adm_row, "admission_datetime", None) not in (None, "")
+                ),
+                None,
+            )
+            reg_admission_datetime = getattr(registration_source, "admission_datetime", None)
+            if _value_after_running_cutoff(reg_admission_datetime, cutoff_utc, cutoff_local):
+                reg_admission_datetime = None
+            has_reg_admission_time = reg_admission_datetime not in (None, "")
+            has_doc_admission_time = basis_doc_admission_datetime not in (None, "")
+            admission_datetime = display_doc_admission_datetime or reg_admission_datetime
+            basis_sources: List[str] = []
+            if has_valid_admission_record:
+                basis_sources.append("admission_record")
+            if has_reg_admission_time:
+                basis_sources.append("inpat_registration")
+            basis_time_sources: List[str] = []
+            if has_doc_admission_time:
+                basis_time_sources.append("admission_record")
+            if has_reg_admission_time:
+                basis_time_sources.append("inpat_registration")
+            basis_type = (
+                "AB"
+                if (has_valid_admission_record and has_reg_admission_time)
+                else ("A" if has_valid_admission_record else ("B" if has_reg_admission_time else "none"))
+            )
+            basis_eligible = basis_type != "none"
+            basis_time_trusted = bool(basis_time_sources)
             if not _record_dates_match_range(
                 date_field=date_field_value,
                 admission_datetime=admission_datetime,
@@ -669,6 +807,16 @@ class RecordRepository:
                     "qc_discharge_datetime": _to_iso_datetime(discharge_datetime),
                     "qc_discharge_horizon_source": discharge_selection.source,
                     "qc_discharge_horizon_conflict": discharge_selection.conflict,
+                    "has_valid_admission_record": has_valid_admission_record,
+                    "time_eligible": basis_time_trusted,
+                    "content_eligible": basis_eligible,
+                    "admission_basis": {
+                        "type": basis_type,
+                        "sources": basis_sources,
+                        "time_source": basis_time_sources,
+                        "time_trusted": basis_time_trusted,
+                        "eligible": basis_eligible,
+                    },
                     "medical_text": medical_text,
                     "medical_text_length": len(medical_text),
                 }
@@ -1178,6 +1326,7 @@ class RecordRepository:
         record_ids: Optional[Sequence[str]] = None,
         record_refs: Optional[Sequence[CaseRefInput]] = None,
         sync_scope: Optional[str] = None,
+        running_as_of: Optional[str] = None,
         _metadata_only: bool = False,
         _private_identity_collector: Callable[[str, Any], None] | None = None,
         institute_id: Optional[str] = None,
@@ -1203,7 +1352,8 @@ class RecordRepository:
                                                   include_test_records=effective_include_test)
                     collected.extend(repository.collect_records(scope=scope, department=department, doctor=doctor,
                         date_field=date_field, start_date=start_date, end_date=end_date, keyword=keyword,
-                        record_refs=group, sync_scope=sync_scope, _private_identity_collector=_private_identity_collector,
+                        record_refs=group, sync_scope=sync_scope, running_as_of=running_as_of,
+                        _private_identity_collector=_private_identity_collector,
                         institute_id=institute_id, include_test_records=effective_include_test,
                         verified_aliases=verified_aliases if schema is None else frozenset(),
                         _metadata_only=_metadata_only, _load_verified_status=_load_verified_status))
@@ -1332,6 +1482,7 @@ class RecordRepository:
                     session, record_refs=refs[offset:offset + 128], excluded_record_refs=set(),
                     scope=scope, department=department, doctor=doctor, date_field=date_field,
                     start_date=start_date, end_date=end_date, keyword=keyword,
+                    running_as_of=running_as_of,
                     _private_identity_collector=_private_identity_collector, _metadata_only=_metadata_only,
                     _load_verified_status=_load_verified_status,
                 ))

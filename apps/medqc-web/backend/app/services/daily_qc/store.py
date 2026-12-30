@@ -77,6 +77,28 @@ class ScheduleStore:
                 ).mappings()
             ]
 
+    def find_running_plan(
+        self,
+        *,
+        institute_id: str | None = None,
+        owner_id: str | None = None,
+        all_owners: bool = True,
+    ):
+        """查找运行病历定时调度计划（按机构或最新计划复用既有 daily_qc_plans 表）。"""
+        rows = self.list(owner_id, all_owners=all_owners)
+        matched = []
+        for row in rows:
+            try:
+                definition = json.loads(row.get("definition_json") or "{}")
+            except Exception:
+                continue
+            if str(definition.get("scope") or "").strip().lower() != "running":
+                continue
+            if institute_id and str(definition.get("institute_id") or "").strip() != str(institute_id).strip():
+                continue
+            matched.append(row)
+        return matched[0] if matched else None
+
     def history(self, plan_id, owner_id, *, all_owners: bool = False):
         with self.sessions() as session:
             conds = [self.plans.c.id == plan_id]

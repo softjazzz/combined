@@ -178,6 +178,101 @@ LX0609_CUSTOMER_RESULT_CONTRACT_ERROR = _LX0609_CUSTOMER_RESULT_CONTRACT_ERROR
 LX0609_ATTEMPT_FILTER_KEY = "_lx0609_attempt_id"
 LX0609_LEASE_FILTER_KEY = "_lx0609_lease_v1"
 
+_RUNNING_TERMINAL_ONLY_RULE_IDS_FALLBACK = frozenset(
+    {
+        "LX0609-08-01-01",
+        "LX0609-08-01-02",
+        "LX0609-08-01-04",
+        "LX0609-08-01-05",
+        "LX0609-08-02-01",
+        "LX0609-08-02-02",
+    }
+)
+
+
+def _running_terminal_only_rule_ids() -> frozenset[str]:
+    try:
+        from .running_qc_rules import RUNNING_TERMINAL_ONLY_RULE_IDS
+
+        return frozenset(str(r).strip().upper() for r in RUNNING_TERMINAL_ONLY_RULE_IDS)
+    except Exception:
+        return _RUNNING_TERMINAL_ONLY_RULE_IDS_FALLBACK
+
+
+def _normalize_result_scene_filter(
+    scene: Optional[str] = None,
+    scope: Optional[str] = None,
+) -> Optional[str]:
+    raw = _safe_text(scene or scope).strip().lower()
+    if raw in {"running", "inpatient"}:
+        return "running"
+    if raw in {"final", "discharged"}:
+        return "final"
+    return None
+
+
+def _resolve_batch_job_record_scene(
+    filters: Mapping[str, Any],
+    identity: Optional[tuple[str, str, str]],
+    fallback_scope: Any = None,
+    fallback_scene: Any = None,
+) -> str:
+    if identity is not None:
+        for raw_snapshot in filters.get("record_scene_snapshot") or []:
+            if not isinstance(raw_snapshot, Mapping):
+                continue
+            snapshot_identity = (
+                _safe_text(raw_snapshot.get("institute_id")),
+                _safe_text(raw_snapshot.get("patient_id")),
+                _safe_text(raw_snapshot.get("visit_id")),
+            )
+            if snapshot_identity != identity:
+                continue
+            snap_scene = _safe_text(
+                raw_snapshot.get("resolved_scene") or raw_snapshot.get("record_scene")
+            ).lower()
+            if snap_scene in {"running", "final"}:
+                return snap_scene
+    for raw in (
+        filters.get("query_scope"),
+        filters.get("scope"),
+        fallback_scope,
+        fallback_scene,
+    ):
+        val = _safe_text(raw).strip().lower()
+        if val in {"running", "inpatient"}:
+            return "running"
+        if val in {"final", "discharged"}:
+            return "final"
+    return "unknown"
+
+
+def _matches_result_scene(resolved_scene: str, target_scene: Optional[str]) -> bool:
+    if not target_scene:
+        return True
+    if target_scene == "running":
+        return resolved_scene == "running"
+    if target_scene == "final":
+        return resolved_scene != "running"
+    return True
+
+
+def _physical_table_columns(session: Any, table: Table) -> set[str]:
+    """返回物理表实际存在的列名集合（兼容仅创建子集列的旧库或单元测试内存表）。"""
+    declared = set(table.c.keys())
+    try:
+        conn = session.connection() if hasattr(session, "connection") else (
+            session.get_bind() if hasattr(session, "get_bind") else None
+        )
+        if conn is None:
+            return declared
+        insp = sa.inspect(conn)
+        if not insp.has_table(table.name, schema=table.schema):
+            return declared
+        return {str(c["name"]) for c in insp.get_columns(table.name, schema=table.schema)}
+    except Exception:
+        return declared
+
 
 def _job_counters(source: Mapping[str, Any]) -> dict[str, Any]:
     return {
@@ -3415,6 +3510,7 @@ class CustomQCWorkspaceService:
         record_refs: Optional[Sequence[CaseRefInput]] = None,
         sync_scope: Optional[str] = None,
         institute_id: Optional[str] = None,
+        running_as_of: Optional[str] = None,
         verified_aliases: frozenset[CaseRef] = frozenset(),
         _private_identity_collector: Callable[[str, Any], None] | None = None,
     ) -> List[Dict[str, Any]]:
@@ -3431,6 +3527,7 @@ class CustomQCWorkspaceService:
             record_refs=record_refs,
             sync_scope=sync_scope,
             **({"institute_id": institute_id} if institute_id is not None else {}),
+            **({"running_as_of": running_as_of} if running_as_of is not None else {}),
             **({"_private_identity_collector": _private_identity_collector} if _private_identity_collector is not None else {}),
         )
 
@@ -3573,6 +3670,54 @@ class CustomQCWorkspaceService:
             if DISPATCH_FILTER_KEY in base_filters:
                 raise ValueError("qc_dispatch 由任务服务冻结，调用方不得注入")
             formal_0609 = base_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
+            normalized_scope_value = _normalize_scope(scope)
+            if formal_0609 and normalized_scope_value == "running":
+                terminal_only = _running_terminal_only_rule_ids()
+                for key in (
+                    "rule_ids",
+                    "customer_rule_ids",
+                    "selected_rule_ids",
+                    "scoped_customer_rule_ids",
+                    "active_customer_rule_ids",
+                ):
+                    raw_ids = base_filters.get(key)
+                    if isinstance(raw_ids, list):
+                        base_filters[key] = [
+                            rid
+                            for rid in raw_ids
+                            if _safe_text(rid).upper() not in terminal_only
+                        ]
+                raw_rule_map = base_filters.get("record_rule_map")
+                if isinstance(raw_rule_map, dict):
+                    base_filters["record_rule_map"] = {
+                        k: [
+                            rid
+                            for rid in v
+                            if _safe_text(rid).upper() not in terminal_only
+                        ]
+                        if isinstance(v, list)
+                        else v
+                        for k, v in raw_rule_map.items()
+                    }
+                if isinstance(base_filters.get("scoped_customer_rule_ids"), list):
+                    base_filters["customer_rule_count"] = len(base_filters["scoped_customer_rule_ids"])
+                if isinstance(base_filters.get("rule_ids"), list):
+                    base_filters["execution_rule_count"] = len(base_filters["rule_ids"])
+                normalized_draft_ids = [
+                    rid
+                    for rid in normalized_draft_ids
+                    if _safe_text(rid).upper() not in terminal_only
+                ]
+                base_filters["excluded_terminal_only_rule_ids"] = sorted(terminal_only)
+                daily_sched = base_filters.get("daily_schedule")
+                if isinstance(daily_sched, Mapping) and daily_sched.get("running_as_of"):
+                    running_as_of_val = str(daily_sched.get("running_as_of"))
+                    base_filters.setdefault("running_as_of", running_as_of_val)
+                    eval_snaps = base_filters.get("record_evaluation_snapshot")
+                    if isinstance(eval_snaps, list):
+                        for snap_entry in eval_snaps:
+                            if isinstance(snap_entry, dict) and not snap_entry.get("running_as_of"):
+                                snap_entry["running_as_of"] = running_as_of_val
             if formal_0609:
                 paused_rule_ids = [
                     str(item or "").strip().upper()
@@ -4697,6 +4842,8 @@ class CustomQCWorkspaceService:
         rule_set_key: str = LUXIAN_0609_RULE_SET_KEY,
         rule_set_version: str = RULE_SET_VERSION,
         expected_rule_ids: Optional[Sequence[str]] = None,
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
         require_donghua_proof: bool = False,
         allow_empty_with_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
@@ -4714,6 +4861,8 @@ class CustomQCWorkspaceService:
             rule_set_key=rule_set_key,
             rule_set_version=rule_set_version,
             expected_rule_ids=expected_rule_ids,
+            scene=scene,
+            scope=scope,
         )
         expected_rule_ids_for_count = request["expected_rule_ids_for_count"]
         session = _session()
@@ -4783,6 +4932,8 @@ class CustomQCWorkspaceService:
         rule_set_key: str,
         rule_set_version: str,
         expected_rule_ids: Optional[Sequence[str]],
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """单病历结果读取的身份与规则范围归一化；默认视图与历史视图共用。"""
 
@@ -4791,11 +4942,15 @@ class CustomQCWorkspaceService:
         normalized_visit_id = _safe_text(visit_id)
         normalized_rule_set_key = _safe_text(rule_set_key)
         normalized_rule_set_version = _safe_text(rule_set_version)
+        target_scene = _normalize_result_scene_filter(scene, scope)
+        excluded_ids = set(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS)
+        if target_scene == "running":
+            excluded_ids.update(_running_terminal_only_rule_ids())
         expected_rule_ids_for_count = [
             _safe_text(rule_id).upper()
             for rule_id in list(expected_rule_ids or [])
             if _safe_text(rule_id)
-            and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            and _safe_text(rule_id).upper() not in excluded_ids
         ]
         if not expected_rule_ids_for_count:
             expected_rule_ids_for_count = [
@@ -4803,7 +4958,7 @@ class CustomQCWorkspaceService:
                 for item in load_luxian_0609_rules()
                 if _safe_text(item.get("rule_id") or item.get("rule_code"))
                 and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+                not in excluded_ids
             ]
         if not all(
             (
@@ -4822,6 +4977,7 @@ class CustomQCWorkspaceService:
             "visit_id": normalized_visit_id,
             "rule_set_key": normalized_rule_set_key,
             "rule_set_version": normalized_rule_set_version,
+            "scene": target_scene,
             "expected_rule_ids": expected_rule_ids,
             "expected_rule_ids_for_count": expected_rule_ids_for_count,
             "case_ref": CaseRef(normalized_institute_id, normalized_patient_id, normalized_visit_id),
@@ -4871,6 +5027,17 @@ class CustomQCWorkspaceService:
             if payload_checks:
                 result_scope_checks.append(or_(*payload_checks))
             partial_scope_match = or_(partial_scope_match, and_(*result_scope_checks))
+        physical_cols = _physical_table_columns(session, self._batch_job_table)
+        scope_col = (
+            self._batch_job_table.c.scope
+            if ("scope" in self._batch_job_table.c and "scope" in physical_cols)
+            else sa.literal("").label("scope")
+        )
+        scene_col = (
+            self._batch_job_table.c.scene
+            if ("scene" in self._batch_job_table.c and "scene" in physical_cols)
+            else sa.literal("").label("scene")
+        )
         root_rows = (
             session.execute(
                 select(
@@ -4880,6 +5047,8 @@ class CustomQCWorkspaceService:
                     self._batch_job_table.c.finished_at,
                     self._batch_job_table.c.created_at,
                     self._batch_job_table.c.status,
+                    scope_col,
+                    scene_col,
                     sa.literal(False).label("saved_partial_attempt"),
                 )
                 .join(
@@ -4916,6 +5085,8 @@ class CustomQCWorkspaceService:
                         self._batch_job_table.c.finished_at,
                         self._batch_job_table.c.created_at,
                         self._batch_job_table.c.status,
+                        scope_col,
+                        scene_col,
                         sa.literal(True).label("saved_partial_attempt"),
                     ).where(and_(
                         self._batch_job_table.c.status == "failed",
@@ -4933,12 +5104,22 @@ class CustomQCWorkspaceService:
         )
         candidates = []
         canonical_job_ids = {row["id"] for row in root_rows if not row.get("saved_partial_attempt")}
+        target_scene = _normalize_result_scene_filter(request.get("scene"), request.get("scope"))
         for row in root_rows:
             # 先用轻量身份与冻结范围选轮，只加载选中任务的结果大字段。
             candidate = _row_to_batch_job(dict(row))
             filters = candidate.get("filters") or {}
             if filters.get("retry_lineage") and filters.get(FAILED_RULE_RETRY_FILTER_KEY):
                 continue  # 子集尝试仅供历史审计，不参与整例最新轮次的竞争。
+            resolved_scene = _resolve_batch_job_record_scene(
+                filters,
+                tuple(case_ref),
+                row.get("scope"),
+                row.get("scene"),
+            )
+            if not _matches_result_scene(resolved_scene, target_scene):
+                continue
+            candidate["resolved_scene"] = resolved_scene
             saved_partial_attempt = bool(row.get("saved_partial_attempt"))
             if saved_partial_attempt:
                 if row["id"] in canonical_job_ids:
@@ -5009,13 +5190,20 @@ class CustomQCWorkspaceService:
         case_ref = request["case_ref"]
         expected_rule_ids = request["expected_rule_ids"]
         expected_rule_ids_for_count = list(request["expected_rule_ids_for_count"])
+        selected_scene = _safe_text(selected_job.get("resolved_scene")).lower() or request.get("scene")
+        excluded_for_scene = set(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS)
+        if selected_scene == "running":
+            excluded_for_scene.update(_running_terminal_only_rule_ids())
+            expected_rule_ids_for_count = [
+                rid for rid in expected_rule_ids_for_count if rid not in excluded_for_scene
+            ]
         if require_donghua_proof:
             from .saved_result_access import require_selected_donghua_job
             require_selected_donghua_job(session, self._batch_job_table, selected_job["id"], tuple(case_ref))
         if not expected_rule_ids and selected_job.get("result_rule_scope"):
             expected_rule_ids_for_count = [
                 rule_id for rule_id in selected_job["result_rule_scope"]
-                if rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+                if rule_id not in excluded_for_scene
             ]
         partial_details: Dict[str, Any] = {}
         selected_job_filters = (
@@ -5130,7 +5318,7 @@ class CustomQCWorkspaceService:
             dict(item)
             for item in raw_items
             if _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-            not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            not in excluded_for_scene
         ]
         delivered_rule_ids = [
             _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
@@ -5160,7 +5348,12 @@ class CustomQCWorkspaceService:
         formal_scope = [
             rule_id
             for rule_id in (selected_job.get("formal_rule_scope") or [])
-            if rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            if rule_id not in excluded_for_scene
+        ]
+        result_scope_for_counts = [
+            rule_id
+            for rule_id in (selected_job.get("result_rule_scope") or ())
+            if rule_id not in excluded_for_scene
         ]
         return {
             "schema_version": "lx0609-single-record-result-v1",
@@ -5179,7 +5372,7 @@ class CustomQCWorkspaceService:
                 else {}
             ),
             **saved_record_counts(
-                items, scope=selected_job.get("result_rule_scope") or (),
+                items, scope=result_scope_for_counts,
                 filters=selected_job.get("filters") or {},
             ),
             "items": projected_items,
@@ -5205,6 +5398,8 @@ class CustomQCWorkspaceService:
         rule_set_key: str = LUXIAN_0609_RULE_SET_KEY,
         rule_set_version: str = RULE_SET_VERSION,
         expected_rule_ids: Optional[Sequence[str]] = None,
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
         require_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
         """查找同一病例原轮次保存的有效结果与可读冻结材料。"""
@@ -5216,6 +5411,8 @@ class CustomQCWorkspaceService:
             rule_set_key=rule_set_key,
             rule_set_version=rule_set_version,
             expected_rule_ids=expected_rule_ids,
+            scene=scene,
+            scope=scope,
         )
         anchor = _safe_text(anchor_job_id)
 
@@ -5458,6 +5655,8 @@ class CustomQCWorkspaceService:
         include_items: bool = False,
         include_rule_set_context: bool = False,
         include_latest_partial: bool = False,
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
         log_read_timing: bool = False,
         precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> Dict[tuple[str, str, str], Dict[str, Any]]:
@@ -5485,6 +5684,7 @@ class CustomQCWorkspaceService:
 
         normalized_rule_set_key = _safe_text(rule_set_key)
         normalized_rule_set_version = _safe_text(rule_set_version)
+        target_scene = _normalize_result_scene_filter(scene, scope)
         if not normalized_rule_set_key or not normalized_rule_set_version:
             raise ValueError("病历池结果摘要缺少规则集身份")
 
@@ -5529,6 +5729,7 @@ class CustomQCWorkspaceService:
                         cache_scope_key,
                         normalized_rule_set_key,
                         normalized_rule_set_version,
+                        target_scene,
                         bool(include_rule_set_context),
                         bool(include_latest_partial),
                         watermark,
@@ -5568,9 +5769,22 @@ class CustomQCWorkspaceService:
             if record_id_conditions:
                 base_predicates.append(or_(*record_id_conditions))
             base_job_predicate = and_(*base_predicates)
+            physical_cols = _physical_table_columns(session, self._batch_job_table)
+            scope_col = (
+                self._batch_job_table.c.scope
+                if ("scope" in self._batch_job_table.c and "scope" in physical_cols)
+                else sa.literal("").label("scope")
+            )
+            scene_col = (
+                self._batch_job_table.c.scene
+                if ("scene" in self._batch_job_table.c and "scene" in physical_cols)
+                else sa.literal("").label("scene")
+            )
             job_columns = (
                 self._batch_job_table.c.id,
                 self._batch_job_table.c.status,
+                scope_col,
+                scene_col,
                 self._batch_job_table.c.created_at,
                 self._batch_job_table.c.updated_at,
                 self._batch_job_table.c.finished_at,
@@ -5673,6 +5887,8 @@ class CustomQCWorkspaceService:
                 job = {
                     "id": job_id,
                     "status": _safe_text(row.get("status"), "queued"),
+                    "scope": _safe_text(row.get("scope")),
+                    "scene": _safe_text(row.get("scene")),
                     "created_at": row.get("created_at"),
                     "updated_at": row.get("updated_at"),
                     "finished_at": row.get("finished_at"),
@@ -5815,6 +6031,15 @@ class CustomQCWorkspaceService:
                         continue
                     candidate = dict(jobs_by_id[job_id])
                     filters = candidate.get("filters") or {}
+                    resolved_scene = _resolve_batch_job_record_scene(
+                        filters,
+                        identity,
+                        candidate.get("scope"),
+                        candidate.get("scene"),
+                    )
+                    if not _matches_result_scene(resolved_scene, target_scene):
+                        continue
+                    candidate["resolved_scene"] = resolved_scene
                     try:
                         candidate["result_rule_scope"] = saved_record_rule_scope(filters, CaseRef(*identity))
                     except (ValueError, TypeError):
@@ -5850,6 +6075,15 @@ class CustomQCWorkspaceService:
                             continue
                         candidate = dict(job)
                         filters = candidate.get("filters") or {}
+                        resolved_scene = _resolve_batch_job_record_scene(
+                            filters,
+                            identity,
+                            candidate.get("scope"),
+                            candidate.get("scene"),
+                        )
+                        if not _matches_result_scene(resolved_scene, target_scene):
+                            continue
+                        candidate["resolved_scene"] = resolved_scene
                         try:
                             candidate["result_rule_scope"] = saved_record_rule_scope(
                                 filters,
@@ -5878,6 +6112,15 @@ class CustomQCWorkspaceService:
                     legacy_failed_candidates = [
                         job for job in failed_jobs_by_identity[identity]
                         if _safe_text(job.get("id")) not in exact_envelopes
+                        and _matches_result_scene(
+                            _resolve_batch_job_record_scene(
+                                job.get("filters") or {},
+                                identity,
+                                job.get("scope"),
+                                job.get("scene"),
+                            ),
+                            target_scene,
+                        )
                     ]
                     recovered_legacy = self._recovered_rows(session, legacy_failed_candidates)
                     for job in legacy_failed_candidates:
@@ -5921,7 +6164,19 @@ class CustomQCWorkspaceService:
                 # 只有当前规则版本、且没有任何当前版本同 visit Envelope 的根任务
                 # 才是无法确认三坐标归属的缺失候选。旧版本 Envelope 完全不参与
                 # 当前代次选择，也不能遮蔽当前版本的交付缺口。
-                ambiguous_candidates = ambiguous_current_jobs_by_visit.get(visit_id, [])
+                ambiguous_candidates = [
+                    job
+                    for job in ambiguous_current_jobs_by_visit.get(visit_id, [])
+                    if _matches_result_scene(
+                        _resolve_batch_job_record_scene(
+                            job.get("filters") or {},
+                            identity,
+                            job.get("scope"),
+                            job.get("scene"),
+                        ),
+                        target_scene,
+                    )
+                ]
                 if ready_selection.state == "technical_error":
                     projections[identity] = {
                         "status": "technical_error",
@@ -6284,11 +6539,18 @@ class CustomQCWorkspaceService:
         ):
             return {"status": "technical_error", "reason_code": "canonical_result_envelope_invalid"}
 
-        excluded_rule_ids = (
+        excluded_rule_ids = set(
             LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             if _safe_text(rule_set_key) == LUXIAN_0609_RULE_SET_KEY
-            else frozenset()
+            else ()
         )
+        selected_scene = _safe_text(
+            (selected_job or {}).get("resolved_scene")
+            or (selected_job or {}).get("scope")
+            or (selected_job or {}).get("scene")
+        ).lower()
+        if selected_scene == "running" and _safe_text(rule_set_key) == LUXIAN_0609_RULE_SET_KEY:
+            excluded_rule_ids.update(_running_terminal_only_rule_ids())
         visible_items = [
             item
             for item in envelope["items"]
@@ -6314,8 +6576,13 @@ class CustomQCWorkspaceService:
             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_items),
         }
         if selected_job and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+            effective_scope_rules = [
+                rid
+                for rid in (selected_job.get("result_rule_scope") or ())
+                if _safe_text(rid).upper() not in excluded_rule_ids
+            ]
             result.update(saved_record_counts(
-                visible_items, scope=selected_job.get("result_rule_scope") or (),
+                visible_items, scope=effective_scope_rules,
                 filters=selected_job.get("filters") or {},
             ))
         if include_items:
@@ -6637,6 +6904,8 @@ class CustomQCWorkspaceService:
         expected_rule_ids: Optional[Sequence[str]] = None,
         rule_set_key: str = LUXIAN_0609_RULE_SET_KEY,
         rule_set_version: str = RULE_SET_VERSION,
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
         require_donghua_proof: bool = False,
         allow_empty_with_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
@@ -6649,6 +6918,8 @@ class CustomQCWorkspaceService:
             rule_set_key=rule_set_key,
             rule_set_version=rule_set_version,
             expected_rule_ids=expected_rule_ids,
+            scene=scene,
+            scope=scope,
             **({"require_donghua_proof": True} if require_donghua_proof else {}),
             **(
                 {"allow_empty_with_donghua_proof": True}
@@ -6664,6 +6935,8 @@ class CustomQCWorkspaceService:
         patient_id: str,
         visit_id: str,
         anchor_job_id: str = "",
+        scene: Optional[str] = None,
+        scope: Optional[str] = None,
         require_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
         """单病历历史结果接口的唯一服务入口。"""
@@ -6673,6 +6946,8 @@ class CustomQCWorkspaceService:
             patient_id=patient_id,
             visit_id=visit_id,
             anchor_job_id=anchor_job_id,
+            scene=scene,
+            scope=scope,
             require_donghua_proof=require_donghua_proof,
         )
 
@@ -7828,7 +8103,7 @@ class CustomQCWorkspaceService:
         attempt_filters_json: str | None = None, queued_only: bool = False,
         execution_error: Optional[Mapping[str, Any]] = None,
         expected_queued_filters_json: str | None = None,
-    ) -> None:
+    ) -> bool:
         session = _session()
         try:
             table = self._batch_job_table
@@ -7836,16 +8111,16 @@ class CustomQCWorkspaceService:
                 table.c.status, table.c.filters_json, table.c.summary_json, table.c.parent_job_id,
             ).where(table.c.id == job_id)).mappings().first()
             if not row:
-                return
+                return False
             row_filters = _safe_json_loads(row.get("filters_json"), {})
             row_filters = row_filters if isinstance(row_filters, dict) else {}
             formal = row_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
             if queued_only and expected_queued_filters_json is None and formal:
-                return
+                return False
             if queued_only and expected_queued_filters_json is not None and (
                 row.get("filters_json") != expected_queued_filters_json
             ):
-                return
+                return False
             parent_job_id = _safe_text(row.get("parent_job_id"))
             current_summary = _safe_json_loads(row.get("summary_json"), {})
             if not isinstance(current_summary, dict):
@@ -7923,7 +8198,7 @@ class CustomQCWorkspaceService:
                 session.rollback()
                 if attempt_filters_json is None and not formal:
                     self.refresh_parent_batch_job(parent_job_id=parent_job_id)
-                return
+                return False
             self._sync_mq_dispatch_status(
                 session,
                 job_id=job_id,
@@ -7933,6 +8208,7 @@ class CustomQCWorkspaceService:
             )
             session.commit()
             self.refresh_parent_batch_job(parent_job_id=parent_job_id)
+            return True
         finally:
             session.close()
 

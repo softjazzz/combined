@@ -81,6 +81,33 @@ async function requestEnvelope<T>(
   }
 }
 
+export interface RunningInspection {
+  formal: boolean
+  status: 'VERIFIED' | 'BLOCKED' | 'UNVERIFIED' | 'HIGH' | 'NEW' | 'POSSIBLE' | 'LEAVING' | 'OUT' | 'CONFLICT'
+  as_of?: string
+  checks: Array<{
+    rule_id: string
+    title: string
+    phase: 'ready' | 'need_document' | 'not_due' | 'need_clock' | 'need_coverage' | 'evaluated'
+    due?: string | null
+    code?: string
+    label?: string
+  }>
+}
+
+export function inspectRunningRecord(
+  sourceId: string,
+  record: { institute_id: string; patient_id: string; visit_id: string },
+  evaluateSnapshot?: string,
+) {
+  return requestEnvelope<RunningInspection>({
+    method: 'POST',
+    url: '/api/v1/qc/sichuan/workspace/running-inspection',
+    data: { ...record, source_id: sourceId, evaluate_snapshot: evaluateSnapshot },
+    skipErrorToast: true,
+  }, '在院状态核验失败，请稍后重试')
+}
+
 export async function createSichuanWorkspaceBatchJob(payload: {
   rule_ids?: string[]
   rule_set_key?: string

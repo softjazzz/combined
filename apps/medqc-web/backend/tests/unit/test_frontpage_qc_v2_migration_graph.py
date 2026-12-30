@@ -5,7 +5,7 @@ import pytest
 from alembic.script import ScriptDirectory
 
 
-HEAD = "20261228_000069"
+HEAD = "20261229_000071"
 FRONTPAGE = "20261013_000048"
 HOMOLOGY = "20261016_000049"
 
@@ -18,7 +18,9 @@ def test_frontpage_and_homology_have_one_upgrade_head():
     scripts = _scripts()
     assert scripts.get_heads() == [HEAD]
     assert scripts.get_current_head() == HEAD
-    assert scripts.get_revision(HEAD).down_revision == "20261215_000068"
+    assert scripts.get_revision(HEAD).down_revision == "20261229_000070"
+    assert scripts.get_revision("20261229_000070").down_revision == "20261228_000069"
+    assert scripts.get_revision("20261228_000069").down_revision == "20261215_000068"
     assert scripts.get_revision("20261215_000068").down_revision == "20261206_000067"
     assert scripts.get_revision("20261206_000067").down_revision == "20261206_000066"
     assert scripts.get_revision("20261206_000066").down_revision == "20261112_000065"

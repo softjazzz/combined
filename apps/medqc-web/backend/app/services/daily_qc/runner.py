@@ -12,7 +12,10 @@ logger = logging.getLogger(__name__)
 
 def _tick_sync():
     store = default_store()
-    return asyncio.run(tick(store, BatchAdmission(store)))
+    states = asyncio.run(tick(store, BatchAdmission(store)))
+    if states:
+        logger.info("daily_qc_tick_completed trigger_mode=scheduled states=%s", states)
+    return states
 
 
 async def run_loop():

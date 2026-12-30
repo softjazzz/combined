@@ -773,6 +773,55 @@ def _event_display_base(event: _PostoperativeSurgeryEvent) -> dict[str, Any]:
     }
 
 
+_RUNNING_POSTOP_FIRSTCOURSE_ARCHIVE_GRACE = timedelta(hours=6)
+
+
+def _running_precise_horizon_datetime(
+    horizon_rows: Sequence[Mapping[str, Any]],
+    horizon_error: str,
+) -> datetime | None:
+    """仅在 running 场景且存在精确 horizon_datetime 时返回截断时刻，不影响 final 行为。"""
+
+    if horizon_error or len(horizon_rows) != 1:
+        return None
+    row = horizon_rows[0]
+    if _clean(row.get("record_scene")).lower() != "running":
+        return None
+    horizon_time = _parse_datetime(row.get("horizon_datetime"))
+    if horizon_time is None:
+        return None
+    raw_date = _clean(row.get("horizon_date"))
+    if raw_date:
+        try:
+            if date.fromisoformat(raw_date) != horizon_time.date():
+                return None
+        except ValueError:
+            return None
+    return horizon_time
+
+
+def _running_matured_postop_dates(
+    surgery_end_time: datetime,
+    horizon_time: datetime,
+) -> tuple[set[date], bool]:
+    """按精确 horizon_datetime 分段判定第 1/2/3 天已届满术后自然日（不退化为当日 23:59）。
+
+    返回 ``(matured_dates, all_three_days_matured)``：
+    某术后自然日 ``Dk`` 仅在 ``horizon_time >= datetime(Dk + 1日 00:00:00)`` 时才算届满；
+    ``horizon_time`` 落在 ``Dk`` 当天任意时刻（如 16:00）均不得把 ``Dk`` 提前判为缺失。
+    """
+
+    required_dates = tuple(
+        (surgery_end_time + timedelta(days=offset)).date() for offset in (1, 2, 3)
+    )
+    matured = {
+        day
+        for day in required_dates
+        if horizon_time >= datetime.combine(day + timedelta(days=1), datetime.min.time())
+    }
+    return matured, len(matured) == 3
+
+
 def _postoperative_window_gate(
     *,
     surgery_events: Sequence[_PostoperativeSurgeryEvent],
@@ -834,11 +883,22 @@ def _postoperative_window_gate(
     ):
         return unavailable("authoritative_time_conflict")
 
-    mature = (
-        any(horizon_time.date() > deadline for deadline in deadlines)
-        if horizon_time is not None
-        else any(horizon_date > deadline for deadline in deadlines)
-    )
+    running_horizon_time = _running_precise_horizon_datetime(horizon_rows, horizon_error)
+    if running_horizon_time is not None:
+        # running 场景支持按第 1/2/3 天分段判定：只要任一台手术已届满术后第 1 天或术后 24h 术者查房窗，
+        # 即可进入分段核查；完全未届满时返回 S06（evaluation_window_not_mature），绝不退化为 23:59。
+        mature = any(
+            bool(_running_matured_postop_dates(event.surgery_end_time, running_horizon_time)[0])
+            or running_horizon_time >= event.surgery_end_time + timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS)
+            for event in surgery_events
+            if event.surgery_end_time is not None
+        )
+    else:
+        mature = (
+            any(horizon_time.date() > deadline for deadline in deadlines)
+            if horizon_time is not None
+            else any(horizon_date > deadline for deadline in deadlines)
+        )
     if mature:
         return None
 
@@ -999,6 +1059,7 @@ async def execute_postoperative_family(
         if {"LX0609-04-05-01", "LX0609-04-05-02"}.intersection(selected_set)
         else ((), "")
     )
+    running_horizon_time = _running_precise_horizon_datetime(horizon_rows, horizon_error)
 
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
@@ -1071,8 +1132,34 @@ async def execute_postoperative_family(
                         for event, linked_rows in linked_events
                         if not linked_rows
                     ]
+                    running_040503_horizon: datetime | None = None
+                    if unmet_events:
+                        if running_horizon_time is not None:
+                            running_040503_horizon = running_horizon_time
+                        elif any(
+                            item.source_key == "evaluation_context.horizon"
+                            for item in evidence_snapshot.observations
+                        ):
+                            hz_rows, hz_err = resolve_horizon_rows(
+                                evidence_snapshot, evidence_materials, cache=cache
+                            )
+                            running_040503_horizon = _running_precise_horizon_datetime(
+                                hz_rows, hz_err
+                            )
                     if not unmet_events:
                         final_state, reason_code = "compliant", "requirement_satisfied"
+                    elif running_040503_horizon is not None and all(
+                        event.surgery_end_time is not None
+                        and running_040503_horizon
+                        < event.surgery_end_time + _RUNNING_POSTOP_FIRSTCOURSE_ARCHIVE_GRACE
+                        for event, linked_rows in linked_events
+                        if not linked_rows
+                    ):
+                        # running 场景刚结束手术仍在归档缓冲窗内，归为 S06 暂未到评价时点，避免误报。
+                        final_state, reason_code = (
+                            "not_applicable",
+                            "evaluation_window_not_mature",
+                        )
                     elif material_review_active() and not source_coverage_proven(
                         evidence_materials, "postsurg_firstcourse_record"
                     ):
@@ -1852,6 +1939,19 @@ async def execute_postoperative_family(
                             (event.surgery_end_time + timedelta(days=offset)).date()
                             for offset in (1, 2, 3)
                         }
+                        if running_horizon_time is not None:
+                            matured_dates, all_three_matured = _running_matured_postop_dates(
+                                event.surgery_end_time, running_horizon_time
+                            )
+                            postop_surgeon_window_matured = (
+                                running_horizon_time
+                                >= event.surgery_end_time + timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS)
+                            )
+                            eval_required_dates = matured_dates
+                        else:
+                            all_three_matured = True
+                            postop_surgeon_window_matured = True
+                            eval_required_dates = required_dates
                         plan = event_round_plan[event_idx]
                         if not plan["mature"]:
                             pending_window_events.append(event.document_id)
@@ -1872,7 +1972,7 @@ async def execute_postoperative_family(
                             row
                             for row in all_postop_course_rows
                             if (record_time := _row_time(row)) is not None
-                            and record_time.date() in required_dates
+                            and record_time.date() in eval_required_dates
                         )
                         empty_body_dates = {
                             record_time.date()
@@ -1887,7 +1987,7 @@ async def execute_postoperative_family(
                             if _course_row_has_body(row)
                         )
                         covered_dates = _course_dates(postop_rows)
-                        for required_date in required_dates.intersection(covered_dates):
+                        for required_date in eval_required_dates.intersection(covered_dates):
                             # 每日覆盖只需一份实际有效病程；选择权威时间最早的一份
                             # 作为该日期的客户证据，不投影同日的全部候选病程。
                             selected_postoperative_rows.append(
@@ -1968,8 +2068,10 @@ async def execute_postoperative_family(
                         preop_surgeon_round = preop_round_row is not None
                         missing_dates = sorted(
                             item.isoformat()
-                            for item in required_dates.difference(covered_dates)
+                            for item in eval_required_dates.difference(covered_dates)
                         )
+                        if running_horizon_time is not None and not all_three_matured:
+                            pending_window_events.append(event.document_id)
                         event_facts.append(
                             {
                                 **_event_display_base(event),
@@ -1993,7 +2095,7 @@ async def execute_postoperative_family(
                             event_facts[-1]["course_time_unresolved"] = True
                         elif (
                             missing_dates
-                            or not surgeon_round
+                            or (postop_surgeon_window_matured and not surgeon_round)
                             or not preop_surgeon_round
                         ):
                             if undated_course_rows:
@@ -2090,7 +2192,31 @@ async def execute_postoperative_family(
                     }
                     # 当术者查房语义复核因模型故障或语义未决终止时（与 04-05-02 对齐），
                     # 不附带含 unmet_surgery_events 的三日覆盖展示事实，避免客户界面误导为缺查房。
-                    if definite_missing_events or (
+                    if (
+                        final_state == "not_applicable"
+                        and reason_code == "evaluation_window_not_mature"
+                        and running_horizon_time is not None
+                    ):
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "verification_kind": "postoperative_three_day_window_not_mature",
+                                    "surgery_times": [
+                                        event.surgery_end_time.isoformat(sep=" ")
+                                        for event in surgery_events
+                                        if event.surgery_end_time is not None
+                                    ],
+                                    "deadline_dates": [
+                                        (event.surgery_end_time.date() + timedelta(days=3)).isoformat()
+                                        for event in surgery_events
+                                        if event.surgery_end_time is not None
+                                    ],
+                                    "evaluation_time": running_horizon_time.isoformat(sep=" "),
+                                },
+                            )
+                        )
+                    elif definite_missing_events or (
                         surgeon_llm_failure is None
                         and not unresolved_surgeon_semantics
                     ):

@@ -33,6 +33,7 @@ from ..luxian_0609_result_schema import CANONICAL_RESULT_DELIVERY_MODE
 from ..qc_diagnostics.capture import capture_execution_inputs, capture_execution_context
 from .evidence_material import Luxian0609EvidenceMaterialStore
 from .evidence_snapshot_provider import (
+    SnapshotRowReader,
     build_luxian_0609_evidence_read_session,
     build_luxian_0609_evidence_snapshot,
 )
@@ -275,6 +276,7 @@ async def prepare_luxian_0609_execution(
     evaluation_horizon_unavailable_reason: str | None = None,
     selected_customer_rule_ids: Iterable[str] | None = None,
     prepared_package_plan: Luxian0609PackagePlan | None = None,
+    trial_row_reader: SnapshotRowReader | None = None,
     trace_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], Luxian0609ExecutionContext]:
     """Prepare LX0609 customer package execution without changing caller behavior."""
@@ -284,6 +286,12 @@ async def prepare_luxian_0609_execution(
         rule_set_key=rule_set_key,
         settings=settings,
     )
+    if trial_row_reader is not None and not (
+        enabled and getattr(settings, "LUXIAN_0609_UNIFIED_ENGINE_ENABLED", False)
+        and evaluation_horizon_snapshot and evaluation_horizon_snapshot.get("record_scene") == "running"
+        and institute_id and patient_id and visit_id
+    ):
+        raise ValueError("isolated running trial requires native snapshot execution")
     if not enabled:
         return prepared_rules, Luxian0609ExecutionContext(
             enabled=False,
@@ -376,6 +384,7 @@ async def prepare_luxian_0609_execution(
         try:
             if unified_engine_enabled or extended_document_required:
                 evidence_session = build_luxian_0609_evidence_read_session(
+                    **({"row_reader": trial_row_reader} if trial_row_reader is not None else {}),
                     selected_rule_ids=executable_ids,
                     institute_id=str(institute_id),
                     patient_id=str(patient_id),
