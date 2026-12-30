@@ -3583,8 +3583,13 @@ class CustomQCWorkspaceService:
     def hydrate_records_with_medical_text(
         self,
         records: Sequence[Dict[str, Any]],
+        *,
+        running_as_of: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self._record_repository().hydrate_records_with_medical_text(records)
+        return self._record_repository().hydrate_records_with_medical_text(
+            records,
+            **({"running_as_of": running_as_of} if running_as_of is not None else {}),
+        )
 
     def save_last_test_summary(
         self,

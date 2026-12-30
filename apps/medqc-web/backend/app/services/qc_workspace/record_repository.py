@@ -672,12 +672,23 @@ class RecordRepository:
             item_scope = scene["qc_scope"]
             if scope_value != "all" and item_scope != scope_value:
                 continue
-            item_department = _safe_text(
-                getattr(discharge_source, "dept_name", None)
-                or first_anchor_value(
-                    "discharge_dept_name", "admission_dept_name", "dept_name"
+            # 冻结截面科室归属必须仅采信截面时点有效来源：
+            # 屏蔽晚于 running_as_of 的出院文书科室及未来出院科室字段（含水合无投影复查路径），缺证时保持未知空值。
+            if cutoff_utc is not None and (
+                item_scope == "running"
+                or (effective_discharge_source is None and reg_discharge_dt is None)
+            ):
+                item_department = _safe_text(
+                    getattr(effective_discharge_source, "dept_name", None)
+                    or first_anchor_value("admission_dept_name", "dept_name")
                 )
-            )
+            else:
+                item_department = _safe_text(
+                    getattr(effective_discharge_source, "dept_name", None)
+                    or first_anchor_value(
+                        "discharge_dept_name", "admission_dept_name", "dept_name"
+                    )
+                )
             item_doctor = _safe_text(
                 first_anchor_value("attending_physician_sign")
             )
@@ -758,6 +769,13 @@ class RecordRepository:
             has_reg_admission_time = reg_admission_datetime not in (None, "")
             has_doc_admission_time = basis_doc_admission_datetime not in (None, "")
             admission_datetime = display_doc_admission_datetime or reg_admission_datetime
+            # 运行质控评价时间须与已核验时间来源（有效非空文书或可靠登记）严格一致，
+            # 禁止空白入院文书时间覆盖可靠登记时间；通用展示字段 admission_datetime 另行保留。
+            qc_admission_datetime_val = (
+                (basis_doc_admission_datetime or reg_admission_datetime)
+                if item_scope == "running"
+                else admission_datetime
+            )
             basis_sources: List[str] = []
             if has_valid_admission_record:
                 basis_sources.append("admission_record")
@@ -803,7 +821,7 @@ class RecordRepository:
                     "discharge_horizon_conflict": discharge_selection.conflict,
                     "status": "completed" if item_scope == "final" else item_scope,
                     **scene,
-                    "qc_admission_datetime": _to_iso_datetime(admission_datetime),
+                    "qc_admission_datetime": _to_iso_datetime(qc_admission_datetime_val),
                     "qc_discharge_datetime": _to_iso_datetime(discharge_datetime),
                     "qc_discharge_horizon_source": discharge_selection.source,
                     "qc_discharge_horizon_conflict": discharge_selection.conflict,
@@ -1517,11 +1535,13 @@ class RecordRepository:
         records: Sequence[Dict[str, Any]],
         *,
         include_test_records: bool = False,
+        running_as_of: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         effective_include_test = bool(include_test_records or self._include_test_records)
         filters = dict(scope="all", department=None, doctor=None, date_field="admission",
                        start_date=None, end_date=None, keyword=None,
-                       include_test_records=effective_include_test, _load_verified_status=False)
+                       include_test_records=effective_include_test, _load_verified_status=False,
+                       **({"running_as_of": running_as_of} if running_as_of is not None else {}))
         full_refs = [CaseRef.from_mapping(item) for item in records if all(CaseRef.from_mapping(item))]
         sources = self.collect_records(**filters, record_refs=full_refs) if full_refs else []
         source_by_ref: Dict[CaseRef, Dict[str, Any]] = {
