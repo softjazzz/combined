@@ -1,11 +1,78 @@
 """当前质控只使用原始临床材料；历史证据解析不受此策略重写。"""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
+
+from ..validation_material_source import is_explicitly_invalid_document_status
 
 FRONTPAGE_SOURCE_KEYS = frozenset({"mr", "mr_surgery", "mr_diagnosis", "mr_bloodtrans", "mr_cost"})
 CLINICAL_MATERIAL_POLICY_VERSION = "primary-clinical-documents-v1"
+
+
+def _has_parseable_iso_datetime(value: Any) -> bool:
+    if isinstance(value, datetime):
+        return True
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _has_valid_admission_record_in_materials(record: Mapping[str, Any]) -> bool:
+    for key in ("materials", "content_only_materials"):
+        items = record.get(key)
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            continue
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("kind") or "").strip().lower() != "admission_record":
+                continue
+            state = str(item.get("state") or "active").strip().lower()
+            if state != "active":
+                continue
+            data = item.get("data")
+            if not isinstance(data, Mapping) or not data:
+                continue
+            if is_explicitly_invalid_document_status(data.get("document_status")):
+                continue
+            return True
+    return False
+
+
+def has_running_admission_basis(record: Mapping[str, Any]) -> tuple[bool, str]:
+    """运行病历质控强制入院准入核验：冻结截面须具备有效入院记录或可靠入院登记时间之一。
+
+    二者皆无时仅作观察并记录原因（missing_admission_basis），严禁进入执行器、模型或评价分母。
+    """
+    basis = record.get("admission_basis")
+    if isinstance(basis, Mapping):
+        if basis.get("eligible") is False or str(basis.get("type") or "").strip().lower() == "none":
+            return False, "missing_admission_basis"
+
+    has_reliable_time = _has_parseable_iso_datetime(record.get("qc_admission_datetime"))
+    if not has_reliable_time and _has_parseable_iso_datetime(record.get("admission_at")):
+        precision = str(record.get("admission_precision") or "").strip().lower()
+        if precision in {"", "second"}:
+            has_reliable_time = True
+
+    has_valid_doc = bool(record.get("has_valid_admission_record") is True) or _has_valid_admission_record_in_materials(record)
+    if not has_valid_doc and isinstance(basis, Mapping) and basis.get("eligible") is True:
+        sources = basis.get("sources")
+        if isinstance(sources, Sequence) and not isinstance(sources, (str, bytes)):
+            normalized_sources = {str(s or "").strip().lower() for s in sources}
+            if "admission_record" in normalized_sources:
+                has_valid_doc = True
+
+    if has_reliable_time or has_valid_doc:
+        return True, ""
+    return False, "missing_admission_basis"
 
 
 def is_frontpage_source(source_key: str) -> bool:

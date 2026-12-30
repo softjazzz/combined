@@ -137,6 +137,8 @@ def plan_running_hospital_shards(
         elif isinstance(raw_idx, int) and raw_idx in blocked_indices:
             dedup_blocked.append(merged)
 
+    from .luxian_0609.clinical_material_policy import has_running_admission_basis
+
     dedup_eligible: list[dict[str, Any]] = []
     seen_eligible: set[tuple[str, str, str]] = set()
     for idx, raw in enumerate(records):
@@ -145,10 +147,25 @@ def plan_running_hospital_shards(
         tri = _tri_key(raw)
         if not all(tri) or tri in blocked_tris or tri in seen_eligible:
             continue
+        ok_basis, basis_reason = has_running_admission_basis(raw)
+        if not ok_basis:
+            blocked_tris.add(tri)
+            dedup_blocked.append(
+                {
+                    **dict(raw),
+                    "code": basis_reason or "missing_admission_basis",
+                    "roster_status": "OBSERVATION_ONLY",
+                    "observation_only": True,
+                }
+            )
+            continue
         seen_eligible.add(tri)
         dedup_eligible.append(dict(raw))
 
-    total_frozen = len(dedup_eligible) + len(dedup_blocked)
+    non_observation_blocked = sum(
+        1 for b in dedup_blocked if not bool(b.get("observation_only"))
+    )
+    total_frozen = len(dedup_eligible) + non_observation_blocked
     if total_frozen > effective_max:
         raise ValueError(
             f"全院运行质控冻结病例数 {total_frozen} 超过安全上限 {effective_max}"

@@ -118,6 +118,7 @@ RUNNING_CLINICAL_SOURCES = frozenset(
         "rescue_record",
         "crisis_value_record",
         "physician_change_event",
+        "nursing_record",
         "death_record",
         "bloodtrans_record",
         CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY,
@@ -125,6 +126,15 @@ RUNNING_CLINICAL_SOURCES = frozenset(
         CURRENT_VISIT_EXAM_LAB_ORDER_SOURCE_KEY,
         CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY,
         ROUTINE_LAB_ITEM_SOURCE_KEY,
+    }
+)
+
+# 同步侧 V5/V6 Cache 原始报告白名单（保留原 source='cache' 归属，严禁重标为 clinical）
+RUNNING_CACHE_SOURCES = frozenset(
+    {
+        "labtest_master",
+        "labtest_item_report",
+        "exam_item_report",
     }
 )
 
@@ -187,6 +197,17 @@ def _instant(raw: str) -> datetime:
         or value.isoformat(timespec="seconds") != raw
     ):
         raise ValueError("expected local second precision")
+    return value.astimezone(HOSPITAL_TIMEZONE)
+
+
+def _parse_instant_relaxed(raw: Any) -> datetime:
+    """解析 content_only_materials 中允许含亚秒的时间戳，仅用于不晚于截止时刻比较，不赋予秒级时钟资格。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("empty timestamp")
+    value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("expected timezone-aware timestamp")
     return value.astimezone(HOSPITAL_TIMEZONE)
 
 
@@ -447,6 +468,12 @@ class TrialCase:
     )
     verified_inpatient: bool = False
     is_trial: bool = True
+    admission_basis_type: str = "AB"
+    has_admission_basis: bool = True
+    content_eligible: bool = True
+    time_eligible: bool = True
+    admission_gate_reason: str = ""
+    content_only_sources: frozenset[str] = field(default_factory=frozenset)
 
     def is_source_complete(self, source_key: str) -> bool:
         """精确核验指定来源在 ``cutoff`` 时刻是否已获完整覆盖证明。"""
@@ -491,14 +518,21 @@ class TrialCase:
             return []
         checks: list[dict[str, Any]] = []
         for rule, sources in CONTENT.items():
-            ready = self.status == "HIGH" and all(
-                self.documents.get(key) for key in sources
+            ready = (
+                self.status == "HIGH"
+                and self.has_admission_basis
+                and self.content_eligible
+                and all(self.documents.get(key) for key in sources)
             )
             checks.append(
                 {"rule_id": rule, "phase": "ready" if ready else "need_document"}
             )
         for rule, (hours, _) in TIMERS.items():
-            due = self.admission + timedelta(hours=hours) if self.admission else None
+            due = (
+                self.admission + timedelta(hours=hours)
+                if (self.admission and self.time_eligible)
+                else None
+            )
             if not due:
                 phase = "need_clock"
             elif self.cutoff < due:
@@ -506,7 +540,7 @@ class TrialCase:
             else:
                 phase = (
                     "ready"
-                    if self.complete and self.status == "HIGH"
+                    if self.complete and self.status == "HIGH" and self.has_admission_basis
                     else "need_coverage"
                 )
             checks.append(
@@ -930,6 +964,7 @@ def load_running_case(
         raise ValueError("future admission")
     documents: dict[str, list[dict[str, Any]]] = {}
     material_revisions: dict[str, list[dict[str, Any]]] = {}
+    content_only_sources: set[str] = set()
     keys: set[tuple[str, str]] = set()
     unrecognized_clinical_material = False
     cutoff_local = hospital_business_time(cutoff)
@@ -948,11 +983,16 @@ def load_running_case(
             raise ValueError("ambiguous document version")
         keys.add(key)
         # admit/round/note 是活动线索，不能直接当作完整文书。
+        mat_source = str(material.get("source") or "").strip().lower()
         kind = material["kind"]
-        if material["source"] != "clinical":
-            continue
-        if kind not in RUNNING_CLINICAL_SOURCES:
-            unrecognized_clinical_material = True
+        if mat_source == "clinical":
+            if kind not in RUNNING_CLINICAL_SOURCES:
+                unrecognized_clinical_material = True
+                continue
+        elif mat_source == "cache":
+            if kind not in RUNNING_CACHE_SOURCES:
+                continue
+        else:
             continue
         data = material["data"]
         if is_explicitly_invalid_document_status(data.get("document_status")):
@@ -972,6 +1012,7 @@ def load_running_case(
         documents.setdefault(kind, []).append(merged_row)
         material_revisions.setdefault(kind, []).append(
             {
+                "source": mat_source,
                 "key": str(material["key"]),
                 "version": str(material["version"]),
                 "state": str(material["state"]),
@@ -981,6 +1022,97 @@ def load_running_case(
                 "data": merged_row,
             }
         )
+
+    # 消费同步 V5/V6 无时刻或亚秒入院正文 content_only_materials（仅用于内容质控，严禁截断或推算入院时钟）
+    raw_content_only = row.get("content_only_materials") or ()
+    if isinstance(raw_content_only, Sequence) and not isinstance(raw_content_only, (str, bytes)):
+        for cmat in raw_content_only:
+            if not isinstance(cmat, Mapping):
+                continue
+            c_state = str(cmat.get("state") or "active").strip().lower()
+            c_seen_raw = cmat.get("seen")
+            c_at_raw = cmat.get("at")
+            c_mod_raw = cmat.get("modified_at") or cmat.get("updated_at")
+            if _native(cmat["native"]) != native or c_state != "active":
+                raise ValueError("invalid frozen material")
+            if c_seen_raw and _parse_instant_relaxed(c_seen_raw) > cutoff:
+                raise ValueError("invalid frozen material")
+            if c_at_raw and _parse_instant_relaxed(c_at_raw) > cutoff:
+                raise ValueError("invalid frozen material")
+            if c_mod_raw and _parse_instant_relaxed(c_mod_raw) > cutoff:
+                raise ValueError("invalid frozen material")
+            c_key = ("content_only", str(cmat.get("key") or ""))
+            if not c_key[1] or not cmat.get("version") or c_key in keys:
+                raise ValueError("ambiguous document version")
+            keys.add(c_key)
+            c_kind = str(cmat.get("kind") or "").strip()
+            if c_kind == "discharge_record":
+                raise ValueError("discharge evidence needs review")
+            if c_kind not in RUNNING_CLINICAL_SOURCES:
+                continue
+            c_data = cmat.get("data")
+            if not isinstance(c_data, Mapping) or not c_data:
+                raise ValueError("document identity mismatch")
+            if is_explicitly_invalid_document_status(c_data.get("document_status")):
+                raise ValueError("invalid document status")
+            if any(k in c_data and c_data[k] != v for k, v in ref.as_dict().items()):
+                raise ValueError("document identity mismatch")
+            if any(
+                _value_after_cutoff(c_data.get(field_name), cutoff_local)
+                for field_name in _ROW_TIME_FIELDS
+            ):
+                raise ValueError("invalid frozen material")
+            merged_c_row = {**c_data, **ref.as_dict()}
+            documents.setdefault(c_kind, []).append(merged_c_row)
+            content_only_sources.add(c_kind)
+            material_revisions.setdefault(c_kind, []).append(
+                {
+                    "source": str(cmat.get("source") or "clinical").strip().lower(),
+                    "content_only": True,
+                    "key": c_key[1],
+                    "version": str(cmat["version"]),
+                    "state": c_state,
+                    "at": str(c_at_raw or ""),
+                    "seen": str(c_seen_raw or ""),
+                    "modified_at": str(c_mod_raw or ""),
+                    "data": merged_c_row,
+                }
+            )
+
+    # 业务侧独立强制入院依据准入核验（不盲信上游 status=VERIFIED/HIGH）：
+    # 须具备有效非空入院记录（materials 或 content_only_materials）或可靠秒级入院登记时间之一
+    has_valid_admission_doc = any(
+        isinstance(d, Mapping) and bool(d)
+        for d in documents.get("admission_record", [])
+    )
+    has_reliable_admission_time = admission is not None
+    raw_basis = row.get("admission_basis")
+    explicit_ineligible = isinstance(raw_basis, Mapping) and (
+        raw_basis.get("eligible") is False
+        or str(raw_basis.get("type") or "").strip().lower() == "none"
+    )
+    if explicit_ineligible:
+        has_admission_basis = False
+        admission_basis_type = "none"
+    else:
+        has_admission_basis = has_valid_admission_doc or has_reliable_admission_time
+        admission_basis_type = (
+            "AB"
+            if (has_valid_admission_doc and has_reliable_admission_time)
+            else "A"
+            if has_valid_admission_doc
+            else "B"
+            if has_reliable_admission_time
+            else "none"
+        )
+    content_eligible = has_admission_basis and (
+        row.get("content_eligible") is not False
+    )
+    time_eligible = has_reliable_admission_time and (
+        row.get("time_eligible") is not False
+    )
+    admission_gate_reason = "" if has_admission_basis else "missing_admission_basis"
+
     coverage = row["coverage"]["clinical"]
     declared_complete_sources = frozenset(coverage.get("complete_sources", ()))
     through_dt = _instant(coverage["through"]) if coverage.get("through") else None
@@ -995,7 +1127,7 @@ def load_running_case(
         and DOCUMENTS.issubset(declared_complete_sources)
         and (
             declared_complete_sources == DOCUMENTS
-            or declared_complete_sources.issubset(RUNNING_CLINICAL_SOURCES)
+            or declared_complete_sources.issubset(RUNNING_CLINICAL_SOURCES | RUNNING_CACHE_SOURCES)
         )
     )
     if unrecognized_clinical_material:
@@ -1012,7 +1144,7 @@ def load_running_case(
         ref=ref,
         status=status,
         cutoff=cutoff,
-        admission=admission,
+        admission=admission if time_eligible else None,
         documents=documents,
         complete=complete,
         source_id=source_id,
@@ -1021,6 +1153,12 @@ def load_running_case(
         material_revisions={k: tuple(v) for k, v in material_revisions.items()},
         verified_inpatient=verified_inpatient,
         is_trial=is_trial,
+        admission_basis_type=admission_basis_type,
+        has_admission_basis=has_admission_basis,
+        content_eligible=content_eligible,
+        time_eligible=time_eligible,
+        admission_gate_reason=admission_gate_reason,
+        content_only_sources=frozenset(content_only_sources),
     )
 
 
@@ -1440,6 +1578,8 @@ async def evaluate_running_case(
 
     if case.status not in {"HIGH", "VERIFIED"}:
         raise ValueError(f"pending or blocked roster verification: {case.status}")
+    if not case.has_admission_basis:
+        raise ValueError(case.admission_gate_reason or "missing_admission_basis")
 
     requested_rule_ids = (
         RUNNING_PHASE1_ADAPTED_RULE_IDS if rule_ids is None else rule_ids
@@ -1612,6 +1752,8 @@ async def evaluate_trial(case: TrialCase, *, llm_client: Any, settings: Any) -> 
 
     if case.status != "HIGH":
         raise ValueError("pending roster verification")
+    if not case.has_admission_basis:
+        raise ValueError(case.admission_gate_reason or "missing_admission_basis")
     checks = case.schedule()
     selected = tuple(item["rule_id"] for item in checks if item["phase"] == "ready")
     if not selected:
@@ -1684,6 +1826,7 @@ def trial_view(case: TrialCase, checks: list[dict[str, Any]] | None = None) -> d
 __all__ = [
     "CONTENT",
     "DOCUMENTS",
+    "RUNNING_CACHE_SOURCES",
     "RUNNING_CLINICAL_SOURCES",
     "RUNNING_QC_ENGINE_VERSION",
     "STATUSES",

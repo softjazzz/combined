@@ -2785,6 +2785,39 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if normalized_scope == "running" and records:
+        from ..services.luxian_0609.clinical_material_policy import has_running_admission_basis
+
+        admission_eligible_records: list[dict[str, Any]] = []
+        admission_missing_rejections: list[dict[str, Any]] = []
+        for rec in records:
+            ok_basis, basis_reason = has_running_admission_basis(rec)
+            if ok_basis:
+                admission_eligible_records.append(rec)
+            else:
+                admission_missing_rejections.append(
+                    {
+                        **dict(rec),
+                        "code": basis_reason or "missing_admission_basis",
+                        "reason": "缺少有效入院记录及可靠入院登记时间，仅作观察，不进入运行质控执行与分母",
+                        "roster_status": "OBSERVATION_ONLY",
+                        "observation_only": True,
+                    }
+                )
+        if admission_missing_rejections:
+            if scheduled_origin is not None:
+                running_blocked_cases.extend(admission_missing_rejections)
+                records = admission_eligible_records
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "running_admission_basis_missing",
+                        "message": "所选病例缺少有效入院记录或可靠入院登记时间，仅作观察，禁止进入运行质控执行。",
+                        "cases": admission_missing_rejections,
+                    },
+                )
+
     running_shard_plan = None
     if scheduled_origin is not None:
         if any(str(record.get("institute_id") or "") != scheduled_origin["institute_id"] for record in records):

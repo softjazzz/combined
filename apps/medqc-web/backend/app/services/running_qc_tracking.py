@@ -677,6 +677,7 @@ class RunningQCTrackingService:
             touched_ids: set[str] = set()
             stale_batch_tracks: list[dict[str, Any]] = []
             stale_rule_eval_kinds: dict[str, set[str]] = {}
+            stale_rule_explicit_object_scoped: set[str] = set()
             stale_rule_meta: dict[str, dict[str, Any]] = {}
             stale_touched_ids: set[str] = set()
             batch_evidence_overrides: dict[str, dict[str, Any]] = {}
@@ -685,19 +686,129 @@ class RunningQCTrackingService:
             rule_latest_meta: dict[str, dict[str, Any]] = {}
             abnormal_count = 0
 
-            def _prior_history_before_cutoff(row_dict: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
-                if not isinstance(row_dict, Mapping):
-                    return []
+            # 迟到批次前态统一恢复：同时读取 running_qc_issue_tracks 历史与 071 冻结问题快照中
+            # 严格早于 ctx.evaluation_cutoff 的同来源/同机构/同住院/同正式或试评队列记录，
+            # 覆盖“较新日期先合规(无实时追踪行) -> D1 迟到入账 071 -> D2 再迟到”的连续乱序场景
+            prior_snap_events_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            prior_snap_meta_by_rule: dict[str, dict[str, dict[str, Any]]] = {}
+            if stale_rule_ids:
+                try:
+                    from .running_qc_analytics_store import (
+                        RUNNING_QC_DAILY_ISSUE_SNAPSHOTS_TABLE,
+                        build_running_qc_analytics_snapshot_tables,
+                    )
+
+                    bind = (
+                        active_session.connection()
+                        if hasattr(active_session, "connection")
+                        else active_session.get_bind()
+                    )
+                    snap_schema = (
+                        self._explicit_schema
+                        if self._explicit_schema is not None
+                        else schema_for_bind(bind)
+                    )
+                    if bind is not None and sa.inspect(bind).has_table(
+                        RUNNING_QC_DAILY_ISSUE_SNAPSHOTS_TABLE, schema=snap_schema
+                    ):
+                        _, _, issue_snaps_tbl = build_running_qc_analytics_snapshot_tables(
+                            schema=snap_schema
+                        )
+                        snap_rows = (
+                            active_session.execute(
+                                select(issue_snaps_tbl).where(
+                                    and_(
+                                        issue_snaps_tbl.c.source_id == ctx.source_id,
+                                        issue_snaps_tbl.c.institute_id == ctx.institute_id,
+                                        issue_snaps_tbl.c.patient_id == ctx.patient_id,
+                                        issue_snaps_tbl.c.visit_id == ctx.visit_id,
+                                        issue_snaps_tbl.c.is_trial == bool(ctx.is_trial),
+                                    )
+                                )
+                            )
+                            .mappings()
+                            .all()
+                        )
+                        for sr in snap_rows:
+                            sr_rid = _safe_str(sr.get("rule_id")).upper()
+                            if sr_rid not in stale_rule_ids:
+                                continue
+                            sr_cut = _safe_str(sr.get("evaluation_cutoff"))
+                            sr_date = _safe_str(sr.get("qc_date"))[:10]
+                            sr_dt = _parse_comparable_instant(sr_cut)
+                            is_before = (
+                                (curr_cutoff_dt is not None and sr_dt is not None and sr_dt < curr_cutoff_dt)
+                                or (
+                                    (curr_cutoff_dt is None or sr_dt is None)
+                                    and bool(sr_date)
+                                    and sr_date < _safe_str(ctx.qc_date)[:10]
+                                )
+                            )
+                            if not is_before:
+                                continue
+                            sr_obj = _safe_str(sr.get("issue_object_key"), default="case_singleton")
+                            prior_snap_events_by_key.setdefault((sr_rid, sr_obj), []).append(
+                                {
+                                    "qc_date": sr_date,
+                                    "checked_at": sr_cut or f"{sr_date}T00:00:00+08:00",
+                                    "run_id": _safe_str(sr.get("run_id")),
+                                    "track_status": _safe_str(sr.get("issue_state")).lower(),
+                                    "eval_status": _safe_str(sr.get("eval_status")),
+                                    "business_status_code": _safe_str(sr.get("business_status_code")),
+                                    "reason_code": _safe_str(sr.get("reason_code")),
+                                    "historical_timeliness_defect": bool(sr.get("historical_timeliness_defect")),
+                                    "missing_doc_resolved": bool(sr.get("missing_doc_resolved")),
+                                    "first_seen_date": _safe_str(sr.get("first_seen_date"))[:10],
+                                    "first_seen_at": _safe_str(sr.get("first_seen_at")),
+                                    "rule_name": _safe_str(sr.get("rule_name")),
+                                    "department": _safe_str(sr.get("department")),
+                                    "attending_doctor": _safe_str(sr.get("attending_doctor")),
+                                }
+                            )
+                            prior_snap_meta_by_rule.setdefault(sr_rid, {})[sr_obj] = {
+                                "rule_id": sr_rid,
+                                "rule_name": _safe_str(sr.get("rule_name")),
+                                "issue_object_key": sr_obj,
+                                "historical_timeliness_defect": bool(sr.get("historical_timeliness_defect")),
+                                "missing_doc_resolved": bool(sr.get("missing_doc_resolved")),
+                                "first_seen_date": _safe_str(sr.get("first_seen_date"))[:10],
+                                "first_seen_at": _safe_str(sr.get("first_seen_at")),
+                                "department": _safe_str(sr.get("department")),
+                                "attending_doctor": _safe_str(sr.get("attending_doctor")),
+                            }
+                except Exception:
+                    logger.debug("恢复 071 冻结前态快照跳过", exc_info=True)
+
+            def _prior_history_before_cutoff(
+                row_dict: Optional[Mapping[str, Any]],
+                *,
+                rule_id: str = "",
+                obj_key: str = "",
+            ) -> list[dict[str, Any]]:
                 entries: list[tuple[datetime, dict[str, Any]]] = []
-                for h in _safe_json_loads(row_dict.get("history_json"), []):
-                    if not isinstance(h, Mapping):
-                        continue
-                    h_dt = _parse_comparable_instant(h.get("checked_at"))
-                    if curr_cutoff_dt is not None and h_dt is not None:
-                        if h_dt < curr_cutoff_dt:
-                            entries.append((h_dt, dict(h)))
-                    elif _safe_str(h.get("qc_date"))[:10] < _safe_str(ctx.qc_date)[:10]:
-                        entries.append((datetime.min.replace(tzinfo=timezone.utc), dict(h)))
+                seen_event_keys: set[tuple[str, str, str]] = set()
+                if isinstance(row_dict, Mapping):
+                    for h in _safe_json_loads(row_dict.get("history_json"), []):
+                        if not isinstance(h, Mapping):
+                            continue
+                        h_dt = _parse_comparable_instant(h.get("checked_at"))
+                        if curr_cutoff_dt is not None and h_dt is not None:
+                            if h_dt < curr_cutoff_dt:
+                                ek = (_safe_str(h.get("qc_date"))[:10], _safe_str(h.get("run_id")), _safe_str(h.get("track_status")).lower())
+                                seen_event_keys.add(ek)
+                                entries.append((h_dt, dict(h)))
+                        elif _safe_str(h.get("qc_date"))[:10] < _safe_str(ctx.qc_date)[:10]:
+                            ek = (_safe_str(h.get("qc_date"))[:10], _safe_str(h.get("run_id")), _safe_str(h.get("track_status")).lower())
+                            seen_event_keys.add(ek)
+                            entries.append((datetime.min.replace(tzinfo=timezone.utc), dict(h)))
+                if rule_id and obj_key:
+                    for snap_ev in prior_snap_events_by_key.get((rule_id.upper(), obj_key), []):
+                        ek = (_safe_str(snap_ev.get("qc_date"))[:10], _safe_str(snap_ev.get("run_id")), _safe_str(snap_ev.get("track_status")).lower())
+                        if ek in seen_event_keys:
+                            continue
+                        seen_event_keys.add(ek)
+                        s_dt = _parse_comparable_instant(snap_ev.get("checked_at")) or datetime.min.replace(tzinfo=timezone.utc)
+                        entries.append((s_dt, dict(snap_ev)))
                 entries.sort(key=lambda pair: (pair[0], _safe_str(pair[1].get("qc_date"))))
                 return [pair[1] for pair in entries]
 
@@ -758,6 +869,8 @@ class RunningQCTrackingService:
                 # 绝不倒写当前追踪，但严格基于 ctx.evaluation_cutoff 之前有效前态计算本次 S01 / S02 / S04-S07 的 batch_tracks
                 if rule_id in stale_rule_ids:
                     stale_rule_eval_kinds.setdefault(rule_id, set()).add(kind)
+                    if any(k != "case_singleton" for k in object_keys):
+                        stale_rule_explicit_object_scoped.add(rule_id)
                     stale_rule_meta[rule_id] = {
                         "rule_name": rule_name,
                         "eval_status": eval_status,
@@ -785,7 +898,10 @@ class RunningQCTrackingService:
                             issue_object_key=obj_key,
                         )
                         prior_row = existing_by_id.get(tid_hist)
-                        prior_hist = _prior_history_before_cutoff(prior_row)
+                        prior_snap_meta = (prior_snap_meta_by_rule.get(rule_id) or {}).get(obj_key)
+                        prior_hist = _prior_history_before_cutoff(
+                            prior_row, rule_id=rule_id, obj_key=obj_key
+                        )
                         prior_state = (
                             _safe_str(prior_hist[-1].get("track_status")).lower()
                             if prior_hist
@@ -809,11 +925,12 @@ class RunningQCTrackingService:
                             if isinstance(prior_episode_start, Mapping)
                             else ctx.evaluation_cutoff
                         )
+                        base_meta = prior_row if prior_row is not None else (prior_snap_meta or {})
 
                         if kind == "non_compliant":
                             stale_touched_ids.add(tid_hist)
                             hist_status = "persisting" if prior_open else "new"
-                            hist_time = bool((prior_row or {}).get("historical_timeliness_defect")) or bool(timeliness)
+                            hist_time = bool(base_meta.get("historical_timeliness_defect")) or bool(timeliness)
                             if prior_row is not None:
                                 _append_chronological_history_only(
                                     prior_row,
@@ -822,6 +939,7 @@ class RunningQCTrackingService:
                                         "checked_at": ctx.evaluation_cutoff,
                                         "run_id": ctx.run_id,
                                         "job_id": ctx.job_id,
+                                        "department": _safe_str(ctx.department, max_len=128),
                                         "eval_status": eval_status,
                                         "business_status_code": bcode,
                                         "reason_code": reason_code,
@@ -845,7 +963,7 @@ class RunningQCTrackingService:
                                         "scene": track_scene,
                                         "rule_set_key": ctx.rule_set_key,
                                         "rule_id": rule_id,
-                                        "rule_name": rule_name or _safe_str((prior_row or {}).get("rule_name")),
+                                        "rule_name": rule_name or _safe_str(base_meta.get("rule_name")),
                                         "issue_object_key": obj_key,
                                         "track_status": hist_status,
                                         "last_eval_status": eval_status,
@@ -874,92 +992,131 @@ class RunningQCTrackingService:
                                     }
                                 )
                             )
-                        elif kind == "compliant" and prior_row is not None and prior_open:
+                        elif kind == "compliant" and prior_open:
                             stale_touched_ids.add(tid_hist)
-                            is_time = bool(prior_row.get("is_timeliness_rule")) or bool(timeliness)
-                            hist_time = bool(prior_row.get("historical_timeliness_defect")) or is_time
-                            doc_resolved = bool(prior_row.get("missing_doc_resolved")) or is_time or bool(late_makeup)
-                            _append_chronological_history_only(
-                                prior_row,
-                                {
-                                    "qc_date": ctx.qc_date,
-                                    "checked_at": ctx.evaluation_cutoff,
-                                    "run_id": ctx.run_id,
-                                    "job_id": ctx.job_id,
-                                    "eval_status": eval_status,
-                                    "business_status_code": bcode,
-                                    "reason_code": reason_code,
-                                    "track_status": "rectified",
-                                    "historical_timeliness_defect": hist_time,
-                                    "missing_doc_resolved": doc_resolved,
-                                    "summary_text": summary_text,
-                                    "evidence_excerpt": evidence_excerpt,
-                                    "source_document": source_document,
-                                    "remediation_suggestion": remediation_suggestion,
-                                    "origin_defect_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                },
-                            )
+                            is_time = bool(base_meta.get("is_timeliness_rule")) or bool(timeliness)
+                            hist_time = bool(base_meta.get("historical_timeliness_defect")) or is_time
+                            doc_resolved = bool(base_meta.get("missing_doc_resolved")) or is_time or bool(late_makeup)
+                            if prior_row is not None:
+                                _append_chronological_history_only(
+                                    prior_row,
+                                    {
+                                        "qc_date": ctx.qc_date,
+                                        "checked_at": ctx.evaluation_cutoff,
+                                        "run_id": ctx.run_id,
+                                        "job_id": ctx.job_id,
+                                        "department": _safe_str(ctx.department, max_len=128),
+                                        "eval_status": eval_status,
+                                        "business_status_code": bcode,
+                                        "reason_code": reason_code,
+                                        "track_status": "rectified",
+                                        "historical_timeliness_defect": hist_time,
+                                        "missing_doc_resolved": doc_resolved,
+                                        "summary_text": summary_text,
+                                        "evidence_excerpt": evidence_excerpt,
+                                        "source_document": source_document,
+                                        "remediation_suggestion": remediation_suggestion,
+                                        "origin_defect_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")),
+                                    },
+                                )
                             stale_batch_tracks.append(
                                 project_issue_track(
                                     {
-                                        **prior_row,
+                                        "id": tid_hist,
+                                        "source_id": ctx.source_id,
+                                        "institute_id": ctx.institute_id,
+                                        "patient_id": ctx.patient_id,
+                                        "visit_id": ctx.visit_id,
+                                        "scene": track_scene,
+                                        "rule_set_key": ctx.rule_set_key,
+                                        "rule_id": rule_id,
+                                        "rule_name": rule_name or _safe_str(base_meta.get("rule_name")),
+                                        "issue_object_key": obj_key,
                                         "track_status": "rectified",
                                         "last_eval_status": eval_status,
                                         "last_business_code": bcode,
                                         "last_reason_code": reason_code,
+                                        "is_trial": bool(ctx.is_trial),
                                         "is_timeliness_rule": is_time,
                                         "historical_timeliness_defect": hist_time,
                                         "missing_doc_resolved": doc_resolved,
-                                        "first_seen_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                        "first_seen_at": prior_first_at or _safe_str(prior_row.get("first_seen_at")),
+                                        "deduction_counted_once": True,
+                                        "consecutive_days": len(prior_hist) or 1,
+                                        "seen_dates_json": _safe_json_dumps([prior_first_date or ctx.qc_date]),
+                                        "first_seen_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")) or ctx.qc_date,
+                                        "first_seen_at": prior_first_at or _safe_str(base_meta.get("first_seen_at")) or ctx.evaluation_cutoff,
                                         "last_checked_date": ctx.qc_date,
                                         "last_checked_at": ctx.evaluation_cutoff,
                                         "rectified_at": ctx.evaluation_cutoff,
                                         "latest_run_id": ctx.run_id,
                                         "latest_job_id": ctx.job_id,
+                                        "latest_envelope_id": ctx.envelope_id,
+                                        "department": _safe_str(ctx.department, max_len=128) or _safe_str(base_meta.get("department")),
+                                        "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128) or _safe_str(base_meta.get("attending_doctor")),
                                         "summary_text": summary_text,
                                         "evidence_json": _safe_json_dumps(evidence_payload),
                                         "history_json": "[]",
                                     }
                                 )
                             )
-                        elif kind in {"unverifiable", "not_applicable"} and prior_row is not None and prior_open:
+                        elif kind in {"unverifiable", "not_applicable"} and prior_open:
                             stale_touched_ids.add(tid_hist)
-                            _append_chronological_history_only(
-                                prior_row,
-                                {
-                                    "qc_date": ctx.qc_date,
-                                    "checked_at": ctx.evaluation_cutoff,
-                                    "run_id": ctx.run_id,
-                                    "job_id": ctx.job_id,
-                                    "eval_status": eval_status,
-                                    "business_status_code": bcode,
-                                    "reason_code": reason_code,
-                                    "track_status": "unverifiable",
-                                    "historical_timeliness_defect": bool(prior_row.get("historical_timeliness_defect")),
-                                    "missing_doc_resolved": bool(prior_row.get("missing_doc_resolved")),
-                                    "summary_text": summary_text,
-                                    "evidence_excerpt": evidence_excerpt,
-                                    "source_document": source_document,
-                                    "remediation_suggestion": remediation_suggestion,
-                                    "origin_defect_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                },
-                            )
+                            if prior_row is not None:
+                                _append_chronological_history_only(
+                                    prior_row,
+                                    {
+                                        "qc_date": ctx.qc_date,
+                                        "checked_at": ctx.evaluation_cutoff,
+                                        "run_id": ctx.run_id,
+                                        "job_id": ctx.job_id,
+                                        "department": _safe_str(ctx.department, max_len=128),
+                                        "eval_status": eval_status,
+                                        "business_status_code": bcode,
+                                        "reason_code": reason_code,
+                                        "track_status": "unverifiable",
+                                        "historical_timeliness_defect": bool(base_meta.get("historical_timeliness_defect")),
+                                        "missing_doc_resolved": bool(base_meta.get("missing_doc_resolved")),
+                                        "summary_text": summary_text,
+                                        "evidence_excerpt": evidence_excerpt,
+                                        "source_document": source_document,
+                                        "remediation_suggestion": remediation_suggestion,
+                                        "origin_defect_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")),
+                                    },
+                                )
                             stale_batch_tracks.append(
                                 project_issue_track(
                                     {
-                                        **prior_row,
+                                        "id": tid_hist,
+                                        "source_id": ctx.source_id,
+                                        "institute_id": ctx.institute_id,
+                                        "patient_id": ctx.patient_id,
+                                        "visit_id": ctx.visit_id,
+                                        "scene": track_scene,
+                                        "rule_set_key": ctx.rule_set_key,
+                                        "rule_id": rule_id,
+                                        "rule_name": rule_name or _safe_str(base_meta.get("rule_name")),
+                                        "issue_object_key": obj_key,
                                         "track_status": "unverifiable",
                                         "last_eval_status": eval_status,
                                         "last_business_code": bcode,
                                         "last_reason_code": reason_code,
-                                        "first_seen_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                        "first_seen_at": prior_first_at or _safe_str(prior_row.get("first_seen_at")),
+                                        "is_trial": bool(ctx.is_trial),
+                                        "is_timeliness_rule": bool(base_meta.get("is_timeliness_rule")) or bool(timeliness),
+                                        "historical_timeliness_defect": bool(base_meta.get("historical_timeliness_defect")),
+                                        "missing_doc_resolved": bool(base_meta.get("missing_doc_resolved")),
+                                        "deduction_counted_once": True,
+                                        "consecutive_days": len(prior_hist) or 1,
+                                        "seen_dates_json": _safe_json_dumps([prior_first_date or ctx.qc_date]),
+                                        "first_seen_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")) or ctx.qc_date,
+                                        "first_seen_at": prior_first_at or _safe_str(base_meta.get("first_seen_at")) or ctx.evaluation_cutoff,
                                         "last_checked_date": ctx.qc_date,
                                         "last_checked_at": ctx.evaluation_cutoff,
                                         "rectified_at": None,
                                         "latest_run_id": ctx.run_id,
                                         "latest_job_id": ctx.job_id,
+                                        "latest_envelope_id": ctx.envelope_id,
+                                        "department": _safe_str(ctx.department, max_len=128) or _safe_str(base_meta.get("department")),
+                                        "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128) or _safe_str(base_meta.get("attending_doctor")),
                                         "summary_text": summary_text,
                                         "evidence_json": _safe_json_dumps(evidence_payload),
                                         "history_json": "[]",
@@ -1013,6 +1170,7 @@ class RunningQCTrackingService:
                                     "eval_status": eval_status,
                                     "business_status_code": bcode,
                                     "reason_code": reason_code,
+                                    "department": _safe_str(ctx.department, max_len=128),
                                     "track_status": "new",
                                     "historical_timeliness_defect": bool(timeliness),
                                     "missing_doc_resolved": bool(late_makeup),
@@ -1108,6 +1266,7 @@ class RunningQCTrackingService:
                                     "checked_at": ctx.evaluation_cutoff,
                                     "run_id": ctx.run_id,
                                     "job_id": ctx.job_id,
+                                    "department": _safe_str(ctx.department, max_len=128),
                                     "eval_status": eval_status,
                                     "business_status_code": bcode,
                                     "reason_code": reason_code,
@@ -1273,15 +1432,38 @@ class RunningQCTrackingService:
                             now=now,
                         )
 
-            # 对迟到规则中未按显式对象键命中的既往未闭环多对象追踪执行规则级迟到投影（不倒写当前追踪）
+            # 对迟到规则中未按显式对象键命中的既往未闭环多对象追踪执行统一逐对象规则级迟到投影（不倒写当前追踪）：
+            # 与正常路径共用 partial_obj_rectified 裁决，同时覆盖来自 tracks 与 071 冻结前态快照的全部未闭环对象
             for rule_id in sorted(stale_rule_eval_kinds.keys()):
                 s_kinds = stale_rule_eval_kinds.get(rule_id, set())
                 s_meta = stale_rule_meta.get(rule_id) or {}
+                candidate_objects: dict[str, tuple[Optional[dict[str, Any]], dict[str, Any]]] = {}
                 for prior_row in existing_by_rule.get(rule_id, []):
-                    tid = str(prior_row["id"])
+                    obj_k = _safe_str(prior_row.get("issue_object_key"), default="case_singleton")
+                    candidate_objects[obj_k] = (prior_row, prior_row)
+                for obj_k, snap_m in (prior_snap_meta_by_rule.get(rule_id) or {}).items():
+                    if obj_k not in candidate_objects:
+                        candidate_objects[obj_k] = (None, snap_m)
+                for obj_k, (prior_row, base_meta) in candidate_objects.items():
+                    tid = (
+                        str(prior_row["id"])
+                        if prior_row is not None
+                        else build_track_identity_id(
+                            source_id=ctx.source_id,
+                            institute_id=ctx.institute_id,
+                            patient_id=ctx.patient_id,
+                            visit_id=ctx.visit_id,
+                            scene=track_scene,
+                            rule_set_key=ctx.rule_set_key,
+                            rule_id=rule_id,
+                            issue_object_key=obj_k,
+                        )
+                    )
                     if tid in stale_touched_ids:
                         continue
-                    prior_hist = _prior_history_before_cutoff(prior_row)
+                    prior_hist = _prior_history_before_cutoff(
+                        prior_row, rule_id=rule_id, obj_key=obj_k
+                    )
                     prior_state = (
                         _safe_str(prior_hist[-1].get("track_status")).lower()
                         if prior_hist
@@ -1289,47 +1471,102 @@ class RunningQCTrackingService:
                     )
                     if prior_state not in _OPEN_TRACK_STATUSES:
                         continue
-                    prior_first_date = _safe_str(prior_hist[0].get("qc_date"))[:10]
-                    prior_first_at = _safe_str(prior_hist[0].get("checked_at"))
-                    if s_kinds == {"compliant"}:
-                        is_time = bool(prior_row.get("is_timeliness_rule")) or bool(s_meta.get("timeliness"))
-                        hist_time = bool(prior_row.get("historical_timeliness_defect")) or is_time
-                        doc_resolved = bool(prior_row.get("missing_doc_resolved")) or is_time or bool(s_meta.get("late_makeup"))
-                        _append_chronological_history_only(
-                            prior_row,
-                            {
-                                "qc_date": ctx.qc_date,
-                                "checked_at": ctx.evaluation_cutoff,
-                                "run_id": ctx.run_id,
-                                "job_id": ctx.job_id,
-                                "eval_status": _safe_str(s_meta.get("eval_status"), default="compliant"),
-                                "business_status_code": _safe_str(s_meta.get("bcode"), default="S01"),
-                                "reason_code": _safe_str(s_meta.get("reason_code")),
-                                "track_status": "rectified",
-                                "historical_timeliness_defect": hist_time,
-                                "missing_doc_resolved": doc_resolved,
-                                "summary_text": _safe_str(s_meta.get("summary_text")),
-                                "evidence_excerpt": _safe_str(s_meta.get("evidence_excerpt")),
-                                "source_document": _safe_str(s_meta.get("source_document")),
-                                "remediation_suggestion": _safe_str(s_meta.get("remediation_suggestion")),
-                                "origin_defect_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                            },
+                    prior_ep_start = None
+                    for ph in reversed(prior_hist):
+                        if _safe_str(ph.get("track_status")).lower() in _OPEN_TRACK_STATUSES:
+                            prior_ep_start = ph
+                        else:
+                            break
+                    prior_first_date = (
+                        _safe_str(prior_ep_start.get("qc_date"))[:10]
+                        if isinstance(prior_ep_start, Mapping)
+                        else _safe_str(base_meta.get("first_seen_date"))[:10]
+                    )
+                    prior_first_at = (
+                        _safe_str(prior_ep_start.get("checked_at"))
+                        if isinstance(prior_ep_start, Mapping)
+                        else _safe_str(base_meta.get("first_seen_at"))
+                    )
+                    partial_obj_rectified = (
+                        rule_id in stale_rule_explicit_object_scoped
+                        and obj_k != "case_singleton"
+                        and s_kinds == {"non_compliant"}
+                    )
+                    if s_kinds == {"compliant"} or partial_obj_rectified:
+                        is_time = bool(base_meta.get("is_timeliness_rule")) or bool(s_meta.get("timeliness"))
+                        hist_time = bool(base_meta.get("historical_timeliness_defect")) or is_time
+                        doc_resolved = bool(base_meta.get("missing_doc_resolved")) or is_time or bool(s_meta.get("late_makeup"))
+                        rect_eval_status = (
+                            "compliant"
+                            if partial_obj_rectified
+                            else _safe_str(s_meta.get("eval_status"), default="compliant")
                         )
+                        rect_bcode = (
+                            "S01"
+                            if partial_obj_rectified
+                            else _safe_str(s_meta.get("bcode"), default="S01")
+                        )
+                        rect_reason = (
+                            "requirement_satisfied"
+                            if partial_obj_rectified
+                            else _safe_str(s_meta.get("reason_code"))
+                        )
+                        if prior_row is not None:
+                            _append_chronological_history_only(
+                                prior_row,
+                                {
+                                    "qc_date": ctx.qc_date,
+                                    "checked_at": ctx.evaluation_cutoff,
+                                    "run_id": ctx.run_id,
+                                    "job_id": ctx.job_id,
+                                    "department": _safe_str(ctx.department, max_len=128),
+                                    "eval_status": rect_eval_status,
+                                    "business_status_code": rect_bcode,
+                                    "reason_code": rect_reason,
+                                    "track_status": "rectified",
+                                    "historical_timeliness_defect": hist_time,
+                                    "missing_doc_resolved": doc_resolved,
+                                    "summary_text": _safe_str(s_meta.get("summary_text")),
+                                    "evidence_excerpt": _safe_str(s_meta.get("evidence_excerpt")),
+                                    "source_document": _safe_str(s_meta.get("source_document")),
+                                    "remediation_suggestion": _safe_str(s_meta.get("remediation_suggestion")),
+                                    "origin_defect_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")),
+                                },
+                            )
                         stale_batch_tracks.append(
                             project_issue_track(
                                 {
-                                    **prior_row,
+                                    "id": tid,
+                                    "source_id": ctx.source_id,
+                                    "institute_id": ctx.institute_id,
+                                    "patient_id": ctx.patient_id,
+                                    "visit_id": ctx.visit_id,
+                                    "scene": track_scene,
+                                    "rule_set_key": ctx.rule_set_key,
+                                    "rule_id": rule_id,
+                                    "rule_name": _safe_str(s_meta.get("rule_name")) or _safe_str(base_meta.get("rule_name")),
+                                    "issue_object_key": obj_k,
                                     "track_status": "rectified",
-                                    "last_eval_status": _safe_str(s_meta.get("eval_status"), default="compliant"),
-                                    "last_business_code": _safe_str(s_meta.get("bcode"), default="S01"),
-                                    "last_reason_code": _safe_str(s_meta.get("reason_code")),
-                                    "first_seen_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                    "first_seen_at": prior_first_at or _safe_str(prior_row.get("first_seen_at")),
+                                    "last_eval_status": rect_eval_status,
+                                    "last_business_code": rect_bcode,
+                                    "last_reason_code": rect_reason,
+                                    "is_trial": bool(ctx.is_trial),
+                                    "is_timeliness_rule": is_time,
+                                    "historical_timeliness_defect": hist_time,
+                                    "missing_doc_resolved": doc_resolved,
+                                    "deduction_counted_once": True,
+                                    "consecutive_days": len(prior_hist) or 1,
+                                    "seen_dates_json": _safe_json_dumps([prior_first_date or ctx.qc_date]),
+                                    "first_seen_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")) or ctx.qc_date,
+                                    "first_seen_at": prior_first_at or _safe_str(base_meta.get("first_seen_at")) or ctx.evaluation_cutoff,
                                     "last_checked_date": ctx.qc_date,
                                     "last_checked_at": ctx.evaluation_cutoff,
                                     "rectified_at": ctx.evaluation_cutoff,
                                     "latest_run_id": ctx.run_id,
                                     "latest_job_id": ctx.job_id,
+                                    "latest_envelope_id": ctx.envelope_id,
+                                    "department": _safe_str(ctx.department, max_len=128) or _safe_str(base_meta.get("department")),
+                                    "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128) or _safe_str(base_meta.get("attending_doctor")),
                                     "summary_text": _safe_str(s_meta.get("summary_text")),
                                     "evidence_json": _safe_json_dumps(s_meta.get("evidence_payload") or {}),
                                     "history_json": "[]",
@@ -1337,41 +1574,62 @@ class RunningQCTrackingService:
                             )
                         )
                     elif "unverifiable" in s_kinds or "not_applicable" in s_kinds:
-                        _append_chronological_history_only(
-                            prior_row,
-                            {
-                                "qc_date": ctx.qc_date,
-                                "checked_at": ctx.evaluation_cutoff,
-                                "run_id": ctx.run_id,
-                                "job_id": ctx.job_id,
-                                "eval_status": _safe_str(s_meta.get("eval_status"), default="data_gap"),
-                                "business_status_code": _safe_str(s_meta.get("bcode"), default="S04"),
-                                "reason_code": _safe_str(s_meta.get("reason_code")),
-                                "track_status": "unverifiable",
-                                "historical_timeliness_defect": bool(prior_row.get("historical_timeliness_defect")),
-                                "missing_doc_resolved": bool(prior_row.get("missing_doc_resolved")),
-                                "summary_text": _safe_str(s_meta.get("summary_text")),
-                                "evidence_excerpt": _safe_str(s_meta.get("evidence_excerpt")),
-                                "source_document": _safe_str(s_meta.get("source_document")),
-                                "remediation_suggestion": _safe_str(s_meta.get("remediation_suggestion")),
-                                "origin_defect_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                            },
-                        )
+                        if prior_row is not None:
+                            _append_chronological_history_only(
+                                prior_row,
+                                {
+                                    "qc_date": ctx.qc_date,
+                                    "checked_at": ctx.evaluation_cutoff,
+                                    "run_id": ctx.run_id,
+                                    "job_id": ctx.job_id,
+                                    "department": _safe_str(ctx.department, max_len=128),
+                                    "eval_status": _safe_str(s_meta.get("eval_status"), default="data_gap"),
+                                    "business_status_code": _safe_str(s_meta.get("bcode"), default="S04"),
+                                    "reason_code": _safe_str(s_meta.get("reason_code")),
+                                    "track_status": "unverifiable",
+                                    "historical_timeliness_defect": bool(base_meta.get("historical_timeliness_defect")),
+                                    "missing_doc_resolved": bool(base_meta.get("missing_doc_resolved")),
+                                    "summary_text": _safe_str(s_meta.get("summary_text")),
+                                    "evidence_excerpt": _safe_str(s_meta.get("evidence_excerpt")),
+                                    "source_document": _safe_str(s_meta.get("source_document")),
+                                    "remediation_suggestion": _safe_str(s_meta.get("remediation_suggestion")),
+                                    "origin_defect_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")),
+                                },
+                            )
                         stale_batch_tracks.append(
                             project_issue_track(
                                 {
-                                    **prior_row,
+                                    "id": tid,
+                                    "source_id": ctx.source_id,
+                                    "institute_id": ctx.institute_id,
+                                    "patient_id": ctx.patient_id,
+                                    "visit_id": ctx.visit_id,
+                                    "scene": track_scene,
+                                    "rule_set_key": ctx.rule_set_key,
+                                    "rule_id": rule_id,
+                                    "rule_name": _safe_str(s_meta.get("rule_name")) or _safe_str(base_meta.get("rule_name")),
+                                    "issue_object_key": obj_k,
                                     "track_status": "unverifiable",
                                     "last_eval_status": _safe_str(s_meta.get("eval_status"), default="data_gap"),
                                     "last_business_code": _safe_str(s_meta.get("bcode"), default="S04"),
                                     "last_reason_code": _safe_str(s_meta.get("reason_code")),
-                                    "first_seen_date": prior_first_date or _safe_str(prior_row.get("first_seen_date")),
-                                    "first_seen_at": prior_first_at or _safe_str(prior_row.get("first_seen_at")),
+                                    "is_trial": bool(ctx.is_trial),
+                                    "is_timeliness_rule": bool(base_meta.get("is_timeliness_rule")) or bool(s_meta.get("timeliness")),
+                                    "historical_timeliness_defect": bool(base_meta.get("historical_timeliness_defect")),
+                                    "missing_doc_resolved": bool(base_meta.get("missing_doc_resolved")),
+                                    "deduction_counted_once": True,
+                                    "consecutive_days": len(prior_hist) or 1,
+                                    "seen_dates_json": _safe_json_dumps([prior_first_date or ctx.qc_date]),
+                                    "first_seen_date": prior_first_date or _safe_str(base_meta.get("first_seen_date")) or ctx.qc_date,
+                                    "first_seen_at": prior_first_at or _safe_str(base_meta.get("first_seen_at")) or ctx.evaluation_cutoff,
                                     "last_checked_date": ctx.qc_date,
                                     "last_checked_at": ctx.evaluation_cutoff,
                                     "rectified_at": None,
                                     "latest_run_id": ctx.run_id,
                                     "latest_job_id": ctx.job_id,
+                                    "latest_envelope_id": ctx.envelope_id,
+                                    "department": _safe_str(ctx.department, max_len=128) or _safe_str(base_meta.get("department")),
+                                    "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128) or _safe_str(base_meta.get("attending_doctor")),
                                     "summary_text": _safe_str(s_meta.get("summary_text")),
                                     "evidence_json": _safe_json_dumps(s_meta.get("evidence_payload") or {}),
                                     "history_json": "[]",
@@ -1500,6 +1758,7 @@ class RunningQCTrackingService:
                 "checked_at": ctx.evaluation_cutoff,
                 "run_id": ctx.run_id,
                 "job_id": ctx.job_id,
+                "department": _safe_str(ctx.department, max_len=128),
                 "eval_status": eval_status,
                 "business_status_code": bcode,
                 "reason_code": reason_code,
@@ -1560,6 +1819,7 @@ class RunningQCTrackingService:
                 "checked_at": ctx.evaluation_cutoff,
                 "run_id": ctx.run_id,
                 "job_id": ctx.job_id,
+                "department": _safe_str(ctx.department, max_len=128),
                 "eval_status": eval_status,
                 "business_status_code": bcode,
                 "reason_code": reason_code,

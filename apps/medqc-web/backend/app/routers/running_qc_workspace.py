@@ -194,6 +194,8 @@ def _read_roster_snapshot(
     source_id: str,
     ref: Optional[CaseRef] = None,
     evaluation_cutoff: Optional[str] = None,
+    *,
+    raise_on_error: bool = False,
 ) -> Optional[Mapping[str, Any]]:
     reader = getattr(request.app.state, "running_roster_reader", None)
     if reader is None:
@@ -226,6 +228,8 @@ def _read_roster_snapshot(
             return reader(source_id)
     except Exception:
         logger.warning("running_roster_reader 读取失败 source_id=%s", source_id, exc_info=True)
+        if raise_on_error:
+            raise
         return None
 
 
@@ -488,7 +492,25 @@ def _build_merged_records_dataset(
         ]
         selected_run = scheduled_runs[0] if scheduled_runs else all_runs[0]
 
-    roster_snapshot = _read_roster_snapshot(request, source_id, None)
+    has_live_roster_reader = getattr(request.app.state, "running_roster_reader", None) is not None
+    is_restricted_scope = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
+    if not qc_date and has_live_roster_reader and is_restricted_scope:
+        try:
+            roster_snapshot = _read_roster_snapshot(
+                request, source_id, None, raise_on_error=True
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=503,
+                detail="权威在院底册读取失败，已拒绝受限访问",
+            )
+        if not isinstance(roster_snapshot, Mapping):
+            raise HTTPException(
+                status_code=503,
+                detail="权威在院底册不可用，已拒绝受限访问",
+            )
+    else:
+        roster_snapshot = _read_roster_snapshot(request, source_id, None)
     snapshot_as_of = _safe_str((roster_snapshot or {}).get("as_of"))
     snapshot_date = snapshot_as_of[:10] if len(snapshot_as_of) >= 10 else ""
     effective_qc_date = (
@@ -1075,10 +1097,31 @@ async def get_running_qc_record_tracking(
     case_row = matches[0]
     iid, pid, vid = case_row["institute_id"], case_row["patient_id"], case_row["visit_id"]
 
-    # 读取端再按单例权威快照复核当前归属权限（防止名单与单例存在转科/归属变更时间差；归属不明严禁借旧名单放行）
-    live_single_snap = await run_in_threadpool(
-        _read_roster_snapshot, request, resolved_source, CaseRef(iid, pid, vid)
-    )
+    # 读取端再按单例权威快照复核当前归属权限（防止名单与单例存在转科/归属变更时间差；
+    # 受限科室/医生用户若权威归属复核超时、异常或无结果，一律 Fail-Closed 拒绝放行）
+    has_roster_reader = getattr(request.app.state, "running_roster_reader", None) is not None
+    is_scoped_viewer = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
+    try:
+        live_single_snap = await run_in_threadpool(
+            lambda: _read_roster_snapshot(
+                request,
+                resolved_source,
+                CaseRef(iid, pid, vid),
+                raise_on_error=bool(has_roster_reader and is_scoped_viewer),
+            )
+        )
+    except Exception:
+        if is_scoped_viewer:
+            raise HTTPException(
+                status_code=503,
+                detail="权威在院归属复核暂不可用，已拒绝受限访问",
+            )
+        live_single_snap = None
+    if has_roster_reader and is_scoped_viewer and not isinstance(live_single_snap, Mapping):
+        raise HTTPException(
+            status_code=503,
+            detail="权威在院归属复核失败，已拒绝受限访问",
+        )
     if isinstance(live_single_snap, Mapping):
         live_single_matches = [
             r
@@ -1104,7 +1147,7 @@ async def get_running_qc_record_tracking(
                 "verified_inpatient": live_case_rec["verified_inpatient"],
                 "is_trial": live_case_rec["is_trial"],
             }
-        elif isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope)):
+        elif is_scoped_viewer:
             raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
 
     tracking = _tracking_service(request)
@@ -1118,14 +1161,45 @@ async def get_running_qc_record_tracking(
         is_trial=bool(case_row["is_trial"]),
     )
     if isinstance(case_scope, DepartmentCaseScope):
-        # 科室角色严禁读取明确归属其他科室的追踪问题与历史明细
+        # 科室角色严禁读取归属其他科室的追踪问题及历史事件引文；
+        # 逐历史事件按发生时科室过滤，历史归属无证据时隐藏受限引文与摘要
         allowed_dept = _normalize_dept(case_scope.normalized_department())
-        tracks = [
-            t
-            for t in tracks
-            if not _safe_str(t.get("department"))
-            or _normalize_dept(t.get("department")) == allowed_dept
-        ]
+        dept_filtered_tracks: list[dict[str, Any]] = []
+        for t in tracks:
+            t_dept = _safe_str(t.get("department"))
+            if t_dept and _normalize_dept(t_dept) != allowed_dept:
+                continue
+            raw_hist = t.get("history") if isinstance(t.get("history"), list) else []
+            dept_hist: list[dict[str, Any]] = []
+            for h in raw_hist:
+                if not isinstance(h, Mapping):
+                    continue
+                h_dept = _safe_str(h.get("department"))
+                if h_dept:
+                    if _normalize_dept(h_dept) != allowed_dept:
+                        continue
+                    dept_hist.append(dict(h))
+                else:
+                    # 历史事件无明确科室归属证据时隐藏受限原文与摘要，防止跨科转入后泄露前科引文
+                    sanitized_h = dict(h)
+                    sanitized_h["summary_text"] = ""
+                    sanitized_h["evidence_excerpt"] = ""
+                    sanitized_h["source_document"] = ""
+                    sanitized_h["remediation_suggestion"] = ""
+                    dept_hist.append(sanitized_h)
+            t_copy = {**t, "history": dept_hist}
+            if not t_dept:
+                t_copy["summary_text"] = ""
+                t_copy["issue_summary"] = ""
+                ev_orig = t.get("evidence") if isinstance(t.get("evidence"), Mapping) else {}
+                t_copy["evidence"] = {
+                    **ev_orig,
+                    "evidence_excerpt": "",
+                    "source_document": "",
+                    "remediation_suggestion": "",
+                }
+            dept_filtered_tracks.append(t_copy)
+        tracks = dept_filtered_tracks
     if restricted_viewer:
         # 医生/受限演示账号仅查看已确认问题（顶层与嵌套历史统一隐藏 S04-S07、unverifiable 及内部原因码）
         sanitized_tracks: list[dict[str, Any]] = []
@@ -1201,6 +1275,12 @@ async def get_running_qc_record_tracking(
         )
         if case_snap is None:
             continue
+        if isinstance(case_scope, DepartmentCaseScope):
+            snap_dept = _safe_str(case_snap.get("department"))
+            if not snap_dept or _normalize_dept(snap_dept) != _normalize_dept(
+                case_scope.normalized_department()
+            ):
+                continue
         history_runs.append(
             {
                 "run_id": run["id"],
@@ -1603,8 +1683,18 @@ async def create_manual_running_qc_job(
                     status_code=422,
                     detail=f"权威底册快照数据源（{snap_source}）与请求数据源（{resolved_source}）不一致，已拒绝执行",
                 )
-            # 权威在院（VERIFIED）与试评（HIGH）强制复用同一套严格材料核验、绑定校验与覆盖证明逻辑，禁止弱化回退
+            # 权威在院（VERIFIED）与试评（HIGH）强制复用同一套严格材料核验、绑定校验、覆盖证明与入院依据准入门禁
             case_obj = load_running_case(snap, ref, allow_verified=True)
+            if not getattr(case_obj, "has_admission_basis", True):
+                blocked_cases.append(
+                    {
+                        "record_ref": ref.as_dict(),
+                        "roster_status": "OBSERVATION_ONLY",
+                        "code": getattr(case_obj, "admission_gate_reason", "") or "missing_admission_basis",
+                        "reason": "缺少有效入院记录及可靠入院登记时间，仅作观察，不进入运行质控执行与分母",
+                    }
+                )
+                continue
             if (
                 requested_cutoff_dt is not None
                 and case_obj.cutoff.astimezone(timezone.utc)
@@ -1665,9 +1755,16 @@ async def create_manual_running_qc_job(
                 normalized_items,
                 evaluated_rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
             )
+            # 与定时任务完全统一：优先使用 batch_tracks（携带本次复查真实证据与当次状态），
+            # 严禁因追踪行保留首日旧缺陷原文导致 S01/S07 当次快照借用首日证据
+            batch_source_tracks = (
+                track_res["batch_tracks"]
+                if isinstance(track_res.get("batch_tracks"), list)
+                else track_res["tracks"]
+            )
             active_day_tracks = [
                 tr_item
-                for tr_item in track_res["tracks"]
+                for tr_item in batch_source_tracks
                 if tr_item.get("track_status") in {"new", "persisting", "unverifiable"}
                 or (
                     tr_item.get("track_status") == "rectified"
