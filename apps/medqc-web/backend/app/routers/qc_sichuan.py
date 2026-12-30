@@ -2873,6 +2873,9 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                     "qc_admission_datetime": r.get("qc_admission_datetime") or r.get("admission_at"),
                     "admission_at": r.get("admission_at") or r.get("qc_admission_datetime"),
                     "admission_precision": r.get("admission_precision"),
+                    "has_valid_admission_record": r.get("has_valid_admission_record"),
+                    "time_eligible": r.get("time_eligible"),
+                    "content_eligible": r.get("content_eligible"),
                 }
                 if isinstance(r.get("admission_basis"), Mapping):
                     frozen_item["admission_basis"] = dict(r["admission_basis"])

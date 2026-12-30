@@ -107,6 +107,7 @@ def resolve_running_case_cohort(
     if (
         explicit_is_trial is True
         or explicit_verified is False
+        or record.get("time_eligible") is False
         or raw_status == "HIGH"
         or scene_reason == "trial_only"
         or (scene_source == "clinical_roster_v1" and explicit_verified is not True and raw_status != "VERIFIED")

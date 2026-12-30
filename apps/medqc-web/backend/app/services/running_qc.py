@@ -18,6 +18,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .case_identity import CaseRef
 from .discharge_time import HOSPITAL_TIMEZONE, hospital_business_time
+from .luxian_0609.clinical_material_policy import is_valid_admission_record_content
 from .luxian_0609.customer_renderer import (
     ensure_seven_state_fields,
     summarize_seven_state_counts,
@@ -1105,7 +1106,7 @@ def load_running_case(
     # - B 依据在显式提供 admission_basis 时必须声明 inpat_registration 来源且时间可信（time_trusted & time_eligible & 秒级）；
     # - 时限资格（time_eligible）与登记来源（has_registration_source）分离，严禁为仅 A 类病例虚构 inpat_registration 行。
     has_valid_a = any(
-        isinstance(d, Mapping) and bool(d)
+        isinstance(d, Mapping) and is_valid_admission_record_content(d)
         for d in documents.get("admission_record", [])
     )
     raw_basis = row.get("admission_basis")

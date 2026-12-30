@@ -3527,6 +3527,7 @@ class CustomQCWorkspaceService:
             record_refs=record_refs,
             sync_scope=sync_scope,
             **({"institute_id": institute_id} if institute_id is not None else {}),
+            **({"running_as_of": running_as_of} if running_as_of is not None else {}),
             **({"_private_identity_collector": _private_identity_collector} if _private_identity_collector is not None else {}),
         )
 

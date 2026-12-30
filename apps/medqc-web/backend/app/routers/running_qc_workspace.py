@@ -539,6 +539,7 @@ def _build_merged_records_dataset(
     is_historical_date_query = bool(
         qc_date and snapshot_date and qc_date < snapshot_date
     )
+    has_matching_snapshot_date = bool(qc_date and snapshot_date and snapshot_date == qc_date)
 
     records_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     frozen_case_keys: set[tuple[str, str, str]] = set()
@@ -558,12 +559,15 @@ def _build_merged_records_dataset(
                 records_by_key[key] = item
                 frozen_case_keys.add(key)
 
-    # 2. 合并在线授权底册快照（历史日期查询严禁混入未来日期新入院患者；仅补齐截面时点前已在院病例）
+    # 2. 合并在线授权底册快照（历史日期查询或指定日期无对应批次且快照日期不匹配时，严禁混入其他日期患者）
     live_roster_active = isinstance(roster_snapshot, Mapping) and isinstance(
         roster_snapshot.get("rows"), Sequence
     )
+    allow_live_roster_merge = live_roster_active and (
+        not qc_date or has_matching_snapshot_date or selected_run is not None
+    )
     live_roster_keys: set[tuple[str, str, str]] = set()
-    if live_roster_active:
+    if allow_live_roster_merge:
         cutoff_dt_bound: Optional[datetime] = None
         try:
             cutoff_dt_bound = datetime.fromisoformat(evaluation_cutoff.replace("Z", "+00:00"))
@@ -572,7 +576,7 @@ def _build_merged_records_dataset(
             cutoff_dt_bound = cutoff_dt_bound.astimezone(_SHANGHAI)
         except ValueError:
             cutoff_dt_bound = None
-        has_frozen_run_cases = bool(records_by_key and is_historical_date_query)
+        has_frozen_run_cases = bool(records_by_key and (is_historical_date_query or bool(qc_date)))
         for raw_row in roster_snapshot["rows"]:
             if not isinstance(raw_row, Mapping):
                 continue
@@ -597,14 +601,16 @@ def _build_merged_records_dataset(
                 except ValueError:
                     pass
             if key not in records_by_key:
-                if has_frozen_run_cases:
+                if has_frozen_run_cases or (qc_date and not has_matching_snapshot_date):
                     continue
                 records_by_key[key] = item
             else:
                 existing = records_by_key[key]
                 # 非历史日期查询（当前实时视图）时，必须以在线权威底册快照的当前归属与在院状态为准，
-                # 严禁保留凌晨旧批次科室导致转科后原科室仍可越权读取新科室缺陷（归属不明时亦不得沿用旧科室）
+                # 严禁保留凌晨旧批次科室导致转科后原科室仍可越权读取新科室缺陷（归属不明时亦不得沿用旧科室）；
+                # 当患者队列身份（试评 <-> 正式）发生变化时，清空旧队列残留计数与完成标记，交由下方同队列追踪重算。
                 if not qc_date and not is_historical_date_query:
+                    cohort_changed = bool(existing.get("is_trial")) != bool(item.get("is_trial"))
                     existing["department"] = item["department"]
                     existing["department_confidence"] = item["department_confidence"]
                     existing["attending_doctor"] = item["attending_doctor"]
@@ -613,6 +619,18 @@ def _build_merged_records_dataset(
                     existing["is_trial"] = item["is_trial"]
                     existing["bed_reliable"] = item["bed_reliable"]
                     existing["bed_no"] = item["bed_no"]
+                    if cohort_changed:
+                        existing["qc_status"] = "not_run"
+                        existing["new_issue_count"] = 0
+                        existing["persisting_issue_count"] = 0
+                        existing["rectified_issue_count"] = 0
+                        existing["unverifiable_issue_count"] = 0
+                        existing["current_issue_count"] = 0
+                        existing["abnormal_count"] = 0
+                        existing["rule_ids_with_issues"] = []
+                        existing["latest_qc_time"] = None
+                        existing["latest_job_id"] = None
+                        existing["latest_envelope_id"] = None
                     for meta_field in (
                         "patient_name",
                         "sex",
@@ -651,14 +669,15 @@ def _build_merged_records_dataset(
                 records_by_key[key]["department_confidence"] = "unknown"
                 records_by_key[key]["attending_doctor"] = ""
 
-    # 3. 若既无运行快照又无在线底册，兜底查询 CDM 在院病历（同样无入院日期截断）
-    if not records_by_key and not is_historical_date_query:
+    # 3. 仅在未指定具体历史/目标日期且既无运行快照又无在线底册时，才允许兜底查询当前 CDM 在院病历；
+    # 显式指定无对应冻结批次的 qc_date 时，严禁回退当前 CDM 或任意其他日期的历史追踪。
+    if not records_by_key and not qc_date and not is_historical_date_query:
         for item in _load_cdm_inpatients(source_id, institute_id=inst_filter):
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if all(key):
                 records_by_key[key] = item
 
-    # 4. 叠加跨日整改追踪计数（按三坐标精准关联；仅当既无运行快照也无在线底册时才兜底，绝不为已出院患者伪造活跃在院行）
+    # 4. 叠加跨日整改追踪计数（按三坐标精准关联；指定 qc_date 时绝不从其他日期追踪伪造当日名单）
     tracks = tracking.list_tracks_for_scope(
         source_id=source_id,
         institute_id=inst_filter,
@@ -670,7 +689,11 @@ def _build_merged_records_dataset(
     for tr in tracks:
         key = (tr["institute_id"], tr["patient_id"], tr["visit_id"])
         tracks_by_case.setdefault(key, []).append(tr)
-        if key not in records_by_key and not has_live_or_frozen_roster:
+        if (
+            key not in records_by_key
+            and not qc_date
+            and not has_live_or_frozen_roster
+        ):
             records_by_key[key] = _normalize_roster_row(
                 {
                     "institute_id": tr["institute_id"],
