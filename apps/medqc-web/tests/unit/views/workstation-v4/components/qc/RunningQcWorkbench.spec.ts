@@ -791,4 +791,270 @@ describe('Running QC V7.1 Workbench', () => {
     expect(css).not.toContain('--workstation-')
     expect(css).toContain('var(--mq-')
   })
+
+  it('P0-01 回归：整例失败、部分失败、资料待核与正常无问题严格分离，严禁以绿色无确定问题误导', async () => {
+    apiMocks.request.mockImplementation(async (config: { url?: string }) => {
+      const url = String(config.url || '')
+      if (url === '/api/v1/qc/running/records') {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              ...sampleRecordsPage(),
+              total: 4,
+              items: [
+                {
+                  ...sampleRecords()[0]!,
+                  record_key: '["H1","SIM016","SIM-V016"]',
+                  patient_id: 'SIM016',
+                  visit_id: 'SIM-V016',
+                  patient_name: '模拟患者16',
+                  qc_status: 'failed',
+                  current_issue_count: 0,
+                  new_issue_count: 0,
+                  persisting_issue_count: 0,
+                  rectified_issue_count: 0,
+                  unverifiable_issue_count: 0,
+                  abnormal_count: 0,
+                  has_material_gap: false,
+                  is_clean_pass: false,
+                },
+                {
+                  ...sampleRecords()[0]!,
+                  record_key: '["H1","SIM015","SIM-V015"]',
+                  patient_id: 'SIM015',
+                  visit_id: 'SIM-V015',
+                  patient_name: '模拟患者15',
+                  qc_status: 'partial_failed',
+                  current_issue_count: 1,
+                  new_issue_count: 1,
+                  persisting_issue_count: 0,
+                  rectified_issue_count: 0,
+                  unverifiable_issue_count: 0,
+                  abnormal_count: 0,
+                  has_material_gap: false,
+                  is_clean_pass: false,
+                },
+                {
+                  ...sampleRecords()[0]!,
+                  record_key: '["H1","SIM011","SIM-V011"]',
+                  patient_id: 'SIM011',
+                  visit_id: 'SIM-V011',
+                  patient_name: '模拟患者11',
+                  qc_status: 'completed',
+                  current_issue_count: 0,
+                  new_issue_count: 0,
+                  persisting_issue_count: 0,
+                  rectified_issue_count: 0,
+                  unverifiable_issue_count: 0,
+                  abnormal_count: 1,
+                  data_gap_count: 1,
+                  has_material_gap: true,
+                  is_clean_pass: false,
+                },
+                {
+                  ...sampleRecords()[0]!,
+                  record_key: '["H1","SIM009","SIM-V009"]',
+                  patient_id: 'SIM009',
+                  visit_id: 'SIM-V009',
+                  patient_name: '模拟患者09',
+                  qc_status: 'completed',
+                  current_issue_count: 0,
+                  new_issue_count: 0,
+                  persisting_issue_count: 0,
+                  rectified_issue_count: 0,
+                  unverifiable_issue_count: 0,
+                  abnormal_count: 0,
+                  data_gap_count: 0,
+                  has_material_gap: false,
+                  is_clean_pass: true,
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url === '/api/v1/qc/running/rules-matrix') {
+        return { status: 200, data: { success: true, data: { items: [] } } }
+      }
+      return { status: 404, data: { success: false, message: 'Not Found' } }
+    })
+
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      attachTo: document.body,
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub, ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-testid="running-qc-records-table"] tbody tr')
+    expect(rows).toHaveLength(4)
+
+    // SIM016 整例失败：显示“未完成，待重试”，绝无绿色“无确定问题”
+    expect(rows[0]!.text()).toContain('未完成，待重试')
+    expect(rows[0]!.text()).not.toContain('无确定问题')
+    expect(rows[0]!.find('.running-qc-pill--success').exists()).toBe(false)
+
+    // SIM015 部分失败：显示“部分完成”并保留“确定问题 1”
+    expect(rows[1]!.text()).toContain('部分完成')
+    expect(rows[1]!.text()).toContain('确定问题 1')
+    expect(rows[1]!.find('.running-qc-pill--success').exists()).toBe(false)
+
+    // SIM011 资料待核：显示“有资料待核”，绝无绿色“无确定问题”
+    expect(rows[2]!.text()).toContain('有资料待核')
+    expect(rows[2]!.text()).not.toContain('无确定问题')
+    expect(rows[2]!.find('.running-qc-pill--success').exists()).toBe(false)
+
+    // SIM009 完整执行且无问题：正常显示绿色“无确定问题”
+    expect(rows[3]!.text()).toContain('无确定问题')
+    expect(rows[3]!.find('.running-qc-pill--success').exists()).toBe(true)
+  })
+
+  it('P1-04 回归：历史质控日打开整改追踪透传 qc_date，分区展示当日状态与后续变化', async () => {
+    const trackingCalls: Array<Record<string, unknown>> = []
+    apiMocks.request.mockImplementation(async (config: { url?: string; params?: Record<string, unknown> }) => {
+      const url = String(config.url || '')
+      if (url === '/api/v1/qc/running/records') {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              ...sampleRecordsPage(),
+              qc_date: '2026-12-26',
+              available_dates: ['2026-12-30', '2026-12-26'],
+            },
+          },
+        }
+      }
+      if (url.includes('/tracking')) {
+        trackingCalls.push(config.params || {})
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              case_ref: { institute_id: 'H1', patient_id: 'P-LONG', visit_id: 'V-LONG-45' },
+              roster_status: 'VERIFIED',
+              is_trial: false,
+              selected_qc_date: '2026-12-26',
+              latest_qc_date: '2026-12-30',
+              is_historical_view: true,
+              snapshot_available: true,
+              summary: { current_open: 0, new_count: 0, persisting_count: 0, rectified_count: 0, unverifiable_count: 0 },
+              tracks: [],
+              subsequent_tracks: [
+                {
+                  track_id: 'tr-sub-1',
+                  rule_id: 'LX0609-03-01-05',
+                  rule_name: '会诊意见的具体处置',
+                  issue_summary: '处置栏仅记录遵嘱执行',
+                  status: 'persisting',
+                  first_seen_date: '2026-12-27',
+                  last_checked_date: '2026-12-30',
+                  consecutive_days: 4,
+                  change_type: 'newly_discovered_after',
+                  change_label: '2026-12-27 首次发现（晚于所选日 2026-12-26）',
+                },
+              ],
+              history_runs: [],
+            },
+          },
+        }
+      }
+      if (url === '/api/v1/qc/running/rules-matrix') {
+        return { status: 200, data: { success: true, data: { items: [] } } }
+      }
+      return { status: 404, data: { success: false, message: 'Not Found' } }
+    })
+
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      attachTo: document.body,
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub, ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+
+    await wrapper.findAll('[data-testid="running-qc-open-tracking"]')[0]!.trigger('click')
+    await flushPromises()
+
+    expect(trackingCalls).toHaveLength(1)
+    expect(trackingCalls[0]).toMatchObject({ qc_date: '2026-12-26' })
+    expect(wrapper.find('[data-testid="running-qc-tracking-historical-banner"]').exists()).toBe(true)
+    const asOfSection = wrapper.get('[data-testid="running-qc-tracking-asof-section"]')
+    expect(asOfSection.text()).toContain('截至所选质控日（2026-12-26）状态')
+    expect(asOfSection.findAll('[data-testid="running-qc-track-card"]')).toHaveLength(0)
+
+    const subsequentSection = wrapper.get('[data-testid="running-qc-tracking-subsequent-section"]')
+    expect(subsequentSection.text()).toContain('2026-12-26 之后的后续变化')
+    expect(subsequentSection.text()).toContain('LX0609-03-01-05')
+    expect(subsequentSection.text()).toContain('2026-12-27 首次发现')
+  })
+
+  it('P1-05 回归：勾选病历后切换任务记录或统计分析再返回，页头、表格与批量按钮选择状态完全清空一致', async () => {
+    const wrapper = mount(QcRecordResultListView, {
+      attachTo: document.body,
+      props: { carePhase: 'inpatient' },
+      global: {
+        stubs: {
+          QCRecordResultComparisonDrawer: ResultDrawerStub,
+          CurrentMedicalRecordDrawer: MedicalDrawerStub,
+          QcRecordResultAnalysisPanel: true,
+          QcRecordReviewPreview: true,
+          RunningQcAnalyticsTab: defineComponent({ name: 'RunningQcAnalyticsTabStub', template: '<div data-testid="analytics-stub" />' }),
+          RunningQcTaskRecordsTab: defineComponent({ name: 'RunningQcTaskRecordsTabStub', template: '<div data-testid="tasks-stub" />' }),
+          AModal: ModalStub,
+          Modal: ModalStub,
+          ADrawer: DrawerStub,
+          Drawer: DrawerStub,
+        },
+      },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+
+    // 勾选 1 份病历：页头“质控所选 1”与表格“批量手动复查 (1)”完全同步
+    const checkbox = wrapper.get('input[aria-label="选择运行病历 陈长住"]')
+    await checkbox.setValue(true)
+    await flushPromises()
+
+    const headerBtn = wrapper.get('[data-testid="run-selected-qc-trigger"]')
+    const batchBtn = wrapper.get('[data-testid="running-qc-batch-recheck"]')
+    expect(headerBtn.text()).toContain('质控所选 1')
+    expect(headerBtn.attributes('disabled')).toBeUndefined()
+    expect(batchBtn.text()).toContain('批量手动复查 (1)')
+    expect(batchBtn.attributes('disabled')).toBeUndefined()
+
+    // 点击页头“质控所选 1”应打开统一复查确认窗，展示完整名单
+    await headerBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="running-qc-recheck-eligible-list"]').text()).toContain('陈长住')
+
+    // 切到“任务记录”再返回“质控结果”：页头、表格勾选、批量按钮全部清零一致
+    await wrapper.get('[data-testid="running-qc-tab-tasks"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="running-qc-tab-results"]').trigger('click')
+    await flushPromises()
+
+    const headerBtnAfter = wrapper.get('[data-testid="run-selected-qc-trigger"]')
+    const batchBtnAfter = wrapper.get('[data-testid="running-qc-batch-recheck"]')
+    expect(headerBtnAfter.text().trim()).toBe('质控所选')
+    expect(headerBtnAfter.attributes('disabled')).toBeDefined()
+    expect(batchBtnAfter.attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('tbody tr input[type="checkbox"]:checked')).toHaveLength(0)
+
+    // 再次勾选后切“统计分析”再返回，同样清空不残留
+    await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').text()).toContain('质控所选 1')
+    await wrapper.get('[data-testid="running-qc-tab-analytics"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="running-qc-tab-results"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').text().trim()).toBe('质控所选')
+    expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').attributes('disabled')).toBeDefined()
+  })
 })

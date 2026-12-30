@@ -494,7 +494,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
     },
     {
       key: 'rectified_issues',
-      label: '已整改问题',
+      label: '当日新整改',
       value: rectifiedIssues,
       unit: '项',
       icon: 'success',

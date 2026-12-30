@@ -32,16 +32,24 @@ export type RunningIssueFilterStatus =
   | 'persisting'
   | 'rectified'
   | 'unverifiable'
+  | 'incomplete'
+  | 'material_gap'
   | 'clean'
 
 export type RunningIssueTrackStatus = 'new' | 'persisting' | 'rectified' | 'unverifiable'
 
 export interface RunningQcOverviewCounts {
   enrolled_cases: number
+  completed_cases?: number
+  partial_completed_cases?: number
+  failed_cases?: number
+  material_gap_cases?: number
+  clean_cases?: number
   confirmed_issue_cases: number
   new_issues: number
   persisting_issues: number
   rectified_issues: number
+  cumulative_rectified_issues?: number
   unverifiable_issues: number
   uncompleted_or_abnormal: number
 }
@@ -101,8 +109,15 @@ export interface RunningRecordItem {
   new_issue_count: number
   persisting_issue_count: number
   rectified_issue_count: number
+  cumulative_rectified_issue_count?: number
   unverifiable_issue_count: number
   abnormal_count: number
+  data_gap_count?: number
+  manual_review_count?: number
+  technical_error_count?: number
+  abnormal_reason?: string | null
+  has_material_gap?: boolean
+  is_clean_pass?: boolean
   latest_job_id?: string | null
   latest_envelope_id?: string | null
   rule_ids_with_issues: string[]
@@ -164,6 +179,8 @@ export interface RunningIssueTrackItem {
   missing_doc_resolved?: boolean
   unverifiable_reason?: string | null
   source_document?: string | null
+  change_type?: 'newly_discovered_after' | 'rectified_after' | 'updated_after' | string
+  change_label?: string | null
 }
 
 export interface RunningHistoryRunItem {
@@ -180,6 +197,8 @@ export interface RunningHistoryRunItem {
   rectified_issue_count?: number
   unverifiable_issue_count?: number
   status?: string | null
+  is_selected_date?: boolean
+  period_relation?: 'selected' | 'before' | 'after' | string
 }
 
 export interface RunningRecordTrackingSummary {
@@ -199,8 +218,14 @@ export interface RunningRecordTrackingResponse {
   }
   roster_status: RunningRosterStatus | string
   is_trial: boolean
+  selected_qc_date?: string | null
+  latest_qc_date?: string | null
+  is_historical_view?: boolean
+  snapshot_available?: boolean
+  snapshot_notice?: string | null
   summary: RunningRecordTrackingSummary
   tracks: RunningIssueTrackItem[]
+  subsequent_tracks?: RunningIssueTrackItem[]
   history_runs: RunningHistoryRunItem[]
 }
 
@@ -392,6 +417,44 @@ export function formatRunningQcResultStatus(status?: string | null): string {
   return key || '未知状态'
 }
 
+export function isRunningRecordMaterialIncomplete(row: RunningRecordItem): boolean {
+  if (row.has_material_gap === true) return true
+  const status = String(row.qc_status || '').trim().toLowerCase()
+  return (
+    Number(row.data_gap_count || 0) > 0 ||
+    Number(row.unverifiable_issue_count || 0) > 0 ||
+    (status === 'completed' && Number(row.abnormal_count || 0) > 0)
+  )
+}
+
+export function isRunningRecordCleanPass(row: RunningRecordItem): boolean {
+  if (typeof row.is_clean_pass === 'boolean') return row.is_clean_pass
+  const status = String(row.qc_status || '').trim().toLowerCase()
+  return (
+    status === 'completed' &&
+    Number(row.current_issue_count || 0) === 0 &&
+    !isRunningRecordMaterialIncomplete(row) &&
+    Number(row.abnormal_count || 0) === 0 &&
+    Number(row.unverifiable_issue_count || 0) === 0
+  )
+}
+
+export function getRunningExecutionStatusPresentation(
+  row: Pick<RunningRecordItem, 'qc_status'>,
+): { label: string; pillClass: string } | null {
+  const status = String(row.qc_status || '').trim().toLowerCase()
+  if (status === 'failed') {
+    return { label: '未完成，待重试', pillClass: 'running-qc-pill--danger' }
+  }
+  if (status === 'partial_failed') {
+    return { label: '部分完成', pillClass: 'running-qc-pill--warning' }
+  }
+  if (status === 'not_run' || status === 'blocked') {
+    return { label: '暂未执行', pillClass: '' }
+  }
+  return null
+}
+
 export function resolveRunningRecordKey(
   item: Pick<RunningRecordItem, 'record_key' | 'institute_id' | 'patient_id' | 'visit_id'>,
 ): string {
@@ -562,6 +625,7 @@ export function fetchRunningRecordTracking(
     institute_id: string
     patient_id: string
     source_id?: string
+    qc_date?: string
   },
   options: { signal?: AbortSignal } = {},
 ): Promise<RunningQcServiceResult<RunningRecordTrackingResponse>> {
@@ -577,6 +641,7 @@ export function fetchRunningRecordTracking(
         institute_id: params.institute_id,
         patient_id: params.patient_id,
         source_id: params.source_id,
+        qc_date: params.qc_date,
       }),
       timeout: STANDARD_REQUEST_TIMEOUT_MS,
       signal: options.signal,

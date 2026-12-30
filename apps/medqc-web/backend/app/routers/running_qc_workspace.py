@@ -59,6 +59,7 @@ from ..services.qc_workspace.result_role_projection import (
     is_restricted_result_viewer,
 )
 from ..services.running_qc import evaluate_trial, load_trial_case
+from ..services.running_qc_analytics_store import RunningQCAnalyticsSnapshotStore
 from ..services.running_qc_tracking import (
     CaseEvaluationContext,
     RunningQCTrackingService,
@@ -117,6 +118,53 @@ def _tracking_service(request: Request) -> RunningQCTrackingService:
     if isinstance(injected, RunningQCTrackingService):
         return injected
     return RunningQCTrackingService(_session_factory())
+
+
+def _snapshot_store(request: Request) -> RunningQCAnalyticsSnapshotStore:
+    injected = getattr(request.app.state, "running_qc_snapshot_store", None)
+    if isinstance(injected, RunningQCAnalyticsSnapshotStore):
+        return injected
+    return RunningQCAnalyticsSnapshotStore(_session_factory())
+
+
+def _is_track_rectified_on_date(track: Mapping[str, Any], target_date: str) -> bool:
+    """严格判定缺陷是否于指定业务日发生整改闭环，避免历史已整改跨日重复计入当日新整改。"""
+    if _safe_str(track.get("track_status")).lower() != "rectified":
+        return False
+    target_d = _safe_str(target_date)[:10]
+    if not target_d:
+        return True
+    rect_at = _safe_str(track.get("rectified_at"))
+    if rect_at:
+        return rect_at[:10] == target_d
+    last_d = _safe_str(track.get("last_checked_date") or track.get("last_checked_at"))[:10]
+    return bool(last_d and last_d == target_d)
+
+
+def _is_track_rectified_on_or_before(track: Mapping[str, Any], target_date: str) -> bool:
+    if _safe_str(track.get("track_status")).lower() != "rectified":
+        return False
+    target_d = _safe_str(target_date)[:10]
+    if not target_d:
+        return True
+    rect_at = _safe_str(track.get("rectified_at"))
+    if rect_at:
+        return rect_at[:10] <= target_d
+    last_d = _safe_str(track.get("last_checked_date") or track.get("last_checked_at"))[:10]
+    return bool(last_d and last_d <= target_d)
+
+
+def _parse_iso_dt_shanghai(value: Any) -> Optional[datetime]:
+    raw = _safe_str(value)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_SHANGHAI)
+        return dt.astimezone(_SHANGHAI)
+    except ValueError:
+        return None
 
 
 def _schedule_store(request: Request) -> Optional[ScheduleStore]:
@@ -311,8 +359,20 @@ def _normalize_roster_row(
         "new_issue_count": int(row.get("new_issue_count") or 0),
         "persisting_issue_count": int(row.get("persisting_issue_count") or 0),
         "rectified_issue_count": int(row.get("rectified_issue_count") or 0),
+        "cumulative_rectified_issue_count": int(
+            row.get("cumulative_rectified_issue_count") or row.get("rectified_issue_count") or 0
+        ),
         "unverifiable_issue_count": int(row.get("unverifiable_issue_count") or 0),
         "abnormal_count": int(row.get("abnormal_count") or 0),
+        "data_gap_count": int(row.get("data_gap_rule_count") or row.get("data_gap_count") or 0),
+        "manual_review_count": int(row.get("manual_review_rule_count") or row.get("manual_review_count") or 0),
+        "technical_error_count": int(row.get("technical_error_rule_count") or row.get("technical_error_count") or 0),
+        "abnormal_reason": _safe_str(row.get("abnormal_reason")) or None,
+        "has_material_gap": bool(
+            int(row.get("data_gap_rule_count") or row.get("data_gap_count") or 0) > 0
+            or int(row.get("unverifiable_issue_count") or 0) > 0
+        ),
+        "is_clean_pass": False,
         "latest_job_id": _safe_str(row.get("latest_job_id")) or None,
         "latest_envelope_id": _safe_str(row.get("latest_envelope_id")) or None,
         "rule_ids_with_issues": list(row.get("rule_ids_with_issues") or []),
@@ -543,6 +603,7 @@ def _build_merged_records_dataset(
 
     records_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     frozen_case_keys: set[tuple[str, str, str]] = set()
+    cohort_changed_keys: set[tuple[str, str, str]] = set()
 
     # 1. 优先载入选定运行日的冻结病例快照（保留历史日精确在院名单、状态与结果）
     if selected_run and isinstance(selected_run.get("summary"), Mapping):
@@ -620,13 +681,21 @@ def _build_merged_records_dataset(
                     existing["bed_reliable"] = item["bed_reliable"]
                     existing["bed_no"] = item["bed_no"]
                     if cohort_changed:
+                        cohort_changed_keys.add(key)
                         existing["qc_status"] = "not_run"
                         existing["new_issue_count"] = 0
                         existing["persisting_issue_count"] = 0
                         existing["rectified_issue_count"] = 0
+                        existing["cumulative_rectified_issue_count"] = 0
                         existing["unverifiable_issue_count"] = 0
                         existing["current_issue_count"] = 0
                         existing["abnormal_count"] = 0
+                        existing["data_gap_count"] = 0
+                        existing["manual_review_count"] = 0
+                        existing["technical_error_count"] = 0
+                        existing["abnormal_reason"] = None
+                        existing["has_material_gap"] = False
+                        existing["is_clean_pass"] = False
                         existing["rule_ids_with_issues"] = []
                         existing["latest_qc_time"] = None
                         existing["latest_job_id"] = None
@@ -714,35 +783,69 @@ def _build_merged_records_dataset(
                 as_of=evaluation_cutoff,
             )
 
+    selected_run_finished_dt = (
+        _parse_iso_dt_shanghai(
+            (selected_run or {}).get("finished_at") or (selected_run or {}).get("updated_at")
+        )
+        if selected_run is not None
+        else None
+    )
+
     authorized_records: list[dict[str, Any]] = []
     for key, rec in records_by_key.items():
         if not _case_allowed_for_actor(rec, actor=actor, case_scope=case_scope):
             continue
-        # 历史日期查询命中冻结快照时，严禁用最新可变追踪计数反向覆盖历史日结果；
-        # 当日叠加追踪时严格按 is_trial 同队列匹配，严禁将试评追踪混入正式在院病历
-        preserve_frozen_counts = bool(
-            (is_historical_date_query or (qc_date and selected_run is not None))
+        same_cohort_tracks = [
+            t
+            for t in tracks_by_case.get(key, [])
+            if bool(t.get("is_trial")) == bool(rec.get("is_trial"))
+            and (
+                not isinstance(case_scope, DepartmentCaseScope)
+                or not _safe_str(t.get("department"))
+                or _normalize_dept(t.get("department"))
+                == _normalize_dept(case_scope.normalized_department())
+            )
+        ]
+        # 检查是否存在晚于当日冻结批次完成的同日实时复查更新（如手动复查）；
+        # 若无更新，则默认查询（qc_date=None）与显式指定同日（qc_date=effective_qc_date）均严格沿用当日冻结计数，
+        # 彻底消除同日首次打开与显式选日出现两种已整改数字的分歧。
+        has_newer_same_day_track_update = False
+        if (
+            not qc_date
+            and not is_historical_date_query
+            and selected_run is not None
             and key in frozen_case_keys
+            and key not in cohort_changed_keys
+            and selected_run_finished_dt is not None
+        ):
+            for t in same_cohort_tracks:
+                if _safe_str(t.get("last_checked_date") or t.get("last_checked_at"))[:10] != effective_qc_date[:10]:
+                    continue
+                t_dt = _parse_iso_dt_shanghai(t.get("last_checked_at"))
+                if t_dt is not None and t_dt > selected_run_finished_dt + timedelta(seconds=1):
+                    has_newer_same_day_track_update = True
+                    break
+
+        preserve_frozen_counts = bool(
+            selected_run is not None
+            and key in frozen_case_keys
+            and key not in cohort_changed_keys
+            and (
+                is_historical_date_query
+                or bool(qc_date)
+                or not has_newer_same_day_track_update
+            )
         )
-        case_tracks = (
-            []
-            if preserve_frozen_counts
-            else [
-                t
-                for t in tracks_by_case.get(key, [])
-                if bool(t.get("is_trial")) == bool(rec.get("is_trial"))
-                and (
-                    not isinstance(case_scope, DepartmentCaseScope)
-                    or not _safe_str(t.get("department"))
-                    or _normalize_dept(t.get("department"))
-                    == _normalize_dept(case_scope.normalized_department())
-                )
-            ]
-        )
+        case_tracks = [] if preserve_frozen_counts else same_cohort_tracks
         if case_tracks:
             new_cnt = sum(1 for t in case_tracks if t["track_status"] == "new")
             persisting_cnt = sum(1 for t in case_tracks if t["track_status"] == "persisting")
-            rectified_cnt = sum(1 for t in case_tracks if t["track_status"] == "rectified")
+            rectified_cnt = sum(
+                1 for t in case_tracks if _is_track_rectified_on_date(t, effective_qc_date)
+            )
+            cumulative_rectified_cnt = sum(
+                1 for t in case_tracks if _is_track_rectified_on_or_before(t, effective_qc_date)
+            )
             unverifiable_cnt = sum(1 for t in case_tracks if t["track_status"] == "unverifiable")
             open_rule_ids = sorted(
                 {
@@ -754,7 +857,8 @@ def _build_merged_records_dataset(
             rec["new_issue_count"] = new_cnt
             rec["persisting_issue_count"] = persisting_cnt
             rec["rectified_issue_count"] = rectified_cnt
-            rec["unverifiable_issue_count"] = 0 if restricted_viewer else unverifiable_cnt
+            rec["cumulative_rectified_issue_count"] = max(rectified_cnt, cumulative_rectified_cnt)
+            rec["unverifiable_issue_count"] = unverifiable_cnt
             rec["current_issue_count"] = new_cnt + persisting_cnt
             rec["rule_ids_with_issues"] = open_rule_ids
             if not rec.get("latest_qc_time"):
@@ -773,10 +877,44 @@ def _build_merged_records_dataset(
                 )
             if rec.get("qc_status") == "not_run":
                 rec["qc_status"] = "completed"
+        elif same_cohort_tracks:
+            cum_rect = sum(
+                1
+                for t in same_cohort_tracks
+                if _is_track_rectified_on_or_before(t, effective_qc_date)
+            )
+            rec["cumulative_rectified_issue_count"] = max(
+                int(rec.get("rectified_issue_count") or 0), cum_rect
+            )
+
+        # 执行状态、资料完整性与临床缺陷分离判定（必须在受限视角清零工程计数前计算）：
+        # 仅完整执行、无确定问题且无资料待核/异常的病历才允许认定为正常无问题（is_clean_pass=True）
+        raw_qc_status = _safe_str(rec.get("qc_status"), default="not_run").lower()
+        raw_data_gap_cnt = int(rec.get("data_gap_count") or 0)
+        raw_unverifiable_cnt = int(rec.get("unverifiable_issue_count") or 0)
+        raw_abnormal_cnt = int(rec.get("abnormal_count") or 0)
+        has_material_gap = bool(
+            raw_data_gap_cnt > 0
+            or raw_unverifiable_cnt > 0
+            or (raw_qc_status == "completed" and raw_abnormal_cnt > 0)
+        )
+        is_clean_pass = bool(
+            raw_qc_status == "completed"
+            and int(rec.get("current_issue_count") or 0) == 0
+            and not has_material_gap
+            and raw_abnormal_cnt == 0
+            and raw_unverifiable_cnt == 0
+        )
+        rec["has_material_gap"] = has_material_gap
+        rec["is_clean_pass"] = is_clean_pass
 
         if restricted_viewer:
             rec["unverifiable_issue_count"] = 0
             rec["abnormal_count"] = 0
+            rec["data_gap_count"] = 0
+            rec["manual_review_count"] = 0
+            rec["technical_error_count"] = 0
+            rec["abnormal_reason"] = None
 
         if rec["bed_reliable"] is not True:
             rec["bed_no"] = None
@@ -791,6 +929,7 @@ def _build_merged_records_dataset(
         "evaluation_cutoff": evaluation_cutoff,
         "data_cutoff_time": data_cutoff_time,
         "selected_run": selected_run,
+        "frozen_case_keys": frozen_case_keys,
         "available_dates": available_dates,
         "records": authorized_records,
     }
@@ -840,6 +979,17 @@ async def get_running_qc_overview(
     new_issues = sum(int(r.get("new_issue_count") or 0) for r in enrolled)
     persisting_issues = sum(int(r.get("persisting_issue_count") or 0) for r in enrolled)
     rectified_issues = sum(int(r.get("rectified_issue_count") or 0) for r in enrolled)
+    cumulative_rectified_issues = sum(
+        int(r.get("cumulative_rectified_issue_count") or r.get("rectified_issue_count") or 0)
+        for r in enrolled
+    )
+    completed_cases = sum(1 for r in enrolled if _safe_str(r.get("qc_status")).lower() == "completed")
+    partial_completed_cases = sum(
+        1 for r in enrolled if _safe_str(r.get("qc_status")).lower() == "partial_failed"
+    )
+    failed_cases = sum(1 for r in enrolled if _safe_str(r.get("qc_status")).lower() == "failed")
+    material_gap_cases = sum(1 for r in enrolled if bool(r.get("has_material_gap")))
+    clean_cases = sum(1 for r in enrolled if bool(r.get("is_clean_pass")))
     unverifiable_issues = (
         0
         if restricted_viewer
@@ -910,10 +1060,16 @@ async def get_running_qc_overview(
         "trial_only_notice": _TRIAL_NOTICE_TEXT,
         "counts": {
             "enrolled_cases": len(enrolled),
+            "completed_cases": completed_cases,
+            "partial_completed_cases": 0 if restricted_viewer else partial_completed_cases,
+            "failed_cases": 0 if restricted_viewer else failed_cases,
+            "material_gap_cases": material_gap_cases,
+            "clean_cases": clean_cases,
             "confirmed_issue_cases": confirmed_issue_cases,
             "new_issues": new_issues,
             "persisting_issues": persisting_issues,
             "rectified_issues": rectified_issues,
+            "cumulative_rectified_issues": cumulative_rectified_issues,
             "unverifiable_issues": unverifiable_issues,
             "uncompleted_or_abnormal": uncompleted_or_abnormal,
         },
@@ -1021,8 +1177,16 @@ async def list_running_qc_records(
                 if restricted_viewer
                 else [r for r in filtered if int(r.get("unverifiable_issue_count") or 0) > 0]
             )
+        elif st in {"incomplete", "failed", "failed_or_partial"}:
+            filtered = [
+                r
+                for r in filtered
+                if _safe_str(r.get("qc_status")).lower() in {"failed", "partial_failed", "not_run", "blocked"}
+            ]
+        elif st == "material_gap":
+            filtered = [r for r in filtered if bool(r.get("has_material_gap"))]
         elif st in {"no_issues", "compliant", "clean"}:
-            filtered = [r for r in filtered if int(r.get("current_issue_count") or 0) == 0]
+            filtered = [r for r in filtered if bool(r.get("is_clean_pass"))]
     # 入院日期/住院天数仅作用户显式传入时的可选筛选，绝不施加默认截断
     if admission_start:
         filtered = [
@@ -1085,18 +1249,20 @@ async def get_running_qc_record_tracking(
     institute_id: Optional[str] = Query(default=None, max_length=128),
     patient_id: Optional[str] = Query(default=None, max_length=128),
     source_id: Optional[str] = Query(default=None, max_length=64),
+    qc_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     resolved_source = resolve_request_clinical_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
+    is_scoped_viewer = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
 
     dataset = await run_in_threadpool(
         _build_merged_records_dataset,
         request,
         source_id=resolved_source,
-        qc_date=None,
+        qc_date=qc_date,
         actor=actor,
         case_scope=case_scope,
         restricted_viewer=restricted_viewer,
@@ -1108,6 +1274,109 @@ async def get_running_qc_record_tracking(
         and (not institute_id or r["institute_id"] == institute_id)
         and (not patient_id or r["patient_id"] == patient_id)
     ]
+
+    # 显式指定了历史/目标 qc_date 但当日缺少该病历的冻结快照时：
+    # 受限科室/医生继续 fail-closed 拒绝回退；管理角色可明确提示“历史快照缺失”，严禁用最新结果冒充。
+    if not matches and qc_date and not is_scoped_viewer:
+        live_dataset = await run_in_threadpool(
+            _build_merged_records_dataset,
+            request,
+            source_id=resolved_source,
+            qc_date=None,
+            actor=actor,
+            case_scope=case_scope,
+            restricted_viewer=restricted_viewer,
+        )
+        live_matches = [
+            r
+            for r in live_dataset["records"]
+            if r["visit_id"] == visit_id
+            and (not institute_id or r["institute_id"] == institute_id)
+            and (not patient_id or r["patient_id"] == patient_id)
+        ]
+        if len(live_matches) == 1:
+            live_case = live_matches[0]
+            iid_m, pid_m, vid_m = (
+                live_case["institute_id"],
+                live_case["patient_id"],
+                live_case["visit_id"],
+            )
+            tracking_m = _tracking_service(request)
+            all_runs_m = await run_in_threadpool(
+                tracking_m.list_daily_runs,
+                source_id=resolved_source,
+                institute_id=iid_m,
+                limit=30,
+            )
+            hist_runs_m: list[dict[str, Any]] = []
+            for run in all_runs_m:
+                case_snaps = (run.get("summary") or {}).get("case_snapshots") or []
+                case_snap = next(
+                    (
+                        c
+                        for c in case_snaps
+                        if isinstance(c, Mapping)
+                        and _safe_str(c.get("institute_id")) == iid_m
+                        and _safe_str(c.get("patient_id")) == pid_m
+                        and _safe_str(c.get("visit_id")) == vid_m
+                    ),
+                    None,
+                )
+                if case_snap is None:
+                    continue
+                hist_runs_m.append(
+                    {
+                        "run_id": run["id"],
+                        "qc_date": run["qc_date"],
+                        "evaluation_cutoff": run["evaluation_cutoff"],
+                        "completed_at": run.get("finished_at") or run.get("updated_at"),
+                        "trigger_mode": run["trigger_mode"],
+                        "task_status": run["task_status"],
+                        "status": run["task_status"],
+                        "job_id": case_snap.get("latest_job_id") or run.get("batch_job_id"),
+                        "roster_status": case_snap.get("roster_status") or live_case["roster_status"],
+                        "is_trial": bool(case_snap.get("is_trial", live_case["is_trial"])),
+                        "current_issue_count": int(case_snap.get("current_issue_count") or 0),
+                        "new_issue_count": int(case_snap.get("new_issue_count") or 0),
+                        "persisting_issue_count": int(case_snap.get("persisting_issue_count") or 0),
+                        "rectified_issue_count": int(case_snap.get("rectified_issue_count") or 0),
+                        "unverifiable_issue_count": (
+                            0 if restricted_viewer else int(case_snap.get("unverifiable_issue_count") or 0)
+                        ),
+                        "is_selected_date": run["qc_date"] == qc_date,
+                        "period_relation": "before" if run["qc_date"] < qc_date else "after",
+                    }
+                )
+            latest_d = max((r["qc_date"] for r in hist_runs_m), default=live_dataset.get("qc_date"))
+            return success_response(
+                data={
+                    "case_ref": {
+                        "institute_id": iid_m,
+                        "patient_id": pid_m,
+                        "visit_id": vid_m,
+                    },
+                    "roster_status": live_case["roster_status"],
+                    "is_trial": bool(live_case["is_trial"]),
+                    "selected_qc_date": qc_date,
+                    "latest_qc_date": latest_d,
+                    "is_historical_view": bool(latest_d and qc_date < latest_d),
+                    "snapshot_available": False,
+                    "snapshot_notice": f"所选质控日（{qc_date}）缺少该病历的冻结快照，无法回看当日历史追踪状态，已禁止以最新结果替代。",
+                    "summary": {
+                        "current_open": 0,
+                        "new_count": 0,
+                        "persisting_count": 0,
+                        "rectified_count": 0,
+                        "unverifiable_count": 0,
+                    },
+                    "tracks": [],
+                    "subsequent_tracks": [],
+                    "history_runs": hist_runs_m,
+                },
+                message="所选质控日缺少冻结快照",
+                trace_id=get_trace_id(request),
+            )
+
     if not matches:
         # 严格校验权限，不暴露其他机构/医生病例存在性
         raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
@@ -1118,58 +1387,63 @@ async def get_running_qc_record_tracking(
         )
     case_row = matches[0]
     iid, pid, vid = case_row["institute_id"], case_row["patient_id"], case_row["visit_id"]
+    selected_run = dataset.get("selected_run")
+    has_frozen_case_on_selected_date = bool(
+        selected_run is not None
+        and (iid, pid, vid) in (dataset.get("frozen_case_keys") or set())
+    )
 
-    # 读取端再按单例权威快照复核当前归属权限（防止名单与单例存在转科/归属变更时间差；
-    # 受限科室/医生用户在权威底册未配置、超时、异常或无结果时，一律 Fail-Closed 拒绝放行）
-    is_scoped_viewer = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
-    try:
-        live_single_snap = await run_in_threadpool(
-            lambda: _read_roster_snapshot(
-                request,
-                resolved_source,
-                CaseRef(iid, pid, vid),
-                raise_on_error=is_scoped_viewer,
+    # 实时查询（未指定历史冻结日）仍按单例权威快照复核当前归属权限；
+    # 显式指定历史冻结日且命中该日冻结批次时，按当日冻结归属校验（不以今日转科/离院否定历史回看）。
+    if not (qc_date and has_frozen_case_on_selected_date):
+        try:
+            live_single_snap = await run_in_threadpool(
+                lambda: _read_roster_snapshot(
+                    request,
+                    resolved_source,
+                    CaseRef(iid, pid, vid),
+                    raise_on_error=is_scoped_viewer,
+                )
             )
-        )
-    except Exception:
-        if is_scoped_viewer:
+        except Exception:
+            if is_scoped_viewer:
+                raise HTTPException(
+                    status_code=503,
+                    detail="权威在院归属复核暂不可用，已拒绝受限实时访问",
+                )
+            live_single_snap = None
+        if is_scoped_viewer and not isinstance(live_single_snap, Mapping):
             raise HTTPException(
                 status_code=503,
-                detail="权威在院归属复核暂不可用，已拒绝受限实时访问",
+                detail="权威在院归属复核失败，已拒绝受限实时访问",
             )
-        live_single_snap = None
-    if is_scoped_viewer and not isinstance(live_single_snap, Mapping):
-        raise HTTPException(
-            status_code=503,
-            detail="权威在院归属复核失败，已拒绝受限实时访问",
-        )
-    if isinstance(live_single_snap, Mapping):
-        live_single_matches = [
-            r
-            for r in (live_single_snap.get("rows") or [])
-            if isinstance(r, Mapping)
-            and _safe_str(r.get("institute_id")) == iid
-            and _safe_str(r.get("patient_id")) == pid
-            and _safe_str(r.get("visit_id")) == vid
-        ]
-        if len(live_single_matches) == 1:
-            live_case_rec = _normalize_roster_row(
-                live_single_matches[0],
-                source_id=resolved_source,
-                as_of=_safe_str(live_single_snap.get("as_of"), default=dataset["evaluation_cutoff"]),
-            )
-            if not _case_allowed_for_actor(live_case_rec, actor=actor, case_scope=case_scope):
+        if isinstance(live_single_snap, Mapping):
+            live_single_matches = [
+                r
+                for r in (live_single_snap.get("rows") or [])
+                if isinstance(r, Mapping)
+                and _safe_str(r.get("institute_id")) == iid
+                and _safe_str(r.get("patient_id")) == pid
+                and _safe_str(r.get("visit_id")) == vid
+            ]
+            if len(live_single_matches) == 1:
+                live_case_rec = _normalize_roster_row(
+                    live_single_matches[0],
+                    source_id=resolved_source,
+                    as_of=_safe_str(live_single_snap.get("as_of"), default=dataset["evaluation_cutoff"]),
+                )
+                if not _case_allowed_for_actor(live_case_rec, actor=actor, case_scope=case_scope):
+                    raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
+                case_row = {
+                    **case_row,
+                    "department": live_case_rec["department"],
+                    "attending_doctor": live_case_rec["attending_doctor"],
+                    "roster_status": live_case_rec["roster_status"],
+                    "verified_inpatient": live_case_rec["verified_inpatient"],
+                    "is_trial": live_case_rec["is_trial"],
+                }
+            elif is_scoped_viewer:
                 raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
-            case_row = {
-                **case_row,
-                "department": live_case_rec["department"],
-                "attending_doctor": live_case_rec["attending_doctor"],
-                "roster_status": live_case_rec["roster_status"],
-                "verified_inpatient": live_case_rec["verified_inpatient"],
-                "is_trial": live_case_rec["is_trial"],
-            }
-        elif is_scoped_viewer:
-            raise HTTPException(status_code=404, detail="未找到可访问的运行病历追踪记录")
 
     tracking = _tracking_service(request)
 
@@ -1273,7 +1547,6 @@ async def get_running_qc_record_tracking(
             )
         tracks = sanitized_tracks
 
-    counts = summarize_tracks_counts(tracks)
     all_runs = await run_in_threadpool(
         tracking.list_daily_runs,
         source_id=resolved_source,
@@ -1324,6 +1597,221 @@ async def get_running_qc_record_tracking(
             }
         )
 
+    latest_qc_date = (
+        max((_safe_str(r.get("qc_date"))[:10] for r in history_runs if r.get("qc_date")), default="")
+        or (dataset["available_dates"][0] if dataset.get("available_dates") else "")
+        or _safe_str(dataset.get("qc_date"))
+        or None
+    )
+    selected_qc_date = qc_date or _safe_str(dataset.get("qc_date")) or latest_qc_date
+    is_historical_view = bool(
+        qc_date and latest_qc_date and qc_date[:10] < latest_qc_date[:10]
+    )
+
+    for hr in history_runs:
+        hr_date = _safe_str(hr.get("qc_date"))[:10]
+        hr["is_selected_date"] = bool(selected_qc_date and hr_date == selected_qc_date[:10])
+        if selected_qc_date:
+            hr["period_relation"] = (
+                "selected"
+                if hr_date == selected_qc_date[:10]
+                else ("before" if hr_date < selected_qc_date[:10] else "after")
+            )
+        else:
+            hr["period_relation"] = "selected"
+
+    snapshot_available = True
+    snapshot_notice: Optional[str] = None
+    as_of_tracks: list[dict[str, Any]] = list(tracks)
+    subsequent_tracks: list[dict[str, Any]] = []
+
+    if is_historical_view and selected_qc_date:
+        target_d = selected_qc_date[:10]
+        as_of_tracks = []
+        if not has_frozen_case_on_selected_date or selected_run is None:
+            snapshot_available = False
+            snapshot_notice = (
+                f"所选质控日（{target_d}）缺少该病历的冻结快照，无法回看当日历史追踪状态，已禁止以最新结果替代。"
+            )
+        else:
+            snap_store = _snapshot_store(request)
+            stored_case_rows = await run_in_threadpool(
+                snap_store.list_case_snapshots,
+                run_ids=[selected_run["id"]],
+                source_id=resolved_source,
+                institute_id=iid,
+            )
+            has_071_case_snap = any(
+                _safe_str(c.get("institute_id")) == iid
+                and _safe_str(c.get("patient_id")) == pid
+                and _safe_str(c.get("visit_id")) == vid
+                for c in stored_case_rows
+            )
+            if has_071_case_snap:
+                stored_issue_rows = await run_in_threadpool(
+                    snap_store.list_issue_snapshots,
+                    run_ids=[selected_run["id"]],
+                    source_id=resolved_source,
+                    institute_id=iid,
+                )
+                for row in stored_issue_rows:
+                    if (
+                        _safe_str(row.get("institute_id")) != iid
+                        or _safe_str(row.get("patient_id")) != pid
+                        or _safe_str(row.get("visit_id")) != vid
+                        or bool(row.get("is_trial")) != bool(case_row["is_trial"])
+                    ):
+                        continue
+                    if isinstance(case_scope, DepartmentCaseScope):
+                        r_dept = _safe_str(row.get("department"))
+                        if not r_dept or _normalize_dept(r_dept) != _normalize_dept(
+                            case_scope.normalized_department()
+                        ):
+                            continue
+                    raw_state = _safe_str(row.get("issue_state"), default="new").lower()
+                    norm_state = "new" if raw_state == "recurred" else raw_state
+                    if restricted_viewer and norm_state not in {"new", "persisting", "rectified"}:
+                        continue
+                    bcode = _safe_str(row.get("business_status_code")).upper()
+                    if restricted_viewer and bcode not in {"S01", "S02"}:
+                        bcode = "S01" if norm_state == "rectified" else "S02"
+                    eval_st = (
+                        ("compliant" if norm_state == "rectified" else "non_compliant")
+                        if restricted_viewer
+                        else _safe_str(row.get("eval_status"), default="non_compliant")
+                    )
+                    as_of_tracks.append(
+                        {
+                            "id": _safe_str(row.get("track_id") or row.get("id")),
+                            "track_id": _safe_str(row.get("track_id") or row.get("id")),
+                            "rule_id": _safe_str(row.get("rule_id")).upper(),
+                            "rule_name": _safe_str(row.get("rule_name")),
+                            "issue_object_key": _safe_str(row.get("issue_object_key"), default="case_singleton"),
+                            "issue_summary": _safe_str(row.get("summary_text")),
+                            "summary_text": _safe_str(row.get("summary_text")),
+                            "status": norm_state,
+                            "track_status": norm_state,
+                            "last_eval_status": eval_st,
+                            "latest_result_status": eval_st,
+                            "last_business_code": bcode,
+                            "last_reason_code": "" if restricted_viewer else _safe_str(row.get("reason_code")),
+                            "first_seen_date": _safe_str(row.get("first_seen_date"), default=target_d)[:10],
+                            "first_seen_at": _safe_str(row.get("first_seen_at"), default=selected_run.get("evaluation_cutoff") or ""),
+                            "last_checked_date": target_d,
+                            "last_checked_at": _safe_str(selected_run.get("finished_at") or selected_run.get("evaluation_cutoff")),
+                            "rectified_at": row.get("rectified_at"),
+                            "consecutive_days": int(row.get("consecutive_days") or 1),
+                            "deduction_counted_once": True,
+                            "historical_timeliness_defect": bool(row.get("historical_timeliness_defect")),
+                            "missing_doc_resolved": bool(row.get("missing_doc_resolved")),
+                            "unverifiable_reason": None if restricted_viewer else (_safe_str(row.get("unverifiable_cause")) or None),
+                            "source_document": _safe_str(row.get("source_document")),
+                            "evidence": {
+                                "source_document": _safe_str(row.get("source_document")),
+                                "evidence_excerpt": _safe_str(row.get("evidence_excerpt")),
+                                **(
+                                    {}
+                                    if restricted_viewer
+                                    else {"remediation_suggestion": _safe_str(row.get("remediation_suggestion"))}
+                                ),
+                            },
+                            "history": [],
+                        }
+                    )
+            else:
+                # 兜底仅基于不晚于所选质控日的历史事件还原，绝不混入 target_d 之后首次出现的问题
+                for t in tracks:
+                    first_d = _safe_str(t.get("first_seen_date") or t.get("first_seen_at"))[:10]
+                    if first_d and first_d > target_d:
+                        continue
+                    hist_le = [
+                        h
+                        for h in (t.get("history") or [])
+                        if isinstance(h, Mapping) and _safe_str(h.get("qc_date"))[:10] <= target_d
+                    ]
+                    if not hist_le:
+                        continue
+                    hist_le.sort(key=lambda h: _safe_str(h.get("qc_date"))[:10])
+                    latest_h = hist_le[-1]
+                    h_date = _safe_str(latest_h.get("qc_date"))[:10]
+                    h_state = _safe_str(latest_h.get("track_status"), default="new").lower()
+                    if h_state == "rectified" and h_date < target_d:
+                        continue
+                    as_of_tracks.append(
+                        {
+                            **t,
+                            "status": h_state,
+                            "track_status": h_state,
+                            "last_eval_status": _safe_str(latest_h.get("eval_status"), default="non_compliant"),
+                            "latest_result_status": _safe_str(latest_h.get("eval_status"), default="non_compliant"),
+                            "last_business_code": _safe_str(latest_h.get("business_status_code")),
+                            "last_checked_date": h_date,
+                            "last_checked_at": _safe_str(latest_h.get("checked_at")),
+                            "rectified_at": _safe_str(latest_h.get("checked_at")) if h_state == "rectified" else None,
+                            "issue_summary": _safe_str(latest_h.get("summary_text")),
+                            "summary_text": _safe_str(latest_h.get("summary_text")),
+                            "source_document": _safe_str(latest_h.get("source_document") or t.get("source_document")),
+                            "evidence": {
+                                "source_document": _safe_str(latest_h.get("source_document") or t.get("source_document")),
+                                "evidence_excerpt": _safe_str(latest_h.get("evidence_excerpt")),
+                            },
+                            "history": hist_le,
+                        }
+                    )
+                if (
+                    int(case_row.get("current_issue_count") or 0) > 0
+                    and not any(x.get("track_status") in {"new", "persisting"} for x in as_of_tracks)
+                ):
+                    snapshot_available = False
+                    snapshot_notice = (
+                        f"所选质控日（{target_d}）缺少逐条问题历史快照，无法完整还原当日明细，已禁止使用最新结果替代。"
+                    )
+                    as_of_tracks = []
+
+        # 单独归集 target_d 之后的后续变化（明确分区、带时间标识，绝不计入当日汇总）
+        as_of_by_key = {
+            (_safe_str(x.get("rule_id")).upper(), _safe_str(x.get("issue_object_key"), default="case_singleton")): x
+            for x in as_of_tracks
+        }
+        for t in tracks:
+            first_d = _safe_str(t.get("first_seen_date") or t.get("first_seen_at"))[:10]
+            last_d = _safe_str(t.get("last_checked_date") or t.get("last_checked_at"))[:10]
+            rect_d = _safe_str(t.get("rectified_at"))[:10]
+            t_key = (_safe_str(t.get("rule_id")).upper(), _safe_str(t.get("issue_object_key"), default="case_singleton"))
+            t_state = _safe_str(t.get("track_status") or t.get("status")).lower()
+            if first_d and first_d > target_d:
+                subsequent_tracks.append(
+                    {
+                        **t,
+                        "status": t_state,
+                        "change_type": "newly_discovered_after",
+                        "change_label": f"{first_d} 首次发现（晚于所选日 {target_d}）",
+                    }
+                )
+            elif last_d and last_d > target_d:
+                prev_item = as_of_by_key.get(t_key)
+                prev_state = _safe_str((prev_item or {}).get("track_status")).lower()
+                if t_state == "rectified" and rect_d and rect_d > target_d:
+                    subsequent_tracks.append(
+                        {
+                            **t,
+                            "status": t_state,
+                            "change_type": "rectified_after",
+                            "change_label": f"{rect_d} 后续已整改（截至 {last_d}）",
+                        }
+                    )
+                elif prev_state and (prev_state != t_state or t_state in {"persisting", "unverifiable"}):
+                    subsequent_tracks.append(
+                        {
+                            **t,
+                            "status": t_state,
+                            "change_type": "updated_after",
+                            "change_label": f"截至 {last_d} 持续存在" if t_state == "persisting" else f"截至 {last_d} 状态更新",
+                        }
+                    )
+
+    counts = summarize_tracks_counts(as_of_tracks)
+
     return success_response(
         data={
             "case_ref": {
@@ -1333,6 +1821,11 @@ async def get_running_qc_record_tracking(
             },
             "roster_status": case_row["roster_status"],
             "is_trial": bool(case_row["is_trial"]),
+            "selected_qc_date": selected_qc_date,
+            "latest_qc_date": latest_qc_date,
+            "is_historical_view": is_historical_view,
+            "snapshot_available": snapshot_available,
+            "snapshot_notice": snapshot_notice,
             "summary": {
                 "current_open": counts["current_open"],
                 "new_count": counts["new_count"],
@@ -1340,7 +1833,8 @@ async def get_running_qc_record_tracking(
                 "rectified_count": counts["rectified_count"],
                 "unverifiable_count": 0 if restricted_viewer else counts["unverifiable_count"],
             },
-            "tracks": tracks,
+            "tracks": as_of_tracks,
+            "subsequent_tracks": subsequent_tracks,
             "history_runs": history_runs,
         },
         message="获取跨日整改追踪成功",

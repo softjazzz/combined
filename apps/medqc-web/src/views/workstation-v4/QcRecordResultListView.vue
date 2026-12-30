@@ -84,7 +84,18 @@
           v-if="!readonlyDepartmentMode && (!runningWorkspaceActive || activeRunningTab === 'results')"
           class="review-workbench-primary"
         >
+          <button
+            v-if="runningWorkspaceActive"
+            type="button"
+            class="qc-run-selected-control__trigger mq-btn mq-btn--primary"
+            data-testid="run-selected-qc-trigger"
+            :disabled="selectedCount === 0"
+            @click="triggerRunningSelectedRecheck"
+          >
+            质控所选{{ selectedCount > 0 ? ` ${selectedCount}` : '' }}
+          </button>
           <QcRunSelectedControl
+            v-else
             :key="`${sourceId || 'pending'}:${carePhase}`"
             :source-id="sourceId"
             :care-phase="carePhase"
@@ -217,6 +228,7 @@
       />
       <RunningQcWorkbenchSection
         v-else
+        ref="runningWorkbenchRef"
         :source-id="sourceId"
         :confirmed-results-only="confirmedResultsOnly"
         :readonly-department-mode="readonlyDepartmentMode"
@@ -1067,8 +1079,16 @@ function handleRunningFiltersChanged(scope: {
   department?: string
   doctor?: string
 }) {
+  clearSelection()
   runningOverviewScope.value = scope
   void loadRunningQcOverview()
+}
+
+const runningWorkbenchRef = ref<InstanceType<typeof RunningQcWorkbenchSection> | null>(null)
+
+function triggerRunningSelectedRecheck() {
+  if (selectedCount.value === 0) return
+  runningWorkbenchRef.value?.openSelectedRecheckModal()
 }
 
 function handleRunningScheduleUpdated(config: RunningQcScheduleConfig) {
@@ -1294,6 +1314,7 @@ function setActiveView(nextView: 'records' | 'analysis') {
 
 function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
   if (activeRunningTab.value === nextTab) return
+  clearSelection()
   activeRunningTab.value = nextTab
   if (nextTab === 'results') {
     activeView.value = 'records'
@@ -1301,6 +1322,7 @@ function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
 }
 
 function handleInspectRunningTaskDate(qcDate: string) {
+  clearSelection()
   runningAnalyticsTargetDate.value = qcDate
   activeRunningTab.value = 'analytics'
 }
@@ -1311,6 +1333,7 @@ watch(sourceId, (nextSourceId) => {
   }
   if (!nextSourceId) return
   if (lastResolvedSourceId && lastResolvedSourceId !== nextSourceId) {
+    clearSelection()
     resolvedSourceEpoch.value += 1
     if (isInpatient.value) {
       runningWorkbenchRefreshToken.value += 1
