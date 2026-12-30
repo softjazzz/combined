@@ -1667,8 +1667,23 @@ async def _run_batch_attempt(
             raise ValueError(
                 "样本池任务缺少 filters.record_refs，拒绝按 record_ids 回退"
             )
+        job_scope = str(current.get("scope") or "all")
+        daily_schedule_meta = (
+            filters.get("daily_schedule")
+            if isinstance(filters.get("daily_schedule"), Mapping)
+            else None
+        )
+        scheduled_running_as_of: Optional[str] = None
+        if (
+            job_scope.strip().lower() == "running"
+            and daily_schedule_meta is not None
+            and str(daily_schedule_meta.get("trigger_mode") or "").strip().lower() == "scheduled"
+        ):
+            raw_running_as_of = str(daily_schedule_meta.get("running_as_of") or "").strip()
+            if raw_running_as_of:
+                scheduled_running_as_of = raw_running_as_of
         records = workspace.collect_records(
-            scope=str(current.get("scope") or "all"),
+            scope=job_scope,
             department=filters.get("department"),
             doctor=filters.get("doctor"),
             date_field=filters.get("date_field") or "admission",
@@ -1677,6 +1692,7 @@ async def _run_batch_attempt(
             keyword=filters.get("keyword"),
             record_ids=None if has_persisted_record_refs else current.get("record_ids") or None,
             record_refs=persisted_record_refs if has_persisted_record_refs else None,
+            **({"running_as_of": scheduled_running_as_of} if scheduled_running_as_of else {}),
             **({"_private_identity_collector": identity_collector.capture} if identity_collector is not None else {}),
         )
         if rule_set_key == LUXIAN_0609_RULE_SET_KEY and has_persisted_record_refs:
@@ -1697,7 +1713,10 @@ async def _run_batch_attempt(
                 "total_records": len(records),
             },
         )
-        hydrated_records = workspace.hydrate_records_with_medical_text(records)
+        hydrated_records = workspace.hydrate_records_with_medical_text(
+            records,
+            **({"running_as_of": scheduled_running_as_of} if scheduled_running_as_of else {}),
+        )
         if identity_collector is not None:
             for record in hydrated_records:
                 identity_collector.capture_hydrated_record(record)

@@ -3509,3 +3509,370 @@ def test_r8_date_query_no_batch_no_fallback_and_trial_to_formal_clears_carryover
         r_frozen_rec = client.get("/api/v1/qc/running/records", params={"source_id": SRC, "qc_date": DAY1})
         assert r_frozen_rec.status_code == 200 and len(r_frozen_rec.json()["data"]["items"]) == 1
     engine.dispose()
+
+
+def test_r8_followup_frozen_department_and_blank_admission_time_isolation():
+    """R8 后续修复 Standards #1/#2 回归：屏蔽午夜后出院科室与空白入院文书时间，保持冻结归属与核验时间一致。"""
+    import asyncio
+    from contextlib import ExitStack
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from starlette.requests import Request as StarletteRequest
+    from app.routers import qc_sichuan as q_router
+    from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
+    from app.services.daily_qc.contracts import RUNNING_BATCH_SHARD_SIZE
+    from app.services.qc_workspace import record_repository as rr
+
+    tz = timezone(timedelta(hours=8))
+    cut_dt = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    cut_iso = cut_dt.isoformat()
+    day_iso = cut_dt.date().isoformat()
+    start_dt = cut_dt - timedelta(hours=5)
+    expected_start_iso = start_dt.isoformat(sep=" ", timespec="seconds")
+    ref_f = rr.CaseRef(INST, "P_FLD", "V_FLD")
+    data_holder: dict[Any, list[Any]] = {}
+
+    class _FakeQuery:
+        def __init__(self, model):
+            self._model = model
+
+        def filter(self, *_a):
+            return self
+
+        def all(self):
+            return list(data_holder.get(self._model, []))
+
+    fake_session = SimpleNamespace(query=_FakeQuery, close=lambda: None)
+    repo = rr.RecordRepository(session_factory=lambda: fake_session)
+    ws = object.__new__(CustomQCWorkspaceService)
+    ws._session_factory = object()
+    jobs: dict[str, dict[str, Any]] = {}
+
+    def _create(**kw):
+        jid = f"J{len(jobs)}"
+        jobs[jid] = {**deepcopy(kw), "id": jid, "status": "completed"}
+        return deepcopy(jobs[jid])
+
+    ws.create_batch_job = _create
+    ws.get_batch_job = lambda *, job_id: deepcopy(jobs[job_id])
+    ws.update_parent_child_jobs = lambda *, parent_job_id, created_by, child_job_ids, child_summary: deepcopy(jobs[parent_job_id])
+
+    def _row(**kw):
+        return SimpleNamespace(**ref_f.as_dict(), **kw)
+
+    async def _admit():
+        jobs.clear()
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+        payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+            rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+            rule_ids=[RULE],
+            scope="running",
+            run_mode="parallel",
+        )
+        origin = {
+            "run_id": "r8-fields-run",
+            "plan_id": "plan-r8-fields",
+            "scheduled_for": cut_iso,
+            "institute_id": INST,
+            "max_records": 20000,
+            "trigger_mode": "scheduled",
+            "running_as_of": cut_iso,
+            "qc_date": day_iso,
+            "shard_size": RUNNING_BATCH_SHARD_SIZE,
+            "source_id": SRC,
+        }
+        with ExitStack() as st:
+            st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+            for k, v in {
+                "_sichuan_workspace_service": ws,
+                "capture_catalog_snapshots_for_institutes": {},
+                "assert_new_qc_task_dispatch_ready": None,
+                "should_submit_detached_qc_task": False,
+                "capture_luxian_0609_task_runtime": {},
+                "capture_luxian_0609_task_settings": {},
+                "assert_luxian_0609_customer_native_delivery_ready": None,
+                "assert_luxian_0609_formal_package_plan_native_only": None,
+                "build_luxian_0609_package_plan_from_settings": SimpleNamespace(
+                compatibility_execution_rule_ids=[],
+                native_executor_batches=(),
+            ),
+                "load_luxian_0609_dependency_inventory": None,
+            }.items():
+                st.enter_context(patch.object(q_router, k, return_value=v))
+            await q_router.admit_workspace_batch_job(
+                req, payload, {"id": "admin-1", "roles": ["admin"], "institute_id": INST}, None, scheduled_origin=origin
+            )
+        return jobs["J0"]["filters"]["daily_schedule"]["frozen_denominator_refs"][0]
+
+    with (
+        patch.object(CustomQCWorkspaceService, "_record_repository", return_value=repo),
+        patch.object(repo, "_open_session", return_value=fake_session),
+        patch.object(repo, "_raw_case_refs", return_value=[ref_f]),
+        patch.object(rr, "_is_fresh_projection_timestamp", return_value=True),
+    ):
+        # 1) 午夜 A 科 + 01:00 B 科出院文书 -> 冻结科室仍为 A（禁止泄露未来出院科室 B）
+        data_holder.clear()
+        data_holder[rr.HospitalizationStatusProjection] = [_row(status="inpatient", verified_at=cut_dt, source="hospital_feed")]
+        data_holder[rr.AdmissionRecord] = [_row(dept_name="A", admission_datetime=start_dt, record_content="synthetic note")]
+        data_holder[rr.DischargeRecord] = [_row(discharge_time=cut_dt + timedelta(hours=1), dept_name="B")]
+        fr_disc = asyncio.run(_admit())
+        assert fr_disc["department"] == "A"
+        assert fr_disc["qc_admission_datetime"] == expected_start_iso
+        assert fr_disc["admission_basis"]["type"] == "A"
+
+        # 2) 可靠登记时间 + 提前 24h 的空白入院文书 + 01:00 未来出院科室 B ->
+        #    冻结 qc_admission_datetime 仍为登记时间（不被空白文书覆盖），且水合也不被未来出院科室污染
+        data_holder.clear()
+        data_holder[rr.HospitalizationStatusProjection] = [_row(status="inpatient", verified_at=cut_dt, source="hospital_feed")]
+        data_holder[rr.InpatRegistration] = [
+            _row(admission_datetime=start_dt, discharge_datetime=cut_dt + timedelta(hours=1), discharge_dept_name="B")
+        ]
+        data_holder[rr.AdmissionRecord] = [_row(admission_datetime=start_dt - timedelta(days=1), record_content="   ")]
+        fr_blank = asyncio.run(_admit())
+        assert fr_blank["department"] == ""
+        assert fr_blank["qc_admission_datetime"] == expected_start_iso
+        assert fr_blank["admission_basis"]["type"] == "B"
+        assert fr_blank["admission_basis"]["time_source"] == ["inpat_registration"]
+        assert fr_blank["time_eligible"] is True
+        hyd_blank = repo.hydrate_records_with_medical_text([{"institute_id": INST, "patient_id": "P_FD", "visit_id": "V_FD", "department": ""}], running_as_of=cut_iso)
+        assert len(hyd_blank) == 1 and hyd_blank[0]["department"] == ""
+
+        # 3) 有效正文无时间 -> 仅允许内容试评（is_trial=True, time_eligible=False, qc_admission_datetime 为空）
+        data_holder.clear()
+        data_holder[rr.HospitalizationStatusProjection] = [_row(status="inpatient", verified_at=cut_dt, source="hospital_feed")]
+        data_holder[rr.AdmissionRecord] = [_row(dept_name="A", admission_datetime=None, record_content="synthetic note")]
+        fr_co = asyncio.run(_admit())
+        assert fr_co["department"] == "A"
+        assert fr_co["qc_admission_datetime"] in (None, "")
+        assert fr_co["time_eligible"] is False
+        assert fr_co["is_trial"] is True
+
+
+def test_r8_followup_worker_midnight_refetch_hydration_and_070_071_e2e(monkeypatch):
+    """R8 后续修复 Spec 阻断端到端回归：午夜在院、01:00 出院（B 科）患者经建单 → 真实 Worker 重取/水合/执行 → 070/071 落账 → 统计看板全链路通过。"""
+    import asyncio
+    from contextlib import ExitStack
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from uuid import uuid4
+    from sqlalchemy.pool import StaticPool
+    from starlette.requests import Request as StarletteRequest
+    import app.database.connection as db_conn
+    from app.routers import qc_sichuan as q_router
+    from app.services import custom_qc_workspace_service as ws_mod
+    from app.services import running_qc_analytics as analytics_mod
+    from app.services import sichuan_workspace_batch_worker as worker
+    from app.services.daily_qc.contracts import RUNNING_BATCH_SHARD_SIZE
+    from app.services.qc_workspace import record_repository as rr
+
+    tz = timezone(timedelta(hours=8))
+    cut_dt = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    cut_iso = cut_dt.isoformat()
+    day_iso = cut_dt.date().isoformat()
+    start_dt = cut_dt - timedelta(hours=5)
+    ref_w = rr.CaseRef(INST, "P_WKR", "V_WKR")
+
+    def _row(**kw):
+        return SimpleNamespace(**ref_w.as_dict(), **kw)
+
+    data_map = {
+        rr.HospitalizationStatusProjection: [_row(status="inpatient", verified_at=cut_dt, source="hospital_feed")],
+        rr.AdmissionRecord: [_row(dept_name="A", admission_datetime=start_dt, record_content="synthetic admission note")],
+        rr.InpatRegistration: [_row(discharge_datetime=cut_dt + timedelta(hours=1))],
+        rr.DischargeRecord: [_row(discharge_time=cut_dt + timedelta(hours=1), dept_name="B")],
+    }
+
+    class _FakeQuery:
+        def __init__(self, model):
+            self._model = model
+
+        def filter(self, *_a):
+            return self
+
+        def all(self):
+            return list(data_map.get(self._model, []))
+
+    fake_session = SimpleNamespace(query=_FakeQuery, close=lambda: None)
+    repo = rr.RecordRepository(session_factory=lambda: fake_session)
+
+    engine = sa.create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}, future=True)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(ws_mod, "DB_SCHEMA_MODE", "single")
+    monkeypatch.setattr(ws_mod, "SessionLocal", factory)
+    monkeypatch.setattr(db_conn, "SessionLocal", factory)
+
+    workspace = ws_mod.CustomQCWorkspaceService(readonly=True)
+    workspace._batch_job_table.create(engine)
+    workspace._record_result_envelope_table.create(engine)
+    create_running_qc_tracking_tables(engine)
+    snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+
+    # 1) 真实定时建单
+    req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+    payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+        rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+        rule_ids=[RULE],
+        scope="running",
+        run_mode="parallel",
+    )
+    origin = {
+        "run_id": str(uuid4()),
+        "plan_id": "plan-r8-worker-e2e",
+        "scheduled_for": cut_iso,
+        "institute_id": INST,
+        "max_records": 20000,
+        "trigger_mode": "scheduled",
+        "running_as_of": cut_iso,
+        "qc_date": day_iso,
+        "shard_size": RUNNING_BATCH_SHARD_SIZE,
+        "source_id": SRC,
+    }
+    with (
+        ExitStack() as st,
+    ):
+        st.enter_context(patch.object(ws_mod.CustomQCWorkspaceService, "_record_repository", return_value=repo))
+        st.enter_context(patch.object(repo, "_open_session", return_value=fake_session))
+        st.enter_context(patch.object(repo, "_raw_case_refs", return_value=[ref_w]))
+        st.enter_context(patch.object(rr, "_is_fresh_projection_timestamp", return_value=True))
+        st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+        st.enter_context(patch("app.services.clinical_sources.freeze", return_value=None))
+        for k, v in {
+            "_sichuan_workspace_service": workspace,
+            "capture_catalog_snapshots_for_institutes": {},
+            "assert_new_qc_task_dispatch_ready": None,
+            "should_submit_detached_qc_task": False,
+            "capture_luxian_0609_task_runtime": {},
+            "capture_luxian_0609_task_settings": {},
+            "assert_luxian_0609_customer_native_delivery_ready": None,
+            "assert_luxian_0609_formal_package_plan_native_only": None,
+            "build_luxian_0609_package_plan_from_settings": SimpleNamespace(
+                compatibility_execution_rule_ids=[],
+                native_executor_batches=(),
+            ),
+            "load_luxian_0609_dependency_inventory": None,
+        }.items():
+            st.enter_context(patch.object(q_router, k, return_value=v))
+        admit_resp = asyncio.run(
+            q_router.admit_workspace_batch_job(
+                req, payload, {"id": "admin-1", "roles": ["admin"], "institute_id": INST}, None, scheduled_origin=origin
+            )
+        )
+    assert admit_resp["success"] is True
+    with factory() as ses:
+        job_id = ses.scalar(select(workspace._batch_job_table.c.id))
+    assert job_id
+
+    # 2) 真实 Worker 后台执行（含 collect_records 重取、三键校验、hydrate 水合、模拟规则输出、完结与 070/071 落账）
+    observed: dict[str, Any] = {}
+    orig_collect = workspace.collect_records
+    orig_hydrate = workspace.hydrate_records_with_medical_text
+
+    def _spy_collect(**kw):
+        observed["collect_running_as_of"] = kw.get("running_as_of")
+        rows = orig_collect(**kw)
+        observed["collect_count"] = len(rows)
+        return rows
+
+    def _spy_hydrate(recs, **kw):
+        observed["hydrate_running_as_of"] = kw.get("running_as_of")
+        hyd = orig_hydrate(recs, **kw)
+        observed["hydrated_departments"] = [r.get("department") for r in hyd]
+        return hyd
+
+    class _OfflineWorkerQCService:
+        client = SimpleNamespace(max_parallel_records=1)
+
+        async def evaluate_running_final_bundle_input(self, **_kw):
+            return {
+                "evaluation_results": [
+                    {
+                        "rule_id": RULE,
+                        "status": "non_compliant",
+                        "result_status": "non_compliant",
+                        "final_status": "non_compliant",
+                        "is_compliant": False,
+                        "is_issue": True,
+                        "business_status_code": "S02",
+                        "reason_code": "requirement_violated",
+                        "conclusion": "入院记录超过24小时完成",
+                        "customer_conclusion": "入院记录超过24小时完成",
+                        "customer_display_facts": {
+                            "failure_kind": "timeliness_requirement_not_met",
+                            "target_document": "admission_record",
+                            "timeliness_state": "late",
+                            "threshold_hours": 24,
+                            "source_label": "入院记录",
+                            "anchor_time": start_dt.isoformat(),
+                            "observed_time": (start_dt + timedelta(hours=30)).isoformat(),
+                            "elapsed_hours": 30.0,
+                            "overdue_hours": 6.0,
+                        },
+                        "evidence": "午夜冻结截面核实入院记录超24小时完成",
+                        "executor_type": "program",
+                        "deduct_score": 2.0,
+                    }
+                ],
+                "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
+                "api_time": 0.01,
+                "llm_call_count": 0,
+            }
+
+    async def _fake_provider():
+        return _OfflineWorkerQCService()
+
+    with ExitStack() as st:
+        st.enter_context(patch.object(ws_mod.CustomQCWorkspaceService, "_record_repository", return_value=repo))
+        st.enter_context(patch.object(repo, "_open_session", return_value=fake_session))
+        st.enter_context(patch.object(repo, "_raw_case_refs", return_value=[ref_w]))
+        st.enter_context(patch.object(rr, "_is_fresh_projection_timestamp", return_value=True))
+        st.enter_context(patch.object(workspace, "collect_records", side_effect=_spy_collect))
+        st.enter_context(patch.object(workspace, "hydrate_records_with_medical_text", side_effect=_spy_hydrate))
+        st.enter_context(patch("app.services.clinical_sources.fixed_cdm", return_value=False))
+        st.enter_context(patch("app.database.clinical_connection.configured", return_value=False))
+        for k, v in {
+            "get_product_activation_service": MagicMock(),
+            "assert_luxian_0609_task_settings_match": None,
+            "assert_luxian_0609_task_runtime_match": None,
+            "assert_luxian_0609_customer_native_delivery_ready": None,
+            "assert_luxian_0609_formal_package_plan_native_only": None,
+            "build_luxian_0609_package_plan_from_settings": SimpleNamespace(
+                compatibility_execution_rule_ids=[],
+                native_executor_batches=(),
+            ),
+        }.items():
+            st.enter_context(patch.object(worker, k, return_value=v))
+        asyncio.run(worker.run_sichuan_workspace_batch_job(job_id, workspace=workspace, qc_service_provider=_fake_provider))
+
+    # 3) 核实 Worker 透传午夜截止、水合保持 A 科、任务成功完结并准确落账 070/071 与正式看板
+    assert observed["collect_running_as_of"] == cut_iso
+    assert observed["collect_count"] == 1
+    assert observed["hydrate_running_as_of"] == cut_iso
+    assert observed["hydrated_departments"] == ["A"]
+    finished_job = workspace.get_batch_job(job_id=job_id)
+    assert finished_job is not None and finished_job["status"] == "completed"
+
+    tracking = RunningQCTrackingService(factory)
+    runs070 = tracking.list_daily_runs(source_id=SRC)
+    assert len(runs070) == 1 and bool(runs070[0]["is_trial"]) is False
+    with factory() as ses:
+        case_snaps = ses.execute(select(snap_tables[0])).mappings().all()
+        issue_snaps = ses.execute(select(snap_tables[1])).mappings().all()
+    assert len(case_snaps) == 1 and case_snaps[0]["department"] == "A" and bool(case_snaps[0]["is_trial"]) is False
+    assert len(issue_snaps) == 1 and issue_snaps[0]["department"] == "A" and issue_snaps[0]["rule_id"] == RULE
+
+    ana = analytics_mod.RunningQCAnalyticsService(factory, tracking_service=tracking)
+    formal_ov = ana.build_analytics_dashboard(
+        source_id=SRC, institute_id=INST, scope_filter=lambda _r: True, restricted_viewer=False,
+        preset="custom", start_date=day_iso, end_date=day_iso, cohort_mode="formal",
+    )["overview"]
+    trial_ov = ana.build_analytics_dashboard(
+        source_id=SRC, institute_id=INST, scope_filter=lambda _r: True, restricted_viewer=False,
+        preset="custom", start_date=day_iso, end_date=day_iso, cohort_mode="trial",
+    )["overview"]
+    assert formal_ov["inpatient_cases"] == 1
+    assert formal_ov["confirmed_issue_cases"] == 1
+    assert formal_ov["today_new_issues"] == 1
+    assert trial_ov["inpatient_cases"] == 0
+    engine.dispose()
