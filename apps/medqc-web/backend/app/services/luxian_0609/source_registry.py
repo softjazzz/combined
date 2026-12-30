@@ -284,6 +284,7 @@ _INTERNAL_SOURCE_ENTRIES = (
     _entry("surgery_application", access_mode=_BOUNDED),
     _entry("preane_surveil_record", access_mode=_BOUNDED),
     _entry("postane_surveil_record", access_mode=_BOUNDED),
+    _entry("nursing_record", access_mode=_BOUNDED),
 )
 
 _CONTROLLED_FACT_SOURCES_BY_RULE = MappingProxyType(
