@@ -511,6 +511,7 @@ class _WorkspaceStub:
                 "patient_name": f"患者{idx + 1}",
                 "department": "骨科",
                 "scope": scope,
+                **({"qc_admission_datetime": "2026-09-20 08:00:00"} if scope == "running" else {}),
             }
             for idx, rid in enumerate(ids)
         ]

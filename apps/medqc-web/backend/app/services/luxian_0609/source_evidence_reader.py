@@ -220,14 +220,6 @@ _NATIVE_SOURCE_FIELDS = {
         "record_time",
         "record_content",
     ),
-    "nursing_record": (
-        "document_id",
-        "document_title",
-        *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
-        "last_modified_datetime",
-        "record_content",
-        "document_status",
-    ),
     "mr_bloodtrans": (
         "document_id",
         "transfuse_variety",
@@ -879,7 +871,6 @@ _SNAPSHOT_SOURCE_FIELDS = {
         "first_course_record",
         "first_course_record_diagnosis",
         "rescue_record",
-        "nursing_record",
         "mr_bloodtrans",
         "bloodtrans_record",
         "blood_application",
@@ -994,6 +985,14 @@ _SNAPSHOT_SOURCE_FIELDS.update({
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
         "document_status",
         "record_content",
+    ),
+    "nursing_record": (
+        "document_id",
+        "document_title",
+        *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
+        "last_modified_datetime",
+        "record_content",
+        "document_status",
     ),
     "surgery_safecheck_record": (
         "document_id",
