@@ -8101,7 +8101,7 @@ class CustomQCWorkspaceService:
         attempt_filters_json: str | None = None, queued_only: bool = False,
         execution_error: Optional[Mapping[str, Any]] = None,
         expected_queued_filters_json: str | None = None,
-    ) -> None:
+    ) -> bool:
         session = _session()
         try:
             table = self._batch_job_table
@@ -8109,16 +8109,16 @@ class CustomQCWorkspaceService:
                 table.c.status, table.c.filters_json, table.c.summary_json, table.c.parent_job_id,
             ).where(table.c.id == job_id)).mappings().first()
             if not row:
-                return
+                return False
             row_filters = _safe_json_loads(row.get("filters_json"), {})
             row_filters = row_filters if isinstance(row_filters, dict) else {}
             formal = row_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
             if queued_only and expected_queued_filters_json is None and formal:
-                return
+                return False
             if queued_only and expected_queued_filters_json is not None and (
                 row.get("filters_json") != expected_queued_filters_json
             ):
-                return
+                return False
             parent_job_id = _safe_text(row.get("parent_job_id"))
             current_summary = _safe_json_loads(row.get("summary_json"), {})
             if not isinstance(current_summary, dict):
@@ -8196,7 +8196,7 @@ class CustomQCWorkspaceService:
                 session.rollback()
                 if attempt_filters_json is None and not formal:
                     self.refresh_parent_batch_job(parent_job_id=parent_job_id)
-                return
+                return False
             self._sync_mq_dispatch_status(
                 session,
                 job_id=job_id,
@@ -8206,6 +8206,7 @@ class CustomQCWorkspaceService:
             )
             session.commit()
             self.refresh_parent_batch_job(parent_job_id=parent_job_id)
+            return True
         finally:
             session.close()
 

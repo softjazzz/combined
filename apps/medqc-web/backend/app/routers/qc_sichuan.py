@@ -2742,9 +2742,11 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                         raw_idx = rej.get("selection_index")
                         if isinstance(raw_idx, int) and 0 <= raw_idx < len(records):
                             rejected_indices.add(raw_idx)
+                            rej_clean = {k: v for k, v in rej.items() if k != "selection_index"}
                             merged_blocked = {
                                 **dict(records[raw_idx]),
-                                **dict(rej),
+                                **rej_clean,
+                                "original_selection_index": raw_idx,
                                 "roster_status": str(
                                     records[raw_idx].get("roster_status")
                                     or rej.get("discharge_state")
@@ -2754,7 +2756,9 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                             }
                             running_blocked_cases.append(merged_blocked)
                         else:
-                            running_blocked_cases.append(dict(rej))
+                            running_blocked_cases.append(
+                                {k: v for k, v in rej.items() if k != "selection_index"}
+                            )
                     if rejected_indices:
                         records = [
                             rec

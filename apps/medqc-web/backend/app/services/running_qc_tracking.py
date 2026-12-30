@@ -623,6 +623,7 @@ class RunningQCTrackingService:
             }
 
             touched_ids: set[str] = set()
+            stale_batch_tracks: list[dict[str, Any]] = []
             rule_eval_kinds: dict[str, set[str]] = {}
             rule_explicit_object_scoped: set[str] = set()
             rule_latest_meta: dict[str, dict[str, Any]] = {}
@@ -636,27 +637,14 @@ class RunningQCTrackingService:
                     or raw_item.get("rule_code")
                     or raw_item.get("customer_rule_id")
                 ).upper()
-                if not rule_id or rule_id in stale_rule_ids:
+                if not rule_id:
                     continue
                 rule_name = _safe_str(
                     raw_item.get("rule_name") or raw_item.get("qc_point") or raw_item.get("title"),
                     max_len=256,
                 )
                 kind, eval_status, bcode, reason_code = _classify_eval_item(raw_item)
-                rule_eval_kinds.setdefault(rule_id, set()).add(kind)
-                rule_latest_meta[rule_id] = {
-                    "rule_name": rule_name,
-                    "eval_status": eval_status,
-                    "bcode": bcode,
-                    "reason_code": reason_code,
-                    "item": raw_item,
-                }
-                if kind == "unverifiable":
-                    abnormal_count += 1
-
                 object_keys = extract_issue_object_keys(raw_item, rule_id=rule_id)
-                if any(k != "case_singleton" for k in object_keys):
-                    rule_explicit_object_scoped.add(rule_id)
                 timeliness = is_timeliness_rule_id(rule_id, raw_item)
                 late_makeup = _has_late_makeup_doc_signal(raw_item, reason_code)
                 summary_text = _safe_str(
@@ -667,12 +655,110 @@ class RunningQCTrackingService:
                     or "",
                     max_len=1000,
                 )
+                evidence_excerpt = _safe_str(raw_item.get("evidence_excerpt"), max_len=400)
+                source_document = _safe_str(raw_item.get("source_document"), max_len=128)
+                remediation_suggestion = _safe_str(raw_item.get("remediation_suggestion"), max_len=500)
                 evidence_payload = {
                     "reason_code": reason_code,
                     "business_status_code": bcode,
-                    "evidence_excerpt": _safe_str(raw_item.get("evidence_excerpt"), max_len=400),
-                    "source_document": _safe_str(raw_item.get("source_document"), max_len=128),
+                    "evidence_excerpt": evidence_excerpt,
+                    "source_document": source_document,
+                    "remediation_suggestion": remediation_suggestion,
                 }
+
+                # 迟到历史批次（早于当前追踪时点）：绝不倒写当前追踪，但仍按本批次当时事实生成只读 batch_tracks
+                if rule_id in stale_rule_ids:
+                    if kind == "non_compliant":
+                        for obj_key in object_keys:
+                            tid_hist = build_track_identity_id(
+                                source_id=ctx.source_id,
+                                institute_id=ctx.institute_id,
+                                patient_id=ctx.patient_id,
+                                visit_id=ctx.visit_id,
+                                scene=track_scene,
+                                rule_set_key=ctx.rule_set_key,
+                                rule_id=rule_id,
+                                issue_object_key=obj_key,
+                            )
+                            prior_row = existing_by_id.get(tid_hist)
+                            prior_hist = [
+                                h
+                                for h in _safe_json_loads(
+                                    (prior_row or {}).get("history_json"), []
+                                )
+                                if isinstance(h, Mapping)
+                                and _safe_str(h.get("qc_date"))[:10] < ctx.qc_date
+                            ]
+                            prior_open = bool(
+                                prior_hist
+                                and _safe_str(prior_hist[-1].get("track_status")).lower()
+                                in {"new", "persisting", "unverifiable"}
+                            )
+                            hist_status = "persisting" if prior_open else "new"
+                            prior_first_date = (
+                                _safe_str(prior_hist[0].get("qc_date"))[:10]
+                                if prior_open
+                                else ctx.qc_date
+                            )
+                            prior_first_at = (
+                                _safe_str(prior_hist[0].get("checked_at"))
+                                if prior_open
+                                else ctx.evaluation_cutoff
+                            )
+                            stale_batch_tracks.append(
+                                project_issue_track(
+                                    {
+                                        "id": tid_hist,
+                                        "source_id": ctx.source_id,
+                                        "institute_id": ctx.institute_id,
+                                        "patient_id": ctx.patient_id,
+                                        "visit_id": ctx.visit_id,
+                                        "scene": track_scene,
+                                        "rule_set_key": ctx.rule_set_key,
+                                        "rule_id": rule_id,
+                                        "rule_name": rule_name or _safe_str((prior_row or {}).get("rule_name")),
+                                        "issue_object_key": obj_key,
+                                        "track_status": hist_status,
+                                        "last_eval_status": eval_status,
+                                        "last_business_code": bcode,
+                                        "last_reason_code": reason_code,
+                                        "is_trial": bool(ctx.is_trial),
+                                        "is_timeliness_rule": bool(timeliness),
+                                        "historical_timeliness_defect": bool(timeliness),
+                                        "missing_doc_resolved": bool(late_makeup),
+                                        "deduction_counted_once": True,
+                                        "consecutive_days": (len(prior_hist) + 1) if prior_open else 1,
+                                        "seen_dates_json": _safe_json_dumps([ctx.qc_date]),
+                                        "first_seen_date": prior_first_date or ctx.qc_date,
+                                        "first_seen_at": prior_first_at or ctx.evaluation_cutoff,
+                                        "last_checked_date": ctx.qc_date,
+                                        "last_checked_at": ctx.evaluation_cutoff,
+                                        "rectified_at": None,
+                                        "latest_run_id": ctx.run_id,
+                                        "latest_job_id": ctx.job_id,
+                                        "latest_envelope_id": ctx.envelope_id,
+                                        "department": _safe_str(ctx.department, max_len=128),
+                                        "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128),
+                                        "summary_text": summary_text,
+                                        "evidence_json": _safe_json_dumps(evidence_payload),
+                                        "history_json": "[]",
+                                    }
+                                )
+                            )
+                    continue
+
+                rule_eval_kinds.setdefault(rule_id, set()).add(kind)
+                rule_latest_meta[rule_id] = {
+                    "rule_name": rule_name,
+                    "eval_status": eval_status,
+                    "bcode": bcode,
+                    "reason_code": reason_code,
+                    "item": raw_item,
+                }
+                if kind == "unverifiable":
+                    abnormal_count += 1
+                if any(k != "case_singleton" for k in object_keys):
+                    rule_explicit_object_scoped.add(rule_id)
 
                 for obj_key in object_keys:
                     track_id = build_track_identity_id(
@@ -704,6 +790,10 @@ class RunningQCTrackingService:
                                     "track_status": "new",
                                     "historical_timeliness_defect": bool(timeliness),
                                     "missing_doc_resolved": bool(late_makeup),
+                                    "summary_text": summary_text,
+                                    "evidence_excerpt": evidence_excerpt,
+                                    "source_document": source_document,
+                                    "remediation_suggestion": remediation_suggestion,
                                 }
                             ]
                             row_data = {
@@ -798,6 +888,10 @@ class RunningQCTrackingService:
                                     "track_status": new_status,
                                     "historical_timeliness_defect": hist_time,
                                     "missing_doc_resolved": doc_resolved,
+                                    "summary_text": summary_text,
+                                    "evidence_excerpt": evidence_excerpt,
+                                    "source_document": source_document,
+                                    "remediation_suggestion": remediation_suggestion,
                                 },
                             )
                             updates = {
@@ -938,11 +1032,18 @@ class RunningQCTrackingService:
                 )
             ]
             counts = summarize_tracks_counts(projected_tracks, abnormal_count=abnormal_count)
+            # batch_tracks 严格反映本批次评价时点事实：若存在早于当前追踪的历史规则，用当时快照而非最新追踪行
+            non_stale_projected = [
+                t for t in projected_tracks if _safe_str(t.get("rule_id")).upper() not in stale_rule_ids
+            ]
+            batch_tracks = [*non_stale_projected, *stale_batch_tracks]
             return {
                 "skipped": False,
                 "roster_status": roster_status,
                 "counts": counts,
                 "tracks": projected_tracks,
+                "batch_tracks": batch_tracks,
+                "stale_rule_ids": sorted(stale_rule_ids),
             }
         except Exception:
             if owns_session:

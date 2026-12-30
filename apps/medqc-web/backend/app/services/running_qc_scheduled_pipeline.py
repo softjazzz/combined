@@ -95,8 +95,9 @@ def plan_running_hospital_shards(
     effective_shard_size = max(1, min(int(shard_size or RUNNING_BATCH_SHARD_SIZE), 1000))
     effective_max = max(1, min(int(max_records or RUNNING_BATCH_MAX_RECORDS), RUNNING_BATCH_MAX_RECORDS))
 
-    # 先识别 blocked_records（同时支持带 selection_index 的原始准入拒绝项与已带三坐标的阻断项），
-    # 严禁未通过准入核验的病例混入 eligible_cases
+    # 先识别 blocked_records：
+    # - 仅当阻断项尚未携带完整三键时，才按 selection_index 从原始 records 解析三键与索引（避免上游已切分后二次按旧下标误删有效病例）；
+    # - 已带完整三键的阻断项严格按三键去重隔离，绝不按列表下标二次剔除。
     blocked_indices: set[int] = set()
     blocked_tris: set[tuple[str, str, str]] = set()
     dedup_blocked: list[dict[str, Any]] = []
@@ -104,14 +105,21 @@ def plan_running_hospital_shards(
         if not isinstance(raw, Mapping):
             continue
         merged = dict(raw)
+        has_explicit_tri = all(_tri_key(merged))
         raw_idx = merged.get("selection_index")
-        if isinstance(raw_idx, int) and 0 <= raw_idx < len(records):
+        if (
+            not has_explicit_tri
+            and isinstance(raw_idx, int)
+            and 0 <= raw_idx < len(records)
+        ):
             cand = records[raw_idx]
             if isinstance(cand, Mapping):
                 blocked_indices.add(raw_idx)
+                rej_clean = {k: v for k, v in merged.items() if k != "selection_index"}
                 merged = {
                     **dict(cand),
-                    **merged,
+                    **rej_clean,
+                    "original_selection_index": raw_idx,
                     "roster_status": _safe_str(
                         cand.get("roster_status")
                         or merged.get("roster_status")
@@ -496,11 +504,66 @@ def sync_running_batch_to_tracking_and_analytics(
         if not is_running_qc_tracking_ready(session):
             return {"persisted": False, "reason": "tracking_tables_not_ready"}
 
-        # 先计算稳定 run_id（幂等键）
+        # 先计算稳定 run_id（幂等键）；若该 run_key 已冻结到达终态，直接幂等返回已冻结结果，
+        # 严禁跨日重复回调覆写历史 070/071 快照或用后续业务日状态/证据污染历史批次
+        import sqlalchemy as sa
         from .running_qc_tracking import _normalize_run_key, build_daily_run_id
 
         safe_run_key = _normalize_run_key(run_key)
         stable_run_id = build_daily_run_id(safe_run_key)
+
+        runs_tbl, _ = tracking._tables(session)
+        existing_run = (
+            session.execute(
+                sa.select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+            )
+            .mappings()
+            .first()
+        )
+        if (
+            existing_run is not None
+            and pending_shards <= 0
+            and _safe_str(existing_run.get("task_status")).lower()
+            in {"completed", "partial_failed", "failed"}
+        ):
+            frozen_snap_counts = {"case_snapshots": 0, "issue_snapshots": 0}
+            if is_running_qc_analytics_snapshots_ready(session):
+                case_tbl, issue_tbl = snapshots._tables(session)
+                frozen_snap_counts = {
+                    "case_snapshots": int(
+                        session.scalar(
+                            sa.select(sa.func.count())
+                            .select_from(case_tbl)
+                            .where(case_tbl.c.run_id == existing_run["id"])
+                        )
+                        or 0
+                    ),
+                    "issue_snapshots": int(
+                        session.scalar(
+                            sa.select(sa.func.count())
+                            .select_from(issue_tbl)
+                            .where(issue_tbl.c.run_id == existing_run["id"])
+                        )
+                        or 0
+                    ),
+                }
+            return {
+                "persisted": True,
+                "idempotent_replay": True,
+                "run_id": _safe_str(existing_run.get("id")),
+                "run_key": safe_run_key,
+                "task_status": _safe_str(existing_run.get("task_status")),
+                "counts": {
+                    "enrolled_cases": int(existing_run.get("enrolled_cases") or 0),
+                    "confirmed_issue_cases": int(existing_run.get("confirmed_issue_cases") or 0),
+                    "new_issues": int(existing_run.get("new_issues") or 0),
+                    "persisting_issues": int(existing_run.get("persisting_issues") or 0),
+                    "rectified_issues": int(existing_run.get("rectified_issues") or 0),
+                    "unverifiable_issues": int(existing_run.get("unverifiable_issues") or 0),
+                    "uncompleted_or_abnormal": int(existing_run.get("uncompleted_or_abnormal") or 0),
+                },
+                "snapshot_counts": frozen_snap_counts,
+            }
 
         all_case_snaps: list[dict[str, Any]] = []
         all_issue_snaps: list[dict[str, Any]] = []
@@ -559,7 +622,12 @@ def sync_running_batch_to_tracking_and_analytics(
                     evaluated_rule_ids=evaluated_rule_ids,
                     session=session,
                 )
-                tracks_for_case = list(track_res.get("tracks") or [])
+                # 优先采用按本批次截面冻结的 batch_tracks，避免迟到首次提交的历史批次借用未来日追踪行
+                tracks_for_case = list(
+                    track_res.get("batch_tracks")
+                    if track_res.get("batch_tracks") is not None
+                    else (track_res.get("tracks") or [])
+                )
 
             cs, iss_list = _build_case_and_issue_snapshots_for_eval(
                 case_meta=meta,

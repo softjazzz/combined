@@ -456,7 +456,7 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             continue
 
         history = [h for h in (tr.get("history") or []) if isinstance(h, Mapping)]
-        # 优先精确匹配 run_id；无精确匹配时仅允许当日无显式冲突 run_id 的记录，严禁借用其他批次（含手动复查）历史
+        # 优先精确匹配 run_id；无精确匹配时仅允许当日无显式冲突 run_id 且不晚于批次截止时刻的记录
         exact_run_matches = [
             h for h in history if run_id and _safe_str(h.get("run_id")) == run_id
         ]
@@ -471,6 +471,11 @@ def _project_fallback_cases_and_issues_from_legacy_run(
                 for h in history
                 if _safe_str(h.get("qc_date"))[:10] == qc_date
                 and not _safe_str(h.get("run_id"))
+                and (
+                    not cutoff
+                    or not _safe_str(h.get("checked_at"))
+                    or _safe_str(h.get("checked_at")) <= cutoff
+                )
             ]
             if not same_day_untagged:
                 continue
@@ -486,6 +491,34 @@ def _project_fallback_cases_and_issues_from_legacy_run(
         first_seen = _safe_str(tr.get("first_seen_date"), default=qc_date)[:10]
         age_days = compute_age_days(first_seen, qc_date)
         ev = tr.get("evidence") if isinstance(tr.get("evidence"), Mapping) else {}
+        # 严格按历史批次当时证据取值：绝不向历史日借用后续业务日覆盖后的最新 summary_text / evidence_excerpt
+        has_embedded_hist_evidence = any(
+            k in matched_hist
+            for k in ("summary_text", "evidence_excerpt", "source_document", "remediation_suggestion")
+        )
+        is_exact_latest_run = bool(
+            run_id
+            and _safe_str(tr.get("latest_run_id")) == run_id
+            and _safe_str(tr.get("last_checked_date"))[:10] == qc_date
+        )
+        if has_embedded_hist_evidence:
+            hist_summary = _safe_str(matched_hist.get("summary_text"))
+            hist_excerpt = _safe_str(matched_hist.get("evidence_excerpt"))
+            hist_source_doc = _safe_str(matched_hist.get("source_document")) or rm.get("source_document") or ""
+            hist_remediation = _safe_str(matched_hist.get("remediation_suggestion"))
+            hist_evidence_unverifiable = False
+        elif is_exact_latest_run:
+            hist_summary = _safe_str(tr.get("summary_text"))
+            hist_excerpt = _safe_str(ev.get("evidence_excerpt"))
+            hist_source_doc = _safe_str(ev.get("source_document")) or rm.get("source_document") or ""
+            hist_remediation = _safe_str(ev.get("remediation_suggestion"))
+            hist_evidence_unverifiable = False
+        else:
+            hist_summary = ""
+            hist_excerpt = ""
+            hist_source_doc = rm.get("source_document") or ""
+            hist_remediation = ""
+            hist_evidence_unverifiable = True
         issues.append(
             {
                 "id": f"fallback-issue:{run_id}:{tr.get('id')}",
@@ -509,7 +542,7 @@ def _project_fallback_cases_and_issues_from_legacy_run(
                 "is_trial": bool((cmeta or {}).get("is_trial", tr.get("is_trial"))),
                 "rule_id": rule_id,
                 "rule_name": _safe_str(tr.get("rule_name")) or rm.get("qc_point") or rule_id,
-                "source_document": _safe_str(ev.get("source_document")) or rm.get("source_document") or "",
+                "source_document": hist_source_doc,
                 "issue_object_key": _safe_str(tr.get("issue_object_key"), default="case_singleton"),
                 "issue_state": state,
                 "previous_state": "",
@@ -526,9 +559,10 @@ def _project_fallback_cases_and_issues_from_legacy_run(
                 "consecutive_days": int(tr.get("consecutive_days") or 1),
                 "historical_timeliness_defect": bool(matched_hist.get("historical_timeliness_defect", tr.get("historical_timeliness_defect"))),
                 "missing_doc_resolved": bool(matched_hist.get("missing_doc_resolved", tr.get("missing_doc_resolved"))),
-                "summary_text": _safe_str(tr.get("summary_text")),
-                "evidence_excerpt": _safe_str(ev.get("evidence_excerpt")),
-                "remediation_suggestion": _safe_str(ev.get("remediation_suggestion")),
+                "summary_text": hist_summary,
+                "evidence_excerpt": hist_excerpt,
+                "remediation_suggestion": hist_remediation,
+                "historical_evidence_unverifiable": hist_evidence_unverifiable,
             }
         )
     return cases, issues

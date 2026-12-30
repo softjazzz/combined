@@ -989,3 +989,417 @@ def test_r3_cross_day_manual_rejection_legacy_multi_inst_restricted_history_and_
     ]
     engine2.dispose()
     engine.dispose()
+
+
+def test_r4_dept_transfer_403_and_same_dept_control():
+    """R4 S1：转科后原科室主任（名单 A、单例最新归属 B）必须 403 拒绝且零执行零落账；A→A 对照正常通过。"""
+    import app.services.ward_assistant.access as access
+
+    engine, _factory, _snap_tables, tracking, _snapshots, roster, app = _build_manual_test_app()
+    row = roster["rows"][0]
+    row.update(status="VERIFIED", verified_inpatient=True, department="心血管内科")
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "director-a",
+        "username": "syn_dir_a",
+        "institute_id": INST,
+        "roles": ["dept_director"],
+        "department": "心血管内科",
+    }
+
+    captured: list[Any] = []
+
+    async def _fake_eval(case, **kw):
+        captured.append(case)
+        return [
+            {
+                "rule_id": RULE,
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "requirement_violated",
+                "customer_conclusion": "合成缺陷",
+            }
+        ]
+
+    # 1) A -> B 转科冲突：拒绝 403，零评价器调用，零追踪落库
+    def _read_transferred(source_id, ref=None, **kwargs):
+        snap = deepcopy(roster)
+        snap["rows"][0]["department"] = "呼吸内科" if ref is not None else "心血管内科"
+        return snap
+
+    app.state.running_roster_reader = _read_transferred
+    with (
+        TestClient(app) as client,
+        patch.object(
+            access,
+            "resolve_department_case_scope",
+            return_value=DepartmentCaseScope(institute_id=INST, department="心血管内科"),
+        ),
+        patch.object(workspace_router, "_evaluate_single_running_case", _fake_eval),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        resp_conflict = client.post(
+            "/api/v1/qc/running/jobs/manual",
+            json={"source_id": SRC, "record_refs": [REF], "rule_ids": [RULE], "evaluation_cutoff": CUT1},
+        )
+        assert resp_conflict.status_code == 403
+        assert len(captured) == 0
+        assert tracking.list_case_tracks(source_id=SRC, **REF) == []
+
+    # 2) A -> A 正常对照：200 通过且追踪归属心血管内科
+    def _read_same_dept(source_id, ref=None, **kwargs):
+        snap = deepcopy(roster)
+        snap["rows"][0]["department"] = "心血管内科"
+        return snap
+
+    app.state.running_roster_reader = _read_same_dept
+    with (
+        TestClient(app) as client,
+        patch.object(
+            access,
+            "resolve_department_case_scope",
+            return_value=DepartmentCaseScope(institute_id=INST, department="心血管内科"),
+        ),
+        patch.object(workspace_router, "_evaluate_single_running_case", _fake_eval),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        resp_ok = client.post(
+            "/api/v1/qc/running/jobs/manual",
+            json={"source_id": SRC, "record_refs": [REF], "rule_ids": [RULE], "evaluation_cutoff": CUT1},
+        )
+        assert resp_ok.status_code == 200, resp_ok.text
+        assert len(captured) == 1
+        trs = tracking.list_case_tracks(source_id=SRC, **REF)
+        assert len(trs) == 1 and trs[0]["department"] == "心血管内科"
+    engine.dispose()
+
+
+def test_r4_mixed_admission_reject_positions_zero_missing():
+    """R4 B1：拒绝项位于首位、中间、末尾（2/3/1002 例）均只分流一次，零漏检、零重叠、冻结分母守恒。"""
+    import asyncio
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from starlette.requests import Request as StarletteRequest
+    from app.routers import qc_sichuan as q_router
+    from app.services.daily_qc.contracts import RUNNING_BATCH_SHARD_SIZE
+
+    def _rows(n: int):
+        return [
+            {
+                "institute_id": INST,
+                "patient_id": f"P{i}",
+                "visit_id": f"V{i}",
+                "qc_admission_datetime": "2026-04-01T00:00:00+08:00",
+                "qc_scope": "running",
+                "qc_discharge_state": "inpatient",
+                "qc_scene_source": "synthetic",
+                "qc_scene_verified_at": CUT1,
+                "qc_scene_policy": "clinical-scene-admission-v1",
+                "qc_scene_reason": "verified_inpatient_state",
+                "qc_discharge_time_status": "missing",
+                "qc_allowed_scopes": ["all", "running"],
+            }
+            for i in range(n)
+        ]
+
+    for total_n, rej_idx, expected_shards in [
+        (2, 0, [1]),
+        (3, 1, [2]),
+        (3, 2, [2]),
+        (1002, 0, [500, 500, 1]),
+        (1002, 500, [500, 500, 1]),
+        (1002, 1001, [500, 500, 1]),
+    ]:
+        records = _rows(total_n)
+        records[rej_idx].update(qc_scope="unknown", qc_discharge_state="unknown", qc_allowed_scopes=[])
+        jobs: dict[str, dict[str, Any]] = {}
+        ws = object.__new__(q_router.CustomQCWorkspaceService)
+        ws.collect_records = lambda **kw: deepcopy(records)
+
+        def _create(**kw):
+            jid = f"J{len(jobs)}"
+            jobs[jid] = {**deepcopy(kw), "id": jid, "status": "queued", "child_job_ids": list(kw.get("child_job_ids") or [])}
+            return deepcopy(jobs[jid])
+
+        def _upd(*, parent_job_id, created_by, child_job_ids, child_summary=None):
+            jobs[parent_job_id]["child_job_ids"] = list(child_job_ids)
+            jobs[parent_job_id]["child_summary"] = dict(child_summary or {})
+            return deepcopy(jobs[parent_job_id])
+
+        ws.create_batch_job = _create
+        ws.get_batch_job = lambda *, job_id: deepcopy(jobs[job_id])
+        ws.update_parent_child_jobs = _upd
+
+        async def _run_admit():
+            req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+            payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+                rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+                rule_ids=[RULE],
+                scope="running",
+                run_mode="parallel",
+            )
+            origin = {
+                "run_id": f"r4-b1-{total_n}-{rej_idx}",
+                "plan_id": "plan-r4",
+                "scheduled_for": CUT1,
+                "institute_id": INST,
+                "max_records": 20000,
+                "trigger_mode": "scheduled",
+                "running_as_of": CUT1,
+                "qc_date": DAY1,
+                "shard_size": RUNNING_BATCH_SHARD_SIZE,
+                "source_id": SRC,
+            }
+            with ExitStack() as st:
+                st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+                for k, v in {
+                    "_sichuan_workspace_service": ws,
+                    "capture_catalog_snapshots_for_institutes": {},
+                    "assert_new_qc_task_dispatch_ready": None,
+                    "should_submit_detached_qc_task": False,
+                    "capture_luxian_0609_task_runtime": {},
+                    "capture_luxian_0609_task_settings": {},
+                    "assert_luxian_0609_customer_native_delivery_ready": None,
+                    "assert_luxian_0609_formal_package_plan_native_only": None,
+                    "build_luxian_0609_package_plan_from_settings": SimpleNamespace(compatibility_execution_rule_ids=[]),
+                    "load_luxian_0609_dependency_inventory": None,
+                }.items():
+                    st.enter_context(patch.object(q_router, k, return_value=v))
+                return await q_router.admit_workspace_batch_job(
+                    req,
+                    payload,
+                    {"id": "admin-1", "roles": ["admin"], "institute_id": INST},
+                    None,
+                    scheduled_origin=origin,
+                )
+
+        asyncio.run(_run_admit())
+        assert [j["total_records"] for j in jobs.values()] == expected_shards
+        executed_vids = {r["visit_id"] for j in jobs.values() for r in j["filters"]["record_refs"]}
+        blocked_vids = {r["visit_id"] for r in jobs["J0"]["filters"]["daily_schedule"]["blocked_cases"]}
+        expected_exec = {f"V{i}" for i in range(total_n)} - {f"V{rej_idx}"}
+        assert executed_vids == expected_exec
+        assert blocked_vids == {f"V{rej_idx}"}
+        assert executed_vids.isdisjoint(blocked_vids)
+        assert jobs["J0"]["filters"]["daily_schedule"]["frozen_total_records"] == total_n
+
+
+def test_r4_real_worker_failure_persists_070_071_and_canceled_attempt_is_blocked(monkeypatch):
+    """R4 B2：真实 worker 领取后异常失败必须写入 070/071；已取消任务失败不得触发落账。"""
+    import asyncio
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from uuid import uuid4
+
+    from sqlalchemy.pool import StaticPool
+    from starlette.requests import Request as StarletteRequest
+    from app.routers import qc_sichuan as q_router
+    from app.services import custom_qc_workspace_service as ws_mod
+    from app.services import sichuan_workspace_batch_worker as worker_mod
+    from app.services.daily_qc.contracts import RUNNING_BATCH_SHARD_SIZE
+
+    engine = sa.create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(ws_mod, "DB_SCHEMA_MODE", "single")
+    monkeypatch.setattr(ws_mod, "SessionLocal", factory)
+    monkeypatch.setattr("app.database.connection.SessionLocal", factory)
+
+    workspace = ws_mod.CustomQCWorkspaceService(readonly=True)
+    workspace._batch_job_table.create(engine)
+    workspace._record_result_envelope_table.create(engine)
+    create_running_qc_tracking_tables(engine)
+    snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+
+    one_row = [
+        {
+            "institute_id": INST,
+            "patient_id": "P_FAIL_1",
+            "visit_id": "V_FAIL_1",
+            "department": "心血管内科",
+            "attending_doctor": "张明医生",
+            "qc_admission_datetime": "2026-04-01T00:00:00+08:00",
+            "qc_scope": "running",
+            "qc_discharge_state": "inpatient",
+            "qc_scene_source": "synthetic",
+            "qc_scene_verified_at": CUT1,
+            "qc_scene_policy": "clinical-scene-admission-v1",
+            "qc_scene_reason": "verified_inpatient_state",
+            "qc_discharge_time_status": "missing",
+            "qc_allowed_scopes": ["all", "running"],
+        }
+    ]
+    workspace.collect_records = lambda **kw: deepcopy(one_row)
+
+    async def _admit_one():
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+        payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+            rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+            rule_ids=[RULE],
+            scope="running",
+            run_mode="parallel",
+        )
+        origin = {
+            "run_id": str(uuid4()),
+            "plan_id": "plan-r4-b2",
+            "scheduled_for": CUT1,
+            "institute_id": INST,
+            "max_records": 20000,
+            "trigger_mode": "scheduled",
+            "running_as_of": CUT1,
+            "qc_date": DAY1,
+            "shard_size": RUNNING_BATCH_SHARD_SIZE,
+            "source_id": SRC,
+        }
+        with ExitStack() as st:
+            st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+            st.enter_context(patch("app.services.clinical_sources.freeze", return_value=None))
+            for k, v in {
+                "_sichuan_workspace_service": workspace,
+                "capture_catalog_snapshots_for_institutes": {},
+                "assert_new_qc_task_dispatch_ready": None,
+                "should_submit_detached_qc_task": False,
+                "capture_luxian_0609_task_runtime": {},
+                "capture_luxian_0609_task_settings": {},
+                "assert_luxian_0609_customer_native_delivery_ready": None,
+                "assert_luxian_0609_formal_package_plan_native_only": None,
+                "build_luxian_0609_package_plan_from_settings": SimpleNamespace(compatibility_execution_rule_ids=[]),
+                "load_luxian_0609_dependency_inventory": None,
+            }.items():
+                st.enter_context(patch.object(q_router, k, return_value=v))
+            return await q_router.admit_workspace_batch_job(
+                req,
+                payload,
+                {"id": "admin-1", "roles": ["admin"], "institute_id": INST},
+                None,
+                scheduled_origin=origin,
+            )
+
+    admit_res = asyncio.run(_admit_one())
+    job_id = admit_res["data"]["id"]
+
+    async def _broken_provider():
+        raise RuntimeError("synthetic failure after claim")
+
+    with (
+        patch("app.services.clinical_sources.fixed_cdm", return_value=False),
+        patch.object(worker_mod, "get_product_activation_service", return_value=MagicMock()),
+    ):
+        asyncio.run(
+            worker_mod.run_sichuan_workspace_batch_job(
+                job_id, workspace=workspace, qc_service_provider=_broken_provider
+            )
+        )
+
+    assert workspace.get_batch_job(job_id=job_id)["status"] == "failed"
+    runs_070 = RunningQCTrackingService(factory).list_daily_runs(source_id=SRC)
+    assert len(runs_070) == 1 and runs_070[0]["task_status"] == "failed"
+    with factory() as ses:
+        assert ses.scalar(select(func.count()).select_from(snap_tables[0])) == 1
+        case_row = ses.execute(select(snap_tables[0])).mappings().first()
+        assert case_row["qc_execution_status"] == "failed"
+        assert ses.scalar(select(func.count()).select_from(snap_tables[1])) == 0
+
+    # 对照：已取消任务即便调用 fail_batch_job 也必须返回 False，不写入新 070/071
+    cancel_res = asyncio.run(_admit_one())
+    cancel_jid = cancel_res["data"]["id"]
+    workspace.cancel_batch_job(job_id=cancel_jid, created_by="admin-1")
+    assert workspace.fail_batch_job(job_id=cancel_jid, error_message="late_error") is False
+    assert len(RunningQCTrackingService(factory).list_daily_runs(source_id=SRC)) == 1
+    engine.dispose()
+
+
+def test_r4_historical_evidence_isolation_cross_day_replay_and_late_first_submission():
+    """R4 S2 & B3：无 071 回退绝不借用未来日证据；已冻结历史批次跨日重放完全幂等；迟到首交历史批次按当时事实计算且不倒写当前追踪。"""
+    engine, factory = _make_sqlite_env()
+    snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+    tracking = RunningQCTrackingService(factory)
+    meta = {**REF, "verified_inpatient": True, "roster_status": "VERIFIED"}
+
+    def _save(day_num: int, bcode: str, *, run_key_override: str | None = None):
+        c_ts = [CUT1, CUT2, CUT3][day_num - 1]
+        rk = run_key_override or f"scheduled-{day_num}"
+        it = {
+            **REF,
+            "rule_id": RULE,
+            "status": "non_compliant" if bcode == "S02" else "compliant",
+            "business_status_code": bcode,
+            "reason_code": "requirement_violated" if bcode == "S02" else "requirement_satisfied",
+            "customer_conclusion": f"Summary day{day_num}",
+            "evidence_excerpt": f"Evidence day{day_num}",
+        }
+        return sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key=rk,
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=c_ts[:10],
+            evaluation_cutoff=c_ts,
+            evaluated_rule_ids=[RULE],
+            frozen_cases=[meta],
+            items=[it],
+        )
+
+    # Day 1 写入 + 立即重放 + Day 2 持续 + Day 1 重放 + Day 3 整改 + Day 1 重放
+    r1_first = _save(1, "S02")
+    r1_dup = _save(1, "S02")
+    assert r1_dup["counts"] == r1_first["counts"] and r1_dup.get("idempotent_replay") is True
+
+    _save(2, "S02")
+
+    # S2：Day 2 更新追踪后，无 071 回退查 Day 1 仍准确返回 Day 1 证据（绝非 Summary day2 / Evidence day2）
+    tr = tracking.list_case_tracks(source_id=SRC, **REF)[0]
+    first_hist = tr["history"][0]
+    legacy_run = {
+        "id": first_hist["run_id"],
+        "qc_date": DAY1,
+        "evaluation_cutoff": CUT1,
+        "source_id": SRC,
+        "institute_id": INST,
+        "summary": {"case_snapshots": [REF]},
+        "trigger_mode": "scheduled",
+        "task_status": "completed",
+    }
+    proj_issues = analytics_svc._project_fallback_cases_and_issues_from_legacy_run(legacy_run, [tr])[1]
+    assert [(x["qc_date"], x["summary_text"], x["evidence_excerpt"]) for x in proj_issues] == [
+        (DAY1, "Summary day1", "Evidence day1")
+    ]
+    # S2 兼容旧历史行（无内嵌证据字段）：严禁借用当前追踪 Day 2 摘要与引文，标记 historical_evidence_unverifiable=True
+    stripped_tr = deepcopy(tr)
+    for k in ("summary_text", "evidence_excerpt", "source_document", "remediation_suggestion"):
+        stripped_tr["history"][0].pop(k, None)
+    proj_stripped = analytics_svc._project_fallback_cases_and_issues_from_legacy_run(legacy_run, [stripped_tr])[1]
+    assert proj_stripped[0]["summary_text"] == ""
+    assert proj_stripped[0]["evidence_excerpt"] == ""
+    assert proj_stripped[0]["historical_evidence_unverifiable"] is True
+
+    # B3：Day 2 后重放 Day 1 -> Day 1 冻结统计与 071 快照纹丝不动
+    r1_after_d2 = _save(1, "S02")
+    assert r1_after_d2["counts"]["new_issues"] == 1
+    assert r1_after_d2["counts"]["persisting_issues"] == 0
+
+    _save(3, "S01")
+    # B3：Day 3 整改后再重放 Day 1 -> Day 1 确认问题数仍为 1，071 首日快照仍为 (2026-04-11, new, Evidence day1)
+    r1_after_d3 = _save(1, "S02")
+    assert r1_after_d3["counts"]["confirmed_issue_cases"] == 1
+    assert r1_after_d3["counts"]["new_issues"] == 1
+    with factory() as ses:
+        d1_rows = [
+            (str(r["qc_date"]), r["issue_state"], r["evidence_excerpt"])
+            for r in ses.execute(select(snap_tables[1]).where(snap_tables[1].c.qc_date == DAY1)).mappings()
+        ]
+    assert d1_rows == [(DAY1, "new", "Evidence day1")]
+
+    # B3 迟到但首次提交的旧批次（全新 run_key）：按当时事实入账，不借用 Day 3 状态，且不倒写当前 Day 3 rectified 追踪
+    late_first = _save(1, "S02", run_key_override="scheduled-1-late-first")
+    assert late_first["counts"]["confirmed_issue_cases"] == 1
+    assert late_first["counts"]["new_issues"] == 1
+    tr_after_late = tracking.list_case_tracks(source_id=SRC, **REF)[0]
+    assert tr_after_late["track_status"] == "rectified"
+    assert tr_after_late["last_checked_date"] == CUT3[:10]
+    engine.dispose()

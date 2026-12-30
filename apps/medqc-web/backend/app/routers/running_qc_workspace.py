@@ -1417,7 +1417,7 @@ async def create_manual_running_qc_job(
             )
             continue
 
-        # 评价与写入前整批预检快照来源与显式截面一致性，杜绝多病例批次中部分跨日入账
+        # 评价与写入前整批预检：校验单例快照来源、显式截面及最终实时归属权限（防转科后原科室越权执行）
         pre_snap = await run_in_threadpool(
             _read_roster_snapshot,
             request,
@@ -1425,6 +1425,8 @@ async def create_manual_running_qc_job(
             ref,
             payload.evaluation_cutoff,
         )
+        effective_rec = rec
+        effective_roster_status = roster_status
         if isinstance(pre_snap, Mapping):
             snap_source = _safe_str(pre_snap.get("source_id"))
             if snap_source and snap_source != resolved_source:
@@ -1446,7 +1448,61 @@ async def create_manual_running_qc_job(
                             f"（{_safe_str(pre_snap.get('as_of'))}）不一致，已拒绝跨日执行与入账"
                         ),
                     )
-        prepared_eligible.append((ref, rec, roster_status, pre_snap))
+            single_matches = [
+                r
+                for r in (pre_snap.get("rows") or [])
+                if isinstance(r, Mapping)
+                and _safe_str(r.get("institute_id")) == ref.institute_id
+                and _safe_str(r.get("patient_id")) == ref.patient_id
+                and _safe_str(r.get("visit_id")) == ref.visit_id
+            ]
+            if len(single_matches) == 1:
+                live_rec = _normalize_roster_row(
+                    single_matches[0],
+                    source_id=resolved_source,
+                    as_of=_safe_str(pre_snap.get("as_of"), default=default_cutoff),
+                )
+                # 严格按最终用于评价的单例快照归属复核角色/科室/医生权限，禁止沿用陈旧名单科室放行
+                if not _case_allowed_for_actor(live_rec, actor=actor, case_scope=case_scope):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"病历 {ref.visit_id} 当前归属与授权范围不一致（可能已转科或权限变更），已拒绝执行",
+                    )
+                live_status = _safe_str(live_rec.get("roster_status"), default=roster_status).upper()
+                if live_status in _BLOCKED_ROSTER_STATUSES or live_status not in _ELIGIBLE_ROSTER_STATUSES:
+                    blocked_cases.append(
+                        {
+                            "record_ref": ref.as_dict(),
+                            "roster_status": live_status,
+                            "reason": f"病历最新在院状态为 {live_status}，已拦截运行质控",
+                        }
+                    )
+                    continue
+                merged_rec = dict(rec)
+                for attr_field in (
+                    "bed_no",
+                    "bed_reliable",
+                    "patient_name",
+                    "sex",
+                    "age",
+                    "inpat_no",
+                    "department",
+                    "department_confidence",
+                    "attending_doctor",
+                    "admission_date",
+                    "admission_datetime",
+                    "los_days",
+                ):
+                    if live_rec.get(attr_field) not in (None, ""):
+                        merged_rec[attr_field] = live_rec[attr_field]
+                merged_rec["department"] = live_rec["department"]
+                merged_rec["attending_doctor"] = live_rec["attending_doctor"]
+                merged_rec["roster_status"] = live_status
+                merged_rec["verified_inpatient"] = live_rec["verified_inpatient"]
+                merged_rec["is_trial"] = live_rec["is_trial"]
+                effective_rec = merged_rec
+                effective_roster_status = live_status
+        prepared_eligible.append((ref, effective_rec, effective_roster_status, pre_snap))
 
     for ref, rec, roster_status, pre_snap in prepared_eligible:
         is_trial = not bool(rec.get("verified_inpatient"))

@@ -4271,7 +4271,7 @@ async def _run_batch_attempt(
             await progress_writer.close_and_drain(drop_pending=True)
         failure = safe_exception_failure(exc)
         logger.error("四川规则批量任务执行失败: reason_code=%s", failure["reason_code"])
-        workspace.fail_batch_job(
+        failed_committed = workspace.fail_batch_job(
             job_id=job_id, error_message=failure["error"], execution_error=failure,
             **(
                 attempt_kwargs if attempt_filters_json is not None
@@ -4281,13 +4281,9 @@ async def _run_batch_attempt(
                 } if formal_0609_job else {}
             ),
         )
-        if not (
-            hasattr(workspace, "is_batch_job_canceled_or_missing")
-            and workspace.is_batch_job_canceled_or_missing(
-                job_id=job_id,
-                **({"attempt_filters_json": attempt_filters_json} if attempt_filters_json is not None else {}),
-            )
-        ):
+        # 仅当当前执行尝试成功提交 failed 终态（非已取消/过期尝试）时触发 070/071 落账；
+        # 绝不在 fail_batch_job 之后调用仅认 running 状态的守卫，避免合法失败任务漏账
+        if failed_committed is not False:
             try:
                 from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
 
