@@ -83,6 +83,60 @@ class RunningHospitalShardPlan:
     shard_size: int
 
 
+def resolve_running_case_cohort(
+    record: Mapping[str, Any],
+) -> tuple[str, bool, bool]:
+    """运行病历身份与正式/试评队列统一裁决（供定时准入、冻结分母、070/071 落账共用）。
+
+    返回 ``(roster_status, verified_inpatient, is_trial)``。
+    原则：无可信正式在院资格证明时，绝不默认归为正式在院（宁可归入隔离试评）。
+    """
+    raw_status = _safe_str(record.get("roster_status") or record.get("status")).upper()
+    if raw_status in {"OUT", "CONFLICT", "LEAVING", "NEW", "POSSIBLE", "OBSERVATION_ONLY"}:
+        return raw_status, False, True
+
+    explicit_is_trial = record.get("is_trial") if isinstance(record.get("is_trial"), bool) else None
+    explicit_verified = (
+        record.get("verified_inpatient")
+        if isinstance(record.get("verified_inpatient"), bool)
+        else None
+    )
+    scene_reason = _safe_str(record.get("qc_scene_reason")).lower()
+    scene_source = _safe_str(record.get("qc_scene_source")).lower()
+
+    if (
+        explicit_is_trial is True
+        or explicit_verified is False
+        or raw_status == "HIGH"
+        or scene_reason == "trial_only"
+        or (scene_source == "clinical_roster_v1" and explicit_verified is not True and raw_status != "VERIFIED")
+    ):
+        return (raw_status or "HIGH"), False, True
+
+    if (
+        explicit_verified is True
+        or raw_status == "VERIFIED"
+        or (scene_reason == "verified_inpatient_state" and explicit_is_trial is not True)
+    ):
+        return "VERIFIED", True, False
+
+    # 无任何可信正式资格标记时，严格禁止静默升级为正式在院
+    return (raw_status or "HIGH"), False, True
+
+
+def _is_observation_only_blocked(meta: Mapping[str, Any]) -> bool:
+    if bool(meta.get("observation_only")):
+        return True
+    code = _safe_str(meta.get("code"))
+    if code in {
+        "missing_admission_basis",
+        "future_admission_after_cutoff",
+        "future_verification_after_cutoff",
+    } or code.startswith("roster_status_not_executable:"):
+        return True
+    return _safe_str(meta.get("roster_status")).upper() == "OBSERVATION_ONLY"
+
+
 def plan_running_hospital_shards(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -90,6 +144,7 @@ def plan_running_hospital_shards(
     blocked_records: Sequence[Mapping[str, Any]] = (),
     shard_size: int = RUNNING_BATCH_SHARD_SIZE,
     max_records: int = RUNNING_BATCH_MAX_RECORDS,
+    evaluation_cutoff: Optional[str] = None,
 ) -> RunningHospitalShardPlan:
     """冻结整院分母（先隔离未通过准入的病例，再按三坐标跨片去重并受控分片），避免 >1,000 例整批被拒。"""
     effective_shard_size = max(1, min(int(shard_size or RUNNING_BATCH_SHARD_SIZE), 1000))
@@ -147,7 +202,9 @@ def plan_running_hospital_shards(
         tri = _tri_key(raw)
         if not all(tri) or tri in blocked_tris or tri in seen_eligible:
             continue
-        ok_basis, basis_reason = has_running_admission_basis(raw)
+        ok_basis, basis_reason = has_running_admission_basis(
+            raw, evaluation_cutoff=evaluation_cutoff
+        )
         if not ok_basis:
             blocked_tris.add(tri)
             dedup_blocked.append(
@@ -163,7 +220,7 @@ def plan_running_hospital_shards(
         dedup_eligible.append(dict(raw))
 
     non_observation_blocked = sum(
-        1 for b in dedup_blocked if not bool(b.get("observation_only"))
+        1 for b in dedup_blocked if not _is_observation_only_blocked(b)
     )
     total_frozen = len(dedup_eligible) + non_observation_blocked
     if total_frozen > effective_max:
@@ -212,19 +269,7 @@ def _build_case_and_issue_snapshots_for_eval(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     tri = _tri_key(case_meta)
     iid, pid, vid = tri
-    roster_status = _safe_str(
-        case_meta.get("roster_status") or case_meta.get("status"), default="VERIFIED"
-    ).upper()
-    verified_inpatient = (
-        bool(case_meta["verified_inpatient"])
-        if "verified_inpatient" in case_meta
-        else roster_status == "VERIFIED"
-    )
-    is_trial = (
-        bool(case_meta["is_trial"])
-        if "is_trial" in case_meta
-        else (not verified_inpatient)
-    )
+    roster_status, verified_inpatient, is_trial = resolve_running_case_cohort(case_meta)
     dept = _safe_str(case_meta.get("department"))
     dept_verified = (
         bool(case_meta["department_verified"])
@@ -592,17 +637,7 @@ def sync_running_batch_to_tracking_and_analytics(
             iid, pid, vid = tri
             case_items = items_by_tri.get(tri, [])
             case_fails = failed_by_tri.get(tri, [])
-            roster_status = _safe_str(
-                meta.get("roster_status") or meta.get("status"), default="VERIFIED"
-            ).upper()
-            verified_inpatient = (
-                bool(meta["verified_inpatient"])
-                if "verified_inpatient" in meta
-                else roster_status == "VERIFIED"
-            )
-            is_trial = (
-                bool(meta["is_trial"]) if "is_trial" in meta else (not verified_inpatient)
-            )
+            roster_status, verified_inpatient, is_trial = resolve_running_case_cohort(meta)
 
             if case_items and not case_fails:
                 exec_status = "completed"
@@ -659,7 +694,24 @@ def sync_running_batch_to_tracking_and_analytics(
             all_case_snaps.append(cs)
             all_issue_snaps.extend(iss_list)
 
+        observation_only_cases: list[dict[str, Any]] = []
+        non_observation_blocked_count = 0
         for tri, bmeta in blocked_by_tri.items():
+            # 观察对象（缺入院依据、截止时刻后入院/核验、NEW 未可执行等）仅保留观察原因，
+            # 严禁进入 070 enrolled_cases 及正式/试评 071 评价分母
+            if _is_observation_only_blocked(bmeta):
+                observation_only_cases.append(
+                    {
+                        "institute_id": tri[0],
+                        "patient_id": tri[1],
+                        "visit_id": tri[2],
+                        "code": _safe_str(bmeta.get("code"), default="missing_admission_basis"),
+                        "reason": _safe_str(bmeta.get("reason") or bmeta.get("code"), default="observation_only"),
+                        "roster_status": _safe_str(bmeta.get("roster_status"), default="OBSERVATION_ONLY"),
+                    }
+                )
+                continue
+            non_observation_blocked_count += 1
             cs, _ = _build_case_and_issue_snapshots_for_eval(
                 case_meta={**bmeta, "roster_status": _safe_str(bmeta.get("roster_status"), default="CONFLICT")},
                 items=[],
@@ -696,8 +748,10 @@ def sync_running_batch_to_tracking_and_analytics(
             + sum(int(c.get("abnormal_count") or 0) for c in all_case_snaps),
         }
         warnings: list[str] = []
-        if blocked_by_tri:
-            warnings.append(f"冻结在院分母中有 {len(blocked_by_tri)} 例未通过场景/在院准入核验，已隔离不计入执行。")
+        if non_observation_blocked_count:
+            warnings.append(f"冻结在院分母中有 {non_observation_blocked_count} 例未通过场景/在院准入核验，已隔离不计入执行。")
+        if observation_only_cases:
+            warnings.append(f"已将 {len(observation_only_cases)} 例无有效入院依据或未达截面准入病例置为仅观察，不计入执行与评价分母。")
         if failed_cases or partial_cases:
             warnings.append(f"本批次存在 {failed_cases} 例失败、{partial_cases} 例部分失败，已如实记录未隐藏。")
         if any(bool(c.get("is_trial")) for c in all_case_snaps):
@@ -709,7 +763,9 @@ def sync_running_batch_to_tracking_and_analytics(
             "completed_cases": completed_cases,
             "partial_failed_cases": partial_cases,
             "failed_cases": failed_cases,
-            "blocked_cases_count": len(blocked_by_tri),
+            "blocked_cases_count": non_observation_blocked_count,
+            "observation_only_cases_count": len(observation_only_cases),
+            "observation_only_cases": observation_only_cases,
         }
         if shard_summary:
             summary_payload["shards"] = dict(shard_summary)

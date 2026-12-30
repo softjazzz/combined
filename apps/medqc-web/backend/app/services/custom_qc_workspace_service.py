@@ -3510,6 +3510,7 @@ class CustomQCWorkspaceService:
         record_refs: Optional[Sequence[CaseRefInput]] = None,
         sync_scope: Optional[str] = None,
         institute_id: Optional[str] = None,
+        running_as_of: Optional[str] = None,
         verified_aliases: frozenset[CaseRef] = frozenset(),
         _private_identity_collector: Callable[[str, Any], None] | None = None,
     ) -> List[Dict[str, Any]]:

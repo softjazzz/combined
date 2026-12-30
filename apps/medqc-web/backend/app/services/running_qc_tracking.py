@@ -1302,7 +1302,18 @@ class RunningQCTrackingService:
                                 "latest_envelope_id": ctx.envelope_id,
                                 "department": _safe_str(ctx.department, max_len=128) or _safe_str(existing.get("department")),
                                 "attending_doctor": _safe_str(ctx.attending_doctor, max_len=128) or _safe_str(existing.get("attending_doctor")),
-                                "summary_text": summary_text or _safe_str(existing.get("summary_text")),
+                                "summary_text": (
+                                    summary_text
+                                    if (
+                                        summary_text
+                                        or evidence_excerpt
+                                        or (
+                                            _safe_str(ctx.department)
+                                            and _safe_str(ctx.department) != _safe_str(existing.get("department"))
+                                        )
+                                    )
+                                    else _safe_str(existing.get("summary_text"))
+                                ),
                                 "evidence_json": _safe_json_dumps(evidence_payload),
                                 "history_json": _safe_json_dumps(history),
                                 "updated_at": now,
@@ -1654,14 +1665,24 @@ class RunningQCTrackingService:
                 )
             ]
             counts = summarize_tracks_counts(projected_tracks, abnormal_count=abnormal_count)
-            # batch_tracks 严格反映本批次评价时点事实与当次证据：
+            # batch_tracks 严格反映本批次实际参评规则与对象的当次事实及当次证据：
+            # - 未参与本批次评价的历史规则（例如转科后仅局部复查另一规则）绝不混入本次批次快照或被重标科室；
             # - 迟到规则使用 stale_batch_tracks（不借用未来日追踪）；
             # - 当次状态转为 rectified/unverifiable 的规则使用本次复查证据（不冒用首日旧缺陷引文）
+            evaluated_in_batch = {
+                _safe_str(r).upper() for r in (evaluated_set | set(rule_eval_kinds.keys())) if _safe_str(r)
+            }
             non_stale_projected: list[dict[str, Any]] = []
             for t in projected_tracks:
-                if _safe_str(t.get("rule_id")).upper() in stale_rule_ids:
+                t_rid = _safe_str(t.get("rule_id")).upper()
+                t_id = _safe_str(t.get("id"))
+                if t_rid in stale_rule_ids:
                     continue
-                override = batch_evidence_overrides.get(_safe_str(t.get("id")))
+                if t_rid not in evaluated_in_batch:
+                    continue
+                if t_id not in touched_ids and t_id not in batch_evidence_overrides:
+                    continue
+                override = batch_evidence_overrides.get(t_id)
                 if override is not None:
                     non_stale_projected.append(
                         {

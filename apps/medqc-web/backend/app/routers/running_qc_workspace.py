@@ -492,9 +492,8 @@ def _build_merged_records_dataset(
         ]
         selected_run = scheduled_runs[0] if scheduled_runs else all_runs[0]
 
-    has_live_roster_reader = getattr(request.app.state, "running_roster_reader", None) is not None
     is_restricted_scope = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
-    if not qc_date and has_live_roster_reader and is_restricted_scope:
+    if not qc_date and is_restricted_scope:
         try:
             roster_snapshot = _read_roster_snapshot(
                 request, source_id, None, raise_on_error=True
@@ -502,12 +501,12 @@ def _build_merged_records_dataset(
         except Exception:
             raise HTTPException(
                 status_code=503,
-                detail="权威在院底册读取失败，已拒绝受限访问",
+                detail="权威在院底册读取失败，已拒绝受限实时访问",
             )
         if not isinstance(roster_snapshot, Mapping):
             raise HTTPException(
                 status_code=503,
-                detail="权威在院底册不可用，已拒绝受限访问",
+                detail="权威在院底册不可用，已拒绝受限实时访问",
             )
     else:
         roster_snapshot = _read_roster_snapshot(request, source_id, None)
@@ -1098,8 +1097,7 @@ async def get_running_qc_record_tracking(
     iid, pid, vid = case_row["institute_id"], case_row["patient_id"], case_row["visit_id"]
 
     # 读取端再按单例权威快照复核当前归属权限（防止名单与单例存在转科/归属变更时间差；
-    # 受限科室/医生用户若权威归属复核超时、异常或无结果，一律 Fail-Closed 拒绝放行）
-    has_roster_reader = getattr(request.app.state, "running_roster_reader", None) is not None
+    # 受限科室/医生用户在权威底册未配置、超时、异常或无结果时，一律 Fail-Closed 拒绝放行）
     is_scoped_viewer = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
     try:
         live_single_snap = await run_in_threadpool(
@@ -1107,20 +1105,20 @@ async def get_running_qc_record_tracking(
                 request,
                 resolved_source,
                 CaseRef(iid, pid, vid),
-                raise_on_error=bool(has_roster_reader and is_scoped_viewer),
+                raise_on_error=is_scoped_viewer,
             )
         )
     except Exception:
         if is_scoped_viewer:
             raise HTTPException(
                 status_code=503,
-                detail="权威在院归属复核暂不可用，已拒绝受限访问",
+                detail="权威在院归属复核暂不可用，已拒绝受限实时访问",
             )
         live_single_snap = None
-    if has_roster_reader and is_scoped_viewer and not isinstance(live_single_snap, Mapping):
+    if is_scoped_viewer and not isinstance(live_single_snap, Mapping):
         raise HTTPException(
             status_code=503,
-            detail="权威在院归属复核失败，已拒绝受限访问",
+            detail="权威在院归属复核失败，已拒绝受限实时访问",
         )
     if isinstance(live_single_snap, Mapping):
         live_single_matches = [

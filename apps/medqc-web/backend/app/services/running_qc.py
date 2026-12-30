@@ -489,6 +489,7 @@ class TrialCase:
     is_trial: bool = True
     admission_basis_type: str = "AB"
     has_admission_basis: bool = True
+    has_registration_source: bool = True
     content_eligible: bool = True
     time_eligible: bool = True
     admission_gate_reason: str = ""
@@ -497,8 +498,9 @@ class TrialCase:
     def is_source_complete(self, source_key: str) -> bool:
         """精确核验指定来源在 ``cutoff`` 时刻是否已获完整覆盖证明。"""
 
+        if source_key == "inpat_registration":
+            return bool(self.has_registration_source and self.admission is not None)
         if source_key in {
-            "inpat_registration",
             CURRENT_VISIT_DISCHARGE_HORIZON_SOURCE_KEY,
             "discharge_record",
         }:
@@ -611,7 +613,7 @@ class TrialCase:
         cutoff_local = hospital_business_time(self.cutoff)
 
         if source_key == "inpat_registration":
-            if not self.admission:
+            if not self.has_registration_source or not self.admission:
                 raise SourceEvidenceUnavailable()
             rows = [
                 {
@@ -1098,15 +1100,40 @@ def load_running_case(
                 }
             )
 
-    # 业务侧独立强制入院依据准入核验（不盲信上游 status=VERIFIED/HIGH）：
-    # 须具备有效非空入院记录（materials 或 content_only_materials）或可靠秒级入院登记时间之一
-    has_valid_admission_doc = any(
+    # 业务侧独立强制入院依据准入核验（不盲信上游 status=VERIFIED/HIGH，也不把文书时间当作独立登记证明）：
+    # - A 依据必须实际存在有效非空 admission_record（materials 或 content_only_materials）；
+    # - B 依据在显式提供 admission_basis 时必须声明 inpat_registration 来源且时间可信（time_trusted & time_eligible & 秒级）；
+    # - 时限资格（time_eligible）与登记来源（has_registration_source）分离，严禁为仅 A 类病例虚构 inpat_registration 行。
+    has_valid_a = any(
         isinstance(d, Mapping) and bool(d)
         for d in documents.get("admission_record", [])
     )
-    has_reliable_admission_time = admission is not None
     raw_basis = row.get("admission_basis")
-    explicit_ineligible = isinstance(raw_basis, Mapping) and (
+    has_explicit_basis = isinstance(raw_basis, Mapping)
+    basis_time_trusted = (
+        raw_basis.get("time_trusted") is not False if has_explicit_basis else True
+    )
+    time_eligible = bool(
+        admission is not None
+        and basis_time_trusted
+        and row.get("time_eligible") is not False
+    )
+    if has_explicit_basis:
+        raw_sources = raw_basis.get("sources")
+        declared_sources = (
+            {str(s or "").strip().lower() for s in raw_sources}
+            if isinstance(raw_sources, Sequence) and not isinstance(raw_sources, (str, bytes))
+            else set()
+        )
+        has_registration_source = bool(
+            "inpat_registration" in declared_sources and time_eligible
+        )
+        has_valid_b = has_registration_source
+    else:
+        has_registration_source = bool(admission is not None and time_eligible)
+        has_valid_b = has_registration_source
+
+    explicit_ineligible = has_explicit_basis and (
         raw_basis.get("eligible") is False
         or str(raw_basis.get("type") or "").strip().lower() == "none"
     )
@@ -1114,21 +1141,18 @@ def load_running_case(
         has_admission_basis = False
         admission_basis_type = "none"
     else:
-        has_admission_basis = has_valid_admission_doc or has_reliable_admission_time
+        has_admission_basis = has_valid_a or has_valid_b
         admission_basis_type = (
             "AB"
-            if (has_valid_admission_doc and has_reliable_admission_time)
+            if (has_valid_a and has_valid_b)
             else "A"
-            if has_valid_admission_doc
+            if has_valid_a
             else "B"
-            if has_reliable_admission_time
+            if has_valid_b
             else "none"
         )
     content_eligible = has_admission_basis and (
         row.get("content_eligible") is not False
-    )
-    time_eligible = has_reliable_admission_time and (
-        row.get("time_eligible") is not False
     )
     admission_gate_reason = "" if has_admission_basis else "missing_admission_basis"
 
@@ -1174,6 +1198,7 @@ def load_running_case(
         is_trial=is_trial,
         admission_basis_type=admission_basis_type,
         has_admission_basis=has_admission_basis,
+        has_registration_source=has_registration_source,
         content_eligible=content_eligible,
         time_eligible=time_eligible,
         admission_gate_reason=admission_gate_reason,
@@ -1502,6 +1527,7 @@ def build_rule_cache_key(
         if src == "evaluation_context.horizon":
             continue
         if src == "inpat_registration":
+            has_reg = bool(case.has_registration_source and case.admission is not None)
             materials_by_source[src] = (
                 [
                     {
@@ -1518,10 +1544,10 @@ def build_rule_cache_key(
                         },
                     }
                 ]
-                if case.admission
+                if has_reg
                 else []
             )
-            coverage_by_source[src] = {"complete": bool(case.admission), "status": "complete" if case.admission else "empty"}
+            coverage_by_source[src] = {"complete": has_reg, "status": "complete" if has_reg else "empty"}
             continue
         if src in case.material_revisions:
             materials_by_source[src] = case.material_revisions[src]

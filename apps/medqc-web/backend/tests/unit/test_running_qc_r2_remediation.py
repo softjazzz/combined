@@ -421,11 +421,11 @@ def test_b5_b6_schedule_validation_and_1001_case_sharding_partial_failure_e2e_da
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     shard0_refs = [
-        {"institute_id": INST, "patient_id": "P001", "visit_id": "V001", "department": "心血管内科", "attending_doctor": "张明医生"},
-        {"institute_id": INST, "patient_id": "P002", "visit_id": "V002", "department": "呼吸内科", "attending_doctor": "李敏医生"},
+        {"institute_id": INST, "patient_id": "P001", "visit_id": "V001", "department": "心血管内科", "attending_doctor": "张明医生", "roster_status": "VERIFIED", "verified_inpatient": True, "is_trial": False},
+        {"institute_id": INST, "patient_id": "P002", "visit_id": "V002", "department": "呼吸内科", "attending_doctor": "李敏医生", "roster_status": "VERIFIED", "verified_inpatient": True, "is_trial": False},
     ]
     shard1_refs = [
-        {"institute_id": INST, "patient_id": "P003", "visit_id": "V003", "department": "骨科", "attending_doctor": "王芳医生"},
+        {"institute_id": INST, "patient_id": "P003", "visit_id": "V003", "department": "骨科", "attending_doctor": "王芳医生", "roster_status": "VERIFIED", "verified_inpatient": True, "is_trial": False},
     ]
     shard0_items = [
         {
@@ -2765,3 +2765,484 @@ def test_r6_v6_e2e_frozen_snapshot_admission_eval_070_071_analytics_and_abnormal
     assert formal_dash["overview"]["inpatient_cases"] == 0
     assert trial_dash["overview"]["inpatient_cases"] == 3
     engine.dispose()
+
+
+def test_r7_scheduled_cutoff_trial_cohort_and_observation_exclusion():
+    """R7 P0-1 / P0-2 / P1-1 回归：午夜截止冻结（拒收 01:00 入院与 NEW）、试评身份贯穿分片与 070/071 隔离、仅观察病例不污染 070/071。"""
+    import asyncio
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from sqlalchemy.pool import StaticPool
+    from starlette.requests import Request as StarletteRequest
+    from app.routers import qc_sichuan as q_router
+    from app.services import running_qc_analytics as analytics_mod
+    from app.services import running_qc_scheduled_pipeline as pipe
+    from app.services.daily_qc.contracts import RUNNING_BATCH_SHARD_SIZE
+
+    def _run_scheduled_case(mode: str) -> dict[str, Any]:
+        engine = sa.create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}, future=True)
+        factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        create_running_qc_tracking_tables(engine)
+        snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+        tracking = RunningQCTrackingService(factory)
+
+        ws = object.__new__(q_router.CustomQCWorkspaceService)
+        ws._session_factory = factory
+        jobs: dict[str, dict[str, Any]] = {}
+        seen_collect_kwargs: list[dict[str, Any]] = []
+
+        def _create(**kw):
+            jid = f"J{len(jobs)}"
+            jobs[jid] = {**deepcopy(kw), "id": jid, "status": "completed", "items": [], "failed_records": []}
+            return deepcopy(jobs[jid])
+
+        ws.create_batch_job = _create
+        ws.get_batch_job = lambda *, job_id: deepcopy(jobs[job_id])
+        ws.update_parent_child_jobs = lambda *, parent_job_id, created_by, child_job_ids, child_summary: deepcopy(jobs[parent_job_id])
+
+        if mode == "future":
+            recs = [
+                {
+                    "institute_id": INST,
+                    "patient_id": "P_FUT",
+                    "visit_id": "V_FUT",
+                    "qc_admission_datetime": "2026-04-11T01:00:00+08:00",
+                    "qc_scope": "running",
+                    "qc_discharge_state": "inpatient",
+                    "qc_scene_source": "synthetic",
+                    "qc_scene_verified_at": "2026-04-11T02:00:00+08:00",
+                    "qc_scene_policy": "clinical-scene-admission-v1",
+                    "qc_scene_reason": "verified_inpatient_state",
+                    "qc_discharge_time_status": "missing",
+                    "qc_allowed_scopes": ["all", "running"],
+                }
+            ]
+        elif mode == "new":
+            recs = [
+                {
+                    "institute_id": INST,
+                    "patient_id": "P_NEW",
+                    "visit_id": "V_NEW",
+                    "qc_admission_datetime": "2026-04-10T08:00:00+08:00",
+                    "qc_scope": "running",
+                    "qc_discharge_state": "inpatient",
+                    "qc_scene_source": "clinical_roster_v1",
+                    "qc_scene_verified_at": CUT1,
+                    "qc_scene_policy": "clinical-scene-admission-v1",
+                    "qc_scene_reason": "trial_only",
+                    "qc_discharge_time_status": "missing",
+                    "qc_allowed_scopes": ["all", "running"],
+                    "status": "NEW",
+                    "verified_inpatient": False,
+                    "is_trial": True,
+                }
+            ]
+        elif mode == "trial":
+            recs = [
+                {
+                    "institute_id": INST,
+                    "patient_id": "P_TRIAL",
+                    "visit_id": "V_TRIAL",
+                    "qc_admission_datetime": "2026-04-10T08:00:00+08:00",
+                    "qc_scope": "running",
+                    "qc_discharge_state": "inpatient",
+                    "qc_scene_source": "clinical_roster_v1",
+                    "qc_scene_verified_at": CUT1,
+                    "qc_scene_policy": "clinical-scene-admission-v1",
+                    "qc_scene_reason": "trial_only",
+                    "qc_discharge_time_status": "missing",
+                    "qc_allowed_scopes": ["all", "running"],
+                    "roster_status": "HIGH",
+                    "verified_inpatient": False,
+                    "is_trial": True,
+                }
+            ]
+        else:  # mixed: 1 正式在院 + 1 缺入院依据仅观察
+            recs = [
+                {
+                    "institute_id": INST,
+                    "patient_id": "P_OK",
+                    "visit_id": "V_OK",
+                    "qc_admission_datetime": "2026-04-10T08:00:00+08:00",
+                    "qc_scope": "running",
+                    "qc_discharge_state": "inpatient",
+                    "qc_scene_source": "synthetic",
+                    "qc_scene_verified_at": CUT1,
+                    "qc_scene_policy": "clinical-scene-admission-v1",
+                    "qc_scene_reason": "verified_inpatient_state",
+                    "qc_discharge_time_status": "missing",
+                    "qc_allowed_scopes": ["all", "running"],
+                    "roster_status": "VERIFIED",
+                    "verified_inpatient": True,
+                    "is_trial": False,
+                },
+                {
+                    "institute_id": INST,
+                    "patient_id": "P_OBS",
+                    "visit_id": "V_OBS",
+                    "qc_admission_datetime": None,
+                    "qc_scope": "running",
+                    "qc_discharge_state": "inpatient",
+                    "qc_scene_source": "synthetic",
+                    "qc_scene_verified_at": CUT1,
+                    "qc_scene_policy": "clinical-scene-admission-v1",
+                    "qc_scene_reason": "verified_inpatient_state",
+                    "qc_discharge_time_status": "missing",
+                    "qc_allowed_scopes": ["all", "running"],
+                },
+            ]
+
+        def _collect(**kw):
+            seen_collect_kwargs.append(dict(kw))
+            return deepcopy(recs)
+
+        ws.collect_records = _collect
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+        payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+            rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+            rule_ids=[RULE],
+            scope="running",
+            run_mode="parallel",
+        )
+        origin = {
+            "run_id": f"r7-{mode}",
+            "plan_id": "plan-r7",
+            "scheduled_for": CUT1,
+            "institute_id": INST,
+            "max_records": 20000,
+            "trigger_mode": "scheduled",
+            "running_as_of": CUT1,
+            "qc_date": DAY1,
+            "shard_size": RUNNING_BATCH_SHARD_SIZE,
+            "source_id": SRC,
+        }
+        with ExitStack() as st:
+            st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+            for k, v in {
+                "_sichuan_workspace_service": ws,
+                "capture_catalog_snapshots_for_institutes": {},
+                "assert_new_qc_task_dispatch_ready": None,
+                "should_submit_detached_qc_task": False,
+                "capture_luxian_0609_task_runtime": {},
+                "capture_luxian_0609_task_settings": {},
+                "assert_luxian_0609_customer_native_delivery_ready": None,
+                "assert_luxian_0609_formal_package_plan_native_only": None,
+                "build_luxian_0609_package_plan_from_settings": SimpleNamespace(compatibility_execution_rule_ids=[]),
+                "load_luxian_0609_dependency_inventory": None,
+            }.items():
+                st.enter_context(patch.object(q_router, k, return_value=v))
+            try:
+                asyncio.run(
+                    q_router.admit_workspace_batch_job(
+                        req,
+                        payload,
+                        {"id": "admin-1", "roles": ["admin"], "institute_id": INST},
+                        None,
+                        scheduled_origin=origin,
+                    )
+                )
+            except q_router.HTTPException as exc:
+                engine.dispose()
+                return {"status_code": exc.status_code, "collect_kwargs": seen_collect_kwargs}
+
+        ds = jobs["J0"]["filters"]["daily_schedule"]
+        ref0 = ds["frozen_denominator_refs"][0]
+        jobs["J0"]["items"] = [
+            {
+                "institute_id": ref0["institute_id"],
+                "patient_id": ref0["patient_id"],
+                "visit_id": ref0["visit_id"],
+                "rule_id": RULE,
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "requirement_violated",
+                "customer_conclusion": "超时",
+            }
+        ]
+        synced = pipe.sync_completed_workspace_running_job(ws, job_id="J0")
+        with factory() as ses:
+            case_rows = ses.execute(select(snap_tables[0])).mappings().all()
+        runs070 = tracking.list_daily_runs(source_id=SRC)
+        ana = analytics_mod.RunningQCAnalyticsService(factory, tracking_service=tracking)
+        formal_n = ana.build_analytics_dashboard(
+            source_id=SRC, institute_id=INST, scope_filter=lambda _r: True, restricted_viewer=False,
+            preset="custom", start_date=DAY1, end_date=DAY1, cohort_mode="formal",
+        )["overview"]["inpatient_cases"]
+        trial_n = ana.build_analytics_dashboard(
+            source_id=SRC, institute_id=INST, scope_filter=lambda _r: True, restricted_viewer=False,
+            preset="custom", start_date=DAY1, end_date=DAY1, cohort_mode="trial",
+        )["overview"]["inpatient_cases"]
+        engine.dispose()
+        return {
+            "status_code": 200,
+            "collect_kwargs": seen_collect_kwargs,
+            "frozen_total": ds["frozen_total_records"],
+            "enrolled_cases": synced["counts"]["enrolled_cases"],
+            "runs070_is_trial": [bool(r["is_trial"]) for r in runs070],
+            "case_rows": [(r["patient_id"], bool(r["is_trial"])) for r in case_rows],
+            "formal": formal_n,
+            "trial": trial_n,
+        }
+
+    # 1) 午夜 00:00 截止：01:00 入院患者严禁被选入，且 running_as_of 透传至 collect_records
+    res_future = _run_scheduled_case("future")
+    assert res_future["status_code"] == 422
+    assert res_future["collect_kwargs"] and res_future["collect_kwargs"][0].get("running_as_of") == CUT1
+
+    # 2) NEW 状态病例不得进入定时可执行名单
+    res_new = _run_scheduled_case("new")
+    assert res_new["status_code"] == 422
+
+    # 3) 试评病例经过定时分片回调后必须保留试评身份，不得计入正式统计
+    res_trial = _run_scheduled_case("trial")
+    assert res_trial["status_code"] == 200
+    assert res_trial["enrolled_cases"] == 1
+    assert res_trial["runs070_is_trial"] == [True]
+    assert res_trial["case_rows"] == [("P_TRIAL", True)]
+    assert res_trial["formal"] == 0 and res_trial["trial"] == 1
+
+    # 4) 混合批次中缺入院依据的仅观察病例不进入 070/071，不污染正式或试评看板
+    res_mixed = _run_scheduled_case("mixed")
+    assert res_mixed["status_code"] == 200
+    assert res_mixed["frozen_total"] == 1
+    assert res_mixed["enrolled_cases"] == 1
+    assert res_mixed["case_rows"] == [("P_OK", False)]
+    assert res_mixed["formal"] == 1 and res_mixed["trial"] == 0
+
+
+def test_r7_cross_dept_partial_recheck_and_absent_roster_reader_fail_closed():
+    """R7 Standards #1/#2 回归：受限实时读取缺少权威底册读取器一律 503 Fail-Closed；转科后局部复查不把 A 科未复查旧缺陷改署 B 科。"""
+    import app.services.ward_assistant.access as access
+    from app.services import running_qc_scheduled_pipeline as pipe
+
+    engine, factory, snap_tables, tracking, _snapshots, roster, app = _build_manual_test_app()
+    row = roster["rows"][0]
+    row.update(status="VERIFIED", verified_inpatient=True, department="A")
+    rule1 = "LX0609-01-01-01"
+    rule2 = "LX0609-01-01-02"
+
+    # 1) 凌晨批次：患者在 A 科，rule1 发现缺陷 A_EARLY / A_EARLY_QUOTE
+    pipe.sync_running_batch_to_tracking_and_analytics(
+        factory,
+        run_key="r7-cross-dawn",
+        source_id=SRC,
+        institute_id=INST,
+        qc_date=DAY1,
+        evaluation_cutoff=CUT1,
+        evaluated_rule_ids=[rule1],
+        frozen_cases=[{**REF, "department": "A", "attending_doctor": "DOC_A", "roster_status": "VERIFIED", "verified_inpatient": True, "is_trial": False}],
+        items=[
+            {
+                **REF,
+                "rule_id": rule1,
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "requirement_violated",
+                "customer_conclusion": "A_EARLY",
+                "evidence_excerpt": "A_EARLY_QUOTE",
+            }
+        ],
+    )
+
+    # 2) 转科 B 科后，管理员仅对 rule2 发起局部手动复查（结果 B_LATER / B_LATER_QUOTE）
+    roster["as_of"] = CUT2
+    row.update(department="B", attending_doctor="DOC_B", checked_at=CUT2)
+
+    async def _eval_rule2(_case, **_kw):
+        return [
+            {
+                "rule_id": rule2,
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "requirement_violated",
+                "customer_conclusion": "B_LATER",
+                "evidence_excerpt": "B_LATER_QUOTE",
+            }
+        ]
+
+    app.state.running_roster_reader = lambda _src, _ref=None, **_kw: deepcopy(roster)
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "admin-1", "username": "syn_admin", "institute_id": INST, "roles": ["admin"],
+    }
+    with (
+        TestClient(app) as client,
+        patch.object(workspace_router, "_evaluate_single_running_case", _eval_rule2),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        resp_m = client.post(
+            "/api/v1/qc/running/jobs/manual",
+            json={"source_id": SRC, "record_refs": [REF], "rule_ids": [rule2], "evaluation_cutoff": CUT2},
+        )
+        assert resp_m.status_code == 200
+
+    # 校验 Day2 071 缺陷快照：只能包含当次实际评价的 rule2（B 科），严禁把未评价的 rule1（A_EARLY）改署为 B 科
+    with factory() as ses:
+        d2_issues = ses.execute(
+            select(snap_tables[1]).where(snap_tables[1].c.qc_date == CUT2[:10])
+        ).mappings().all()
+    assert [(r["department"], r["rule_id"], r["summary_text"], r["evidence_excerpt"]) for r in d2_issues] == [
+        ("B", rule2, "B_LATER", "B_LATER_QUOTE")
+    ]
+
+    # 3) A 科主任实时读取：有读取器返回 404；读取器缺失时必须 503 Fail-Closed（绝不静默返回旧数据）
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "dir-a", "username": "syn_dir_a", "institute_id": INST, "roles": ["dept_director"], "department": "A",
+    }
+    with (
+        TestClient(app) as client,
+        patch.object(access, "resolve_department_case_scope", return_value=DepartmentCaseScope(institute_id=INST, department="A")),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        r_with_reader = client.get(
+            f"/api/v1/qc/running/records/{REF['visit_id']}/tracking",
+            params={"institute_id": INST, "patient_id": REF["patient_id"], "source_id": SRC},
+        )
+        assert r_with_reader.status_code == 404
+        assert "A_EARLY" not in r_with_reader.text and "B_LATER" not in r_with_reader.text
+
+        delattr(app.state, "running_roster_reader")
+        r_without_reader = client.get(
+            f"/api/v1/qc/running/records/{REF['visit_id']}/tracking",
+            params={"institute_id": INST, "patient_id": REF["patient_id"], "source_id": SRC},
+        )
+        assert r_without_reader.status_code == 503
+        assert "A_EARLY" not in r_without_reader.text and "B_LATER" not in r_without_reader.text
+
+        r_records_without_reader = client.get("/api/v1/qc/running/records", params={"source_id": SRC})
+        assert r_records_without_reader.status_code == 503
+
+    # 4) B 科主任读取：只能看到 B 科证据，看不到 A 科旧证据
+    app.state.running_roster_reader = lambda _src, _ref=None, **_kw: deepcopy(roster)
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "dir-b", "username": "syn_dir_b", "institute_id": INST, "roles": ["dept_director"], "department": "B",
+    }
+    with (
+        TestClient(app) as client,
+        patch.object(access, "resolve_department_case_scope", return_value=DepartmentCaseScope(institute_id=INST, department="B")),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        r_b = client.get(
+            f"/api/v1/qc/running/records/{REF['visit_id']}/tracking",
+            params={"institute_id": INST, "patient_id": REF["patient_id"], "source_id": SRC},
+        )
+        assert r_b.status_code == 200
+        assert "B_LATER" in r_b.text and "A_EARLY" not in r_b.text
+    engine.dispose()
+
+
+def test_r7_v7_independent_a_b_admission_basis_no_fabricated_reg_and_nursing_record_read():
+    """R7 P0-3 / P1-2 回归：独立核验 A 类正文与 B 类登记；A 类不伪造 inpat_registration；缺正文/不可信时间一律阻断；nursing_record 可通过 TrialCase.read 受控读取。"""
+    import asyncio
+    from app.core.settings import get_settings
+    from app.services.case_identity import CaseRef
+    from app.services.luxian_0609.source_evidence_reader import SourceEvidenceUnavailable
+    from app.services.running_qc import evaluate_running_case, load_trial_case
+
+    cutoff_iso = "2031-08-15T00:00:00+08:00"
+    admit_iso = "2031-08-10T08:00:00+08:00"
+    seen_iso = "2031-08-14T23:55:00+08:00"
+
+    def _row(pid: str, basis: dict[str, Any], *, time_eligible: bool, materials: list[dict[str, Any]]):
+        return {
+            "institute_id": INST,
+            "patient_id": pid,
+            "visit_id": "V1",
+            "native": [INST, pid, "V1"],
+            "checked_at": cutoff_iso,
+            "status": "HIGH",
+            "verified_inpatient": False,
+            "admission_at": admit_iso,
+            "admission_precision": "second",
+            "admission_basis": basis,
+            "content_eligible": True,
+            "time_eligible": time_eligible,
+            "content_only_materials": [],
+            "materials": materials,
+            "coverage": {"clinical": {"last_seen": seen_iso, "through": None, "completeness": "partial", "complete_sources": []}},
+        }
+
+    def _mat(pid: str, kind: str, doc_id: str, data: dict[str, Any], source: str = "clinical"):
+        return {
+            "source": source,
+            "kind": kind,
+            "key": f"{kind}/{doc_id}",
+            "native": [INST, pid, "V1"],
+            "seen": seen_iso,
+            "at": admit_iso,
+            "modified_at": admit_iso,
+            "state": "active",
+            "version": f"v-{doc_id}",
+            "data": {"institute_id": INST, "patient_id": pid, "visit_id": "V1", **data},
+        }
+
+    snap = {
+        "contract": "clinical_roster_v1",
+        "source_id": "inpatient_synthetic_v7",
+        "trial_only": True,
+        "as_of": cutoff_iso,
+        "rows": [
+            # DEMO_A：仅 A 类入院记录（无 inpat_registration）
+            _row(
+                "DEMO_A",
+                {"type": "A", "sources": ["admission_record"], "time_source": ["admission_record"], "time_trusted": True, "eligible": True},
+                time_eligible=True,
+                materials=[_mat("DEMO_A", "admission_record", "ADM1", {"document_id": "ADM1", "record_content": "入院主诉", "submit_datetime": "2031-08-12T10:00:00+08:00"})],
+            ),
+            # DEMO_AB：AB 类 + nursing_record
+            _row(
+                "DEMO_AB",
+                {"type": "AB", "sources": ["admission_record", "inpat_registration"], "time_source": ["admission_record", "inpat_registration"], "time_trusted": True, "eligible": True},
+                time_eligible=True,
+                materials=[
+                    _mat("DEMO_AB", "admission_record", "ADM2", {"document_id": "ADM2", "record_content": "入院主诉", "submit_datetime": "2031-08-10T10:00:00+08:00"}),
+                    _mat("DEMO_AB", "nursing_record", "NUR1", {"document_id": "NUR1", "record_content": "护理体温正常", "submit_datetime": admit_iso, "last_modified_datetime": admit_iso}),
+                ],
+            ),
+            # A_doc_excluded：声明 type=A 但实际无 admission_record 材料 -> 必须判无依据并拦截
+            _row(
+                "A_DOC_EXCLUDED",
+                {"type": "A", "sources": ["admission_record"], "time_source": ["admission_record"], "time_trusted": True, "eligible": True},
+                time_eligible=True,
+                materials=[],
+            ),
+            # B_untrusted：仅 type=B 但 time_trusted=False / time_eligible=False -> 必须判无依据并拦截
+            _row(
+                "B_UNTRUSTED",
+                {"type": "B", "sources": ["inpat_registration"], "time_source": ["inpat_registration"], "time_trusted": False, "eligible": True},
+                time_eligible=False,
+                materials=[],
+            ),
+        ],
+    }
+
+    # 1) DEMO_A：read_basis == "A"，严禁伪造 inpat_registration
+    ref_a = CaseRef(INST, "DEMO_A", "V1")
+    case_a = load_trial_case(snap, ref_a)
+    assert case_a.admission_basis_type == "A"
+    assert case_a.has_admission_basis is True
+    assert case_a.has_registration_source is False
+    with pytest.raises(SourceEvidenceUnavailable):
+        case_a.read(source_key="inpat_registration", **ref_a.as_dict(), source_schema=None)
+
+    # 2) DEMO_AB：inpat_registration 与 nursing_record 均可通过受控 reader 读取且保留覆盖度语义
+    ref_ab = CaseRef(INST, "DEMO_AB", "V1")
+    case_ab = load_trial_case(snap, ref_ab)
+    assert case_ab.admission_basis_type == "AB"
+    reg_rows = case_ab.read(source_key="inpat_registration", **ref_ab.as_dict(), source_schema=None)
+    assert len(reg_rows.rows) == 1
+    nur_rows = case_ab.read(source_key="nursing_record", **ref_ab.as_dict(), source_schema=None)
+    assert len(nur_rows.rows) == 1
+    assert nur_rows.material_scope["status"] == "available"
+    assert nur_rows.material_scope["can_judge_clinical_absence"] is False
+
+    # 3) A_doc_excluded 与 B_untrusted：执行前均必须拦截为 missing_admission_basis
+    for pid in ("A_DOC_EXCLUDED", "B_UNTRUSTED"):
+        ref_bad = CaseRef(INST, pid, "V1")
+        case_bad = load_trial_case(snap, ref_bad)
+        assert case_bad.admission_basis_type == "none"
+        assert case_bad.has_admission_basis is False
+        with pytest.raises(SourceEvidenceUnavailable):
+            case_bad.read(source_key="inpat_registration", **ref_bad.as_dict(), source_schema=None)
+        with pytest.raises(ValueError, match="missing_admission_basis"):
+            asyncio.run(evaluate_running_case(case_bad, rule_ids=[RULE], llm_client=None, settings=get_settings()))

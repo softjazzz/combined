@@ -2718,8 +2718,13 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     )
     if payload.sync_scope == "today_inpatient":
         collect_kwargs["sync_scope"] = payload.sync_scope
+    scheduled_running_as_of = ""
     if scheduled_origin is not None:
         collect_kwargs["institute_id"] = scheduled_origin["institute_id"]
+        if normalized_scope == "running":
+            scheduled_running_as_of = str(scheduled_origin.get("running_as_of") or "").strip()
+            if scheduled_running_as_of:
+                collect_kwargs["running_as_of"] = scheduled_running_as_of
     elif institute_scope is not None:
         collect_kwargs["institute_id"] = institute_scope
     if verified_aliases:
@@ -2791,7 +2796,10 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         admission_eligible_records: list[dict[str, Any]] = []
         admission_missing_rejections: list[dict[str, Any]] = []
         for rec in records:
-            ok_basis, basis_reason = has_running_admission_basis(rec)
+            ok_basis, basis_reason = has_running_admission_basis(
+                rec,
+                evaluation_cutoff=scheduled_running_as_of or None,
+            )
             if ok_basis:
                 admission_eligible_records.append(rec)
             else:
@@ -2799,7 +2807,13 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                     {
                         **dict(rec),
                         "code": basis_reason or "missing_admission_basis",
-                        "reason": "缺少有效入院记录及可靠入院登记时间，仅作观察，不进入运行质控执行与分母",
+                        "reason": (
+                            "病例入院或核验晚于冻结截止时刻，不纳入本截面质控"
+                            if basis_reason in {"future_admission_after_cutoff", "future_verification_after_cutoff"}
+                            else "病例在院状态未满足可执行条件，暂缓执行"
+                            if str(basis_reason or "").startswith("roster_status_not_executable:")
+                            else "缺少有效入院记录及可靠入院登记时间，仅作观察，不进入运行质控执行与分母"
+                        ),
                         "roster_status": "OBSERVATION_ONLY",
                         "observation_only": True,
                     }
@@ -2823,7 +2837,10 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         if any(str(record.get("institute_id") or "") != scheduled_origin["institute_id"] for record in records):
             raise HTTPException(403, "定时计划候选机构不匹配")
         if normalized_scope == "running":
-            from ..services.running_qc_scheduled_pipeline import plan_running_hospital_shards
+            from ..services.running_qc_scheduled_pipeline import (
+                plan_running_hospital_shards,
+                resolve_running_case_cohort,
+            )
 
             try:
                 running_shard_plan = plan_running_hospital_shards(
@@ -2832,26 +2849,41 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                     blocked_records=running_blocked_cases,
                     shard_size=int(scheduled_origin.get("shard_size") or 500),
                     max_records=int(scheduled_origin.get("max_records") or 20000),
+                    evaluation_cutoff=scheduled_running_as_of or None,
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             records = list(running_shard_plan.shards[0]) if running_shard_plan.shards else []
+            frozen_refs: list[dict[str, Any]] = []
+            for r in running_shard_plan.eligible_cases:
+                r_status, r_verified, r_trial = resolve_running_case_cohort(r)
+                frozen_item: dict[str, Any] = {
+                    "institute_id": str(r.get("institute_id") or ""),
+                    "patient_id": str(r.get("patient_id") or ""),
+                    "visit_id": str(r.get("visit_id") or r.get("record_id") or ""),
+                    "department": str(r.get("department") or ""),
+                    "attending_doctor": str(r.get("attending_doctor") or ""),
+                    "roster_status": r_status,
+                    "verified_inpatient": r_verified,
+                    "is_trial": r_trial,
+                    "source_id": str(r.get("source_id") or scheduled_origin.get("source_id") or ""),
+                    "qc_scene_reason": str(r.get("qc_scene_reason") or ""),
+                    "qc_scene_source": str(r.get("qc_scene_source") or ""),
+                    "qc_scene_verified_at": r.get("qc_scene_verified_at") or r.get("checked_at"),
+                    "qc_admission_datetime": r.get("qc_admission_datetime") or r.get("admission_at"),
+                    "admission_at": r.get("admission_at") or r.get("qc_admission_datetime"),
+                    "admission_precision": r.get("admission_precision"),
+                }
+                if isinstance(r.get("admission_basis"), Mapping):
+                    frozen_item["admission_basis"] = dict(r["admission_basis"])
+                frozen_refs.append(frozen_item)
             scheduled_origin = {
                 **scheduled_origin,
                 "shard_group_id": running_shard_plan.shard_group_id,
                 "shard_index": 0,
                 "shard_total": max(1, len(running_shard_plan.shards)),
                 "frozen_total_records": running_shard_plan.total_frozen_cases,
-                "frozen_denominator_refs": [
-                    {
-                        "institute_id": str(r.get("institute_id") or ""),
-                        "patient_id": str(r.get("patient_id") or ""),
-                        "visit_id": str(r.get("visit_id") or r.get("record_id") or ""),
-                        "department": str(r.get("department") or ""),
-                        "attending_doctor": str(r.get("attending_doctor") or ""),
-                    }
-                    for r in running_shard_plan.eligible_cases
-                ],
+                "frozen_denominator_refs": frozen_refs,
                 "blocked_cases": list(running_shard_plan.blocked_cases),
             }
         elif len(records) > scheduled_origin["max_records"]:
