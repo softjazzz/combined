@@ -115,9 +115,30 @@
     </div>
 
     <div
-      v-if="overview?.trial_only_notice || visibleWarnings.length > 0"
+      v-if="
+        (overview?.latest_recheck_summary && overview.latest_recheck_summary.updated_cases > 0) ||
+          overview?.trial_only_notice ||
+          visibleWarnings.length > 0
+      "
       class="running-qc-overview__banners"
     >
+      <div
+        v-if="overview?.latest_recheck_summary && overview.latest_recheck_summary.updated_cases > 0"
+        class="running-qc-banner running-qc-banner--info"
+        role="status"
+        data-testid="running-qc-recheck-summary-note"
+      >
+        <span class="running-qc-banner__badge">同日手动复查最新动态</span>
+        <span class="running-qc-banner__body">
+          当日冻结统计保持不变；已完成手动补充复查 {{ overview.latest_recheck_summary.updated_cases }} 份
+          <template v-if="overview.latest_recheck_summary.resolved_to_zero_cases > 0">
+            （其中 {{ overview.latest_recheck_summary.resolved_to_zero_cases }} 份复查后已闭环）
+          </template>
+          <template v-if="overview.latest_recheck_summary.latest_recheck_at">
+            · 最近复查 {{ formatRunningQcTimestamp(overview.latest_recheck_summary.latest_recheck_at) }}
+          </template>
+        </span>
+      </div>
       <div
         v-if="overview?.trial_only_notice"
         class="running-qc-banner running-qc-banner--info"

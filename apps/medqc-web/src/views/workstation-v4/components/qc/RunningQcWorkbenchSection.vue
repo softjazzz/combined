@@ -443,6 +443,18 @@
                       >
                         异常 {{ row.abnormal_count }}
                       </span>
+                      <span
+                        v-if="row.latest_recheck_status?.has_update"
+                        class="running-qc-pill running-qc-pill--info"
+                        :title="
+                          row.latest_recheck_status.rechecked_at
+                            ? `手动复查于 ${formatRunningQcTimestamp(row.latest_recheck_status.rechecked_at)}，仅作最新状态参考，不改动当日冻结统计`
+                            : '手动复查最新状态，不改动当日冻结统计'
+                        "
+                        data-testid="running-qc-latest-recheck-badge"
+                      >
+                        {{ row.latest_recheck_status.status_label }}
+                      </span>
                     </div>
                   </div>
                 </td>
@@ -467,7 +479,7 @@
                       type="button"
                       class="running-qc-row-btn running-qc-row-btn--primary"
                       data-testid="running-qc-open-result"
-                      @click="emit('open-result', row)"
+                      @click="emit('open-result', row, buildActionContext(row))"
                     >
                       查看结果
                     </button>
@@ -475,7 +487,7 @@
                       type="button"
                       class="running-qc-row-btn"
                       data-testid="running-qc-open-record"
-                      @click="emit('open-record', row)"
+                      @click="emit('open-record', row, buildActionContext(row))"
                     >
                       查看病历
                     </button>
@@ -977,6 +989,7 @@ import {
   type RunningIssueTrackItem,
   type RunningQcRecordsPage,
   type RunningQcRecordsQuery,
+  type RunningRecordActionContext,
   type RunningRecordItem,
   type RunningRecordTrackingResponse,
 } from '@/services/running-qc-service'
@@ -1007,8 +1020,8 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  'open-result': [item: RunningRecordItem]
-  'open-record': [item: RunningRecordItem]
+  'open-result': [item: RunningRecordItem, context?: RunningRecordActionContext]
+  'open-record': [item: RunningRecordItem, context?: RunningRecordActionContext]
   'filters-changed': [payload: { qc_date?: string; department?: string; doctor?: string }]
   'selection-changed': [items: RunningRecordItem[]]
   'recheck-completed': []
@@ -1123,6 +1136,25 @@ const ruleSelectOptions = computed(() => {
 
 function recordKeyOf(row: RunningRecordItem): string {
   return resolveRunningRecordKey(row)
+}
+
+function buildActionContext(row: RunningRecordItem): RunningRecordActionContext {
+  const effectiveQcDate = filters.qcDate || pageData.value.qc_date || row.qc_date || null
+  const latestQcDate =
+    pageData.value.latest_qc_date ||
+    pageData.value.available_dates[0] ||
+    pageData.value.qc_date ||
+    null
+  const isHistoricalView = Boolean(
+    pageData.value.is_historical_view ||
+      (effectiveQcDate && latestQcDate && effectiveQcDate.slice(0, 10) < latestQcDate.slice(0, 10)),
+  )
+  return {
+    qcDate: effectiveQcDate,
+    latestQcDate,
+    isHistoricalView,
+    jobId: row.latest_job_id || null,
+  }
 }
 
 function executionStatusOf(row: RunningRecordItem) {

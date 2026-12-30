@@ -98,7 +98,30 @@
     <HospitalLoading v-if="showLoading" label="正在读取质控结果" fill />
     <template v-if="!loading">
       <div
-        v-if="historyView"
+        v-if="historicalSnapshotMeta"
+        v-show="!showLoading"
+        class="result-history-nav mq-soft"
+        data-testid="historical-snapshot-result-banner"
+      >
+        <MqIconTile name="history" tone="neutral" :size="30" :icon-size="17" />
+        <span class="result-history-nav__copy">
+          <strong>
+            历史质控日快照（{{ historicalSnapshotMeta.qcDate }}
+            <template v-if="historicalSnapshotMeta.jobId"> · 批次 {{ historicalSnapshotMeta.jobId }}</template>）· 只读
+          </strong>
+          <span>仅展示当日冻结批次保存结果，不会混用其他日期或最新结果。</span>
+        </span>
+        <button
+          type="button"
+          class="mq-btn"
+          data-testid="historical-snapshot-switch-latest"
+          @click="loadResult(undefined, true)"
+        >
+          查看当前最新结果（非当日快照）
+        </button>
+      </div>
+      <div
+        v-else-if="historyView"
         v-show="!showLoading"
         class="result-history-nav mq-soft"
       >
@@ -146,11 +169,12 @@
         :discharge-time="focus.dischargeTime"
         :record-ref="authorizedRecordRef"
         :job-id="latestResult.job_id"
-        :feedback-available="!historyView && !latestCounts?.incomplete"
+        :strict-historical-snapshot="Boolean(historicalSnapshotMeta)"
+        :feedback-available="!historyView && !historicalSnapshotMeta && !latestCounts?.incomplete"
         :issues="[]"
         :single-record-items="latestResult.items"
         :single-record-counts="latestCounts"
-        :debug-context="historyView ? undefined : debugContext"
+        :debug-context="historyView || historicalSnapshotMeta ? undefined : debugContext"
         :presentation-mode="presentationMode"
       />
       <EmrQcFloatingOverlay
@@ -224,6 +248,14 @@ import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
 
 export type { CopyDiffContext } from './copyQcDiff'
 
+export interface HistoricalSnapshotFocusData {
+  qcDate: string
+  jobId?: string
+  recordRef?: string
+  hasDocumentSnapshot?: boolean
+  resultPayload: SingleRecordQcResultPayload
+}
+
 export interface QCRecordResultFocus {
   visitId: string
   instituteId: string
@@ -237,6 +269,7 @@ export interface QCRecordResultFocus {
   dischargeTime?: string
   listQcTime?: string
   previousResult?: PreviousResultRequest
+  historicalSnapshot?: HistoricalSnapshotFocusData
   label: string
 }
 
@@ -330,6 +363,7 @@ const latestCounts = computed(() => latestResult.value
 )
 const previousRequest = ref<PreviousResultRequest>()
 const historyView = ref<PreviousResultRequest>()
+const historicalSnapshotMeta = ref<HistoricalSnapshotFocusData | null>(null)
 const authorizedRecordRef = ref('')
 const qcTimeText = ref('')
 let activeRequestSequence = 0
@@ -433,17 +467,36 @@ async function exportCurrentRecord() {
   }
 }
 
-async function loadResult(previous?: PreviousResultRequest) {
+async function loadResult(previous?: PreviousResultRequest, forceLatest = false) {
   const requestSequence = ++activeRequestSequence
   const focus = props.focus
   latestResult.value = null
   previousRequest.value = undefined
   historyView.value = previous
+  historicalSnapshotMeta.value = null
   qcTimeText.value = ''
   authorizedRecordRef.value = ''
   loadError.value = ''
   loading.value = false
   if (!props.open || !focus?.instituteId || !focus.patientId || !focus.visitId) return
+
+  if (!forceLatest && !previous && focus.historicalSnapshot?.resultPayload) {
+    const snapPayload = focus.historicalSnapshot.resultPayload
+    const snapRef = String(focus.historicalSnapshot.recordRef || snapPayload.record_ref || '').trim()
+    historicalSnapshotMeta.value = focus.historicalSnapshot
+    if (!snapRef) {
+      loadError.value = '该历史质控批次缺少病历授权引用，当日快照不可回看'
+      return
+    }
+    authorizedRecordRef.value = snapRef
+    latestResult.value = snapPayload
+    const completed = formatQcCompletedAt(snapPayload.completed_at)
+    qcTimeText.value =
+      completed === '—'
+        ? `历史快照 ${focus.historicalSnapshot.qcDate}`
+        : `历史快照 ${focus.historicalSnapshot.qcDate} · ${completed}`
+    return
+  }
 
   loading.value = true
   try {
@@ -530,6 +583,8 @@ watch(
     props.focus?.recordId,
     props.focus?.recordRef,
     props.focus?.previousResult,
+    props.focus?.historicalSnapshot?.qcDate,
+    props.focus?.historicalSnapshot?.jobId,
   ],
   () => void loadResult(props.focus?.previousResult),
   { immediate: true },

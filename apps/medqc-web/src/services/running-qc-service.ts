@@ -68,6 +68,26 @@ export interface RunningQcScheduleConfig {
   readonly_reason?: string | null
 }
 
+export interface RunningLatestRecheckSummary {
+  updated_cases: number
+  rectified_cases: number
+  resolved_to_zero_cases: number
+  latest_recheck_at?: string | null
+}
+
+export interface RunningLatestRecheckStatus {
+  has_update: boolean
+  qc_date?: string | null
+  rechecked_at?: string | null
+  job_id?: string | null
+  current_issue_count: number
+  new_issue_count: number
+  persisting_issue_count: number
+  rectified_issue_count: number
+  unverifiable_issue_count: number
+  status_label: string
+}
+
 export interface RunningQcOverview {
   qc_date: string | null
   latest_qc_time: string | null
@@ -78,6 +98,7 @@ export interface RunningQcOverview {
   data_warnings: string[]
   trial_only_notice: string
   counts: RunningQcOverviewCounts
+  latest_recheck_summary?: RunningLatestRecheckSummary | null
   schedule: RunningQcScheduleConfig
 }
 
@@ -87,6 +108,8 @@ export interface RunningRecordItem {
   patient_id: string
   visit_id: string
   source_id: string
+  qc_date?: string | null
+  run_id?: string | null
   bed_no: string | null
   bed_reliable: boolean
   patient_name: string
@@ -121,6 +144,14 @@ export interface RunningRecordItem {
   latest_job_id?: string | null
   latest_envelope_id?: string | null
   rule_ids_with_issues: string[]
+  latest_recheck_status?: RunningLatestRecheckStatus | null
+}
+
+export interface RunningRecordActionContext {
+  qcDate?: string | null
+  latestQcDate?: string | null
+  isHistoricalView: boolean
+  jobId?: string | null
 }
 
 export interface RunningQcRecordsPage {
@@ -129,11 +160,58 @@ export interface RunningQcRecordsPage {
   page: number
   page_size: number
   qc_date: string | null
+  latest_qc_date?: string | null
+  is_historical_view?: boolean
   evaluation_cutoff: string | null
   data_cutoff_time: string | null
   available_dates: string[]
   departments: string[]
   doctors: string[]
+}
+
+export interface RunningRecordSnapshotRuleItem {
+  rule_id: string
+  rule_name?: string
+  source_document?: string
+  status?: string
+  business_status_code?: string
+  issue_state?: string | null
+  summary_text?: string
+  evidence_excerpt?: string
+  remediation_suggestion?: string
+  first_seen_date?: string | null
+  rectified_at?: string | null
+}
+
+export interface RunningRecordSnapshotResultResponse {
+  case_ref: {
+    institute_id: string
+    patient_id: string
+    visit_id: string
+  }
+  qc_date: string
+  latest_qc_date?: string | null
+  is_historical_view: boolean
+  snapshot_available: boolean
+  snapshot_mode: 'batch_job_saved' | 'frozen_daily_snapshot' | 'unavailable' | string
+  snapshot_notice?: string | null
+  has_document_snapshot: boolean
+  document_snapshot_notice?: string | null
+  job_id?: string | null
+  record_ref?: string | null
+  evaluation_cutoff?: string | null
+  completed_at?: string | null
+  qc_execution_status?: string
+  read_only: boolean
+  summary: {
+    current_issue_count: number
+    new_issue_count: number
+    persisting_issue_count: number
+    rectified_issue_count: number
+    unverifiable_issue_count: number
+  }
+  items: RunningRecordSnapshotRuleItem[]
+  result_payload?: Record<string, unknown> | null
 }
 
 export interface RunningQcOverviewQuery {
@@ -647,6 +725,40 @@ export function fetchRunningRecordTracking(
       signal: options.signal,
     },
     '获取跨日整改追踪失败',
+  )
+}
+
+export function fetchRunningRecordSnapshotResult(
+  params: {
+    visit_id: string
+    institute_id: string
+    patient_id: string
+    qc_date: string
+    source_id?: string
+    job_id?: string
+  },
+  options: { signal?: AbortSignal } = {},
+): Promise<RunningQcServiceResult<RunningRecordSnapshotResultResponse>> {
+  const visitId = String(params.visit_id || '').trim()
+  const qcDate = String(params.qc_date || '').trim()
+  if (!visitId || !qcDate) {
+    return Promise.resolve({ success: false, message: '缺少住院号或质控日期，无法读取当日快照' })
+  }
+  return requestRunningApi<RunningRecordSnapshotResultResponse>(
+    {
+      method: 'GET',
+      url: `/api/v1/qc/running/records/${encodeURIComponent(visitId)}/snapshot-result`,
+      params: cleanParams({
+        institute_id: params.institute_id,
+        patient_id: params.patient_id,
+        source_id: params.source_id,
+        qc_date: qcDate,
+        job_id: params.job_id,
+      }),
+      timeout: STANDARD_REQUEST_TIMEOUT_MS,
+      signal: options.signal,
+    },
+    '读取当日历史质控快照失败',
   )
 }
 

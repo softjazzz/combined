@@ -1057,4 +1057,219 @@ describe('Running QC V7.1 Workbench', () => {
     expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').text().trim()).toBe('质控所选')
     expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').attributes('disabled')).toBeDefined()
   })
+
+  it('P0-03 R2 回归：同日手动复查最新状态独立展示，不改动概览及行内冻结统计口径', async () => {
+    const overviewWithRecheck = {
+      ...sampleOverview(),
+      counts: {
+        ...sampleOverview().counts,
+        confirmed_issue_cases: 7,
+        rectified_issues: 2,
+      },
+      latest_recheck_summary: {
+        updated_cases: 1,
+        rectified_cases: 1,
+        resolved_to_zero_cases: 1,
+        latest_recheck_at: '2026-12-30T23:50:00+08:00',
+      },
+    }
+    const stripWrapper = mount(RunningQcOverviewStrip, {
+      attachTo: document.body,
+      props: { overview: overviewWithRecheck, loading: false, confirmedResultsOnly: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(stripWrapper)
+    await flushPromises()
+
+    expect(stripWrapper.get('[data-testid="running-qc-metric-rectified_issues"]').text()).toContain('2')
+    expect(stripWrapper.get('[data-testid="running-qc-metric-confirmed_cases"]').text()).toContain('7')
+    const recheckNote = stripWrapper.get('[data-testid="running-qc-recheck-summary-note"]')
+    expect(recheckNote.text()).toContain('当日冻结统计保持不变')
+    expect(recheckNote.text()).toContain('1 份')
+
+    apiMocks.request.mockImplementation(async (config: { url?: string }) => {
+      const url = String(config.url || '')
+      if (url === '/api/v1/qc/running/records') {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              ...sampleRecordsPage(),
+              items: [
+                {
+                  ...sampleRecords()[0]!,
+                  current_issue_count: 1,
+                  rectified_issue_count: 0,
+                  latest_recheck_status: {
+                    has_update: true,
+                    qc_date: '2026-12-30',
+                    rechecked_at: '2026-12-30T23:50:00+08:00',
+                    job_id: 'manual-running-1',
+                    current_issue_count: 0,
+                    new_issue_count: 0,
+                    persisting_issue_count: 0,
+                    rectified_issue_count: 1,
+                    unverifiable_issue_count: 0,
+                    status_label: '手动复查已整改（当前无未闭环）',
+                  },
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url === '/api/v1/qc/running/rules-matrix') {
+        return { status: 200, data: { success: true, data: { items: [] } } }
+      }
+      return { status: 404, data: { success: false, message: 'Not Found' } }
+    })
+
+    const wbWrapper = mount(RunningQcWorkbenchSection, {
+      attachTo: document.body,
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub, ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(wbWrapper)
+    await flushPromises()
+
+    const firstRow = wbWrapper.findAll('tbody tr')[0]!
+    expect(firstRow.get('[data-testid="running-qc-defect-status"]').text()).toContain('确定问题 1')
+    expect(firstRow.get('[data-testid="running-qc-latest-recheck-badge"]').text()).toContain(
+      '手动复查已整改（当前无未闭环）',
+    )
+  })
+
+  it('P1-04 R2 回归：历史质控日点击查看结果与查看病历严格走当日快照接口，不静默回退最新结果或当前病历', async () => {
+    const requestedUrls: string[] = []
+    apiMocks.request.mockImplementation(async (config: { url?: string; params?: Record<string, unknown> }) => {
+      const url = String(config.url || '')
+      requestedUrls.push(url)
+      if (url === '/api/v1/qc/running/overview') {
+        return { status: 200, data: { success: true, data: { ...sampleOverview(), qc_date: '2026-12-26' } } }
+      }
+      if (url === '/api/v1/qc/running/records') {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              ...sampleRecordsPage(),
+              qc_date: '2026-12-26',
+              latest_qc_date: '2026-12-30',
+              is_historical_view: true,
+              available_dates: ['2026-12-30', '2026-12-26'],
+              items: [
+                {
+                  ...sampleRecords()[0]!,
+                  patient_id: 'SIM001',
+                  visit_id: 'SIM-V001',
+                  patient_name: '模拟患者01',
+                  qc_date: '2026-12-26',
+                  latest_job_id: 'sim-batch-2026-12-26',
+                  current_issue_count: 0,
+                  new_issue_count: 0,
+                  persisting_issue_count: 0,
+                  rectified_issue_count: 0,
+                  is_clean_pass: true,
+                  has_material_gap: false,
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url.includes('/snapshot-result')) {
+        expect(config.params?.qc_date).toBe('2026-12-26')
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              case_ref: { institute_id: 'H1', patient_id: 'SIM001', visit_id: 'SIM-V001' },
+              qc_date: '2026-12-26',
+              latest_qc_date: '2026-12-30',
+              is_historical_view: true,
+              snapshot_available: true,
+              snapshot_mode: 'frozen_daily_snapshot',
+              snapshot_notice: null,
+              has_document_snapshot: false,
+              document_snapshot_notice: '所选质控日（2026-12-26）未保存当日病历原文快照，当日病历快照不可回看。',
+              job_id: 'sim-batch-2026-12-26',
+              record_ref: null,
+              evaluation_cutoff: '2026-12-26T00:00:00+08:00',
+              completed_at: '2026-12-26T02:00:00+08:00',
+              qc_execution_status: 'completed',
+              read_only: true,
+              summary: {
+                current_issue_count: 0,
+                new_issue_count: 0,
+                persisting_issue_count: 0,
+                rectified_issue_count: 0,
+                unverifiable_issue_count: 0,
+              },
+              items: [
+                {
+                  rule_id: 'LX0609-03-01-05',
+                  rule_name: '会诊意见的具体处置',
+                  source_document: '请会诊执行记录',
+                  status: 'compliant',
+                  business_status_code: 'S01',
+                },
+              ],
+              result_payload: null,
+            },
+          },
+        }
+      }
+      if (url === '/api/v1/qc/running/rules-matrix') {
+        return { status: 200, data: { success: true, data: { items: [] } } }
+      }
+      return { status: 404, data: { success: false, message: 'Not Found' } }
+    })
+
+    const wrapper = mount(QcRecordResultListView, {
+      attachTo: document.body,
+      props: { carePhase: 'inpatient' },
+      global: {
+        stubs: {
+          QCRecordResultComparisonDrawer: ResultDrawerStub,
+          CurrentMedicalRecordDrawer: MedicalDrawerStub,
+          QcRecordResultAnalysisPanel: true,
+          QcRecordReviewPreview: true,
+          RunningQcAnalyticsTab: true,
+          RunningQcTaskRecordsTab: true,
+          AModal: ModalStub,
+          Modal: ModalStub,
+          ADrawer: DrawerStub,
+          Drawer: DrawerStub,
+        },
+      },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+
+    // 1. 历史日点击“查看结果”：打开当日快照抽屉（0 项问题），未触发 latest-result 或结果对照抽屉
+    await wrapper.get('[data-testid="running-qc-open-result"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="running-qc-historical-result-ready"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="running-qc-historical-result-ready"]').text()).toContain('2026-12-26')
+    expect(wrapper.get('[data-testid="running-qc-historical-result-ready"]').text()).toContain('符合要求')
+    expect(wrapper.get('[data-testid="result-drawer-stub"]').attributes('data-open')).toBe('false')
+    expect(requestedUrls.some((u) => u.includes('latest-result'))).toBe(false)
+
+    // 2. 历史日点击“查看病历”：明确提示当日快照不可回看，未自动打开当前病历抽屉
+    await wrapper.get('[data-testid="running-qc-open-record"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="running-qc-historical-record-unavailable"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="running-qc-historical-record-unavailable"]').text()).toContain(
+      '当日快照不可回看',
+    )
+    expect(wrapper.get('[data-testid="medical-drawer-stub"]').attributes('data-visit-id')).toBe('')
+
+    // 3. 只有用户显式点击“查看当前最新病历”独立入口后，才打开当前病历抽屉
+    await wrapper.get('[data-testid="running-qc-open-current-record-explicit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="medical-drawer-stub"]').attributes('data-visit-id')).toBe('SIM-V001')
+  })
 })

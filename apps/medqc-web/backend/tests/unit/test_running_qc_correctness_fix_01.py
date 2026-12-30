@@ -502,3 +502,261 @@ def test_p1_04_historical_date_tracking_isolated_from_subsequent_changes_and_mis
             assert dmiss["summary"]["current_open"] == 0
     finally:
         engine.dispose()
+
+
+def test_p0_03_r2_same_day_manual_recheck_preserves_frozen_counts_and_exposes_latest_status(monkeypatch):
+    """P0-03 R2 回归（Codex manual_route.py 反例）：同日手动复查整改后，默认与显式同日冻结口径完全一致，最新复查状态独立展示。"""
+    import time as _time
+
+    engine, factory, app, _actor_box = _build_8day_18case_fixture(monkeypatch)
+    try:
+        # 构造模拟合规判定并执行正式 /jobs/manual 链路
+        cutoff_after = "2026-12-30T23:50:00+08:00"
+        original_reader = app.state.running_roster_reader
+
+        def _recheck_reader(source_id, ref=None, evaluation_cutoff=None, **kw):
+            snap = original_reader(source_id, ref, evaluation_cutoff=evaluation_cutoff, **kw)
+            if evaluation_cutoff == cutoff_after:
+                snap = {
+                    **snap,
+                    "as_of": cutoff_after,
+                    "rows": [
+                        {
+                            **row,
+                            "native": [INST, row["patient_id"], row["visit_id"]],
+                            "checked_at": cutoff_after,
+                            "status": row["roster_status"],
+                            "admission_precision": "second",
+                            "materials": [],
+                            "coverage": {
+                                "clinical": {
+                                    "last_seen": cutoff_after,
+                                    "completeness": "partial",
+                                    "through": None,
+                                    "complete_sources": [],
+                                }
+                            },
+                        }
+                        for row in snap["rows"]
+                    ],
+                }
+            return snap
+
+        app.state.running_roster_reader = _recheck_reader
+        app.state.running_qc_llm_client = object()
+        app.state.running_qc_analytics_snapshot_store = RunningQCAnalyticsSnapshotStore(factory)
+
+        async def _fake_eval(*args, **kwargs):
+            return [
+                {
+                    "institute_id": INST,
+                    "patient_id": "SIM001",
+                    "visit_id": "SIM-V001",
+                    "rule_id": "LX0609-03-01-05",
+                    "rule_name": "会诊意见的具体处置",
+                    "source_document": "请会诊执行记录",
+                    "status": "compliant",
+                    "final_status": "compliant",
+                    "business_status_code": "S01",
+                    "reason_code": "requirement_satisfied",
+                    "conclusion": "模拟手动复查合规",
+                    "customer_conclusion": "模拟手动复查合规",
+                }
+            ]
+
+        monkeypatch.setattr(workspace_router, "_evaluate_single_running_case", _fake_eval)
+
+        with TestClient(app) as client:
+            _time.sleep(1.2)
+            resp_manual = client.post(
+                "/api/v1/qc/running/jobs/manual",
+                json={
+                    "source_id": SRC,
+                    "record_refs": [
+                        {"institute_id": INST, "patient_id": "SIM001", "visit_id": "SIM-V001"}
+                    ],
+                    "rule_ids": ["LX0609-03-01-05"],
+                    "evaluation_cutoff": cutoff_after,
+                },
+            )
+            assert resp_manual.status_code == 200
+
+            # 默认进入（不传 qc_date）与显式指定 2026-12-30 的概览冻结统计必须完全一致，且与统计分析一致
+            ov_def = client.get("/api/v1/qc/running/overview", params={"source_id": SRC}).json()["data"]
+            ov_exp = client.get(
+                "/api/v1/qc/running/overview", params={"source_id": SRC, "qc_date": "2026-12-30"}
+            ).json()["data"]
+            ana = client.get("/api/v1/qc/running/analytics/dashboard", params={"source_id": SRC}).json()["data"]
+
+            assert ov_def["counts"]["rectified_issues"] == 2
+            assert ov_exp["counts"]["rectified_issues"] == 2
+            assert ov_def["counts"]["confirmed_issue_cases"] == 7
+            assert ov_exp["counts"]["confirmed_issue_cases"] == 7
+            assert ana["overview"]["today_rectified_issues"] == 2
+
+            # 同日手动复查最新动态单独展示，且默认/显式口径完全一致
+            assert ov_def["latest_recheck_summary"]["updated_cases"] == 1
+            assert ov_def["latest_recheck_summary"]["resolved_to_zero_cases"] == 1
+            assert ov_exp["latest_recheck_summary"]["updated_cases"] == 1
+            assert ov_exp["latest_recheck_summary"]["resolved_to_zero_cases"] == 1
+
+            # 列表行及分页均保持一致，SIM001 主计数冻结为 1/0，独立字段展示复查后已闭环 0/1
+            rec_def = client.get(
+                "/api/v1/qc/running/records", params={"source_id": SRC, "page": 1, "page_size": 50}
+            ).json()["data"]["items"]
+            rec_exp = client.get(
+                "/api/v1/qc/running/records",
+                params={"source_id": SRC, "qc_date": "2026-12-30", "page": 1, "page_size": 50},
+            ).json()["data"]["items"]
+            assert [r["patient_id"] for r in rec_def] == [r["patient_id"] for r in rec_exp]
+            sim1_def = next(r for r in rec_def if r["patient_id"] == "SIM001")
+            sim1_exp = next(r for r in rec_exp if r["patient_id"] == "SIM001")
+            for row in (sim1_def, sim1_exp):
+                assert row["current_issue_count"] == 1
+                assert row["rectified_issue_count"] == 0
+                assert row["latest_recheck_status"]["has_update"] is True
+                assert row["latest_recheck_status"]["current_issue_count"] == 0
+                assert row["latest_recheck_status"]["rectified_issue_count"] == 1
+    finally:
+        engine.dispose()
+
+
+def test_p1_04_r2_historical_snapshot_result_and_no_fallback_synthesis(monkeypatch):
+    """P1-04 & Standards R2 回归：历史快照直读当日批次（绝不混入12-30），缺失/失败明确不可回看，缺历史证据不重新推导。"""
+    import sqlalchemy as sa
+    from app.services.running_qc_analytics_store import (
+        RUNNING_QC_DAILY_CASE_SNAPSHOTS_TABLE,
+        RUNNING_QC_DAILY_ISSUE_SNAPSHOTS_TABLE,
+    )
+    from app.services.running_qc_tracking import RUNNING_QC_ISSUE_TRACKS_TABLE
+
+    engine, factory, app, actor_box = _build_8day_18case_fixture(monkeypatch)
+    try:
+        with TestClient(app) as client:
+            # 1. 2026-12-26 SIM001 快照：0 项问题，全部 4 条规则 S01，不混入 12-30 会诊缺陷，原文快照诚实标明不可回看
+            s26 = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": "2026-12-26"},
+            )
+            assert s26.status_code == 200
+            d26 = s26.json()["data"]
+            assert d26["snapshot_available"] is True
+            assert d26["snapshot_mode"] == "frozen_daily_snapshot"
+            assert d26["qc_date"] == "2026-12-26"
+            assert d26["job_id"] == "sim-batch-2026-12-26"
+            assert d26["summary"]["current_issue_count"] == 0
+            assert len(d26["items"]) == 4
+            assert all(it["business_status_code"] == "S01" for it in d26["items"])
+            assert d26["has_document_snapshot"] is False
+            assert "不可回看" in (d26["document_snapshot_notice"] or "")
+
+            # 2. 2026-12-27 SIM001 快照：准确呈现当日首次发现的会诊缺陷
+            s27 = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": "2026-12-27"},
+            )
+            assert s27.status_code == 200
+            d27 = s27.json()["data"]
+            assert d27["snapshot_available"] is True
+            assert d27["summary"]["current_issue_count"] == 1
+            r0305 = next(it for it in d27["items"] if it["rule_id"] == "LX0609-03-01-05")
+            assert r0305["business_status_code"] == "S02"
+
+            # 3. 失败病例（SIM016 on 2026-12-27）与无快照日期（2026-12-20）均明确标注当日快照不可回看
+            s_fail = client.get(
+                "/api/v1/qc/running/records/SIM-V016/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM016", "qc_date": "2026-12-27"},
+            ).json()["data"]
+            assert s_fail["snapshot_available"] is False
+            assert "不可回看" in (s_fail["snapshot_notice"] or "")
+            assert s_fail["items"] == []
+
+            s_miss = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": "2026-12-20"},
+            ).json()["data"]
+            assert s_miss["snapshot_available"] is False
+            assert "不可回看" in (s_miss["snapshot_notice"] or "")
+
+            # 4. 受限医生视角权限校验：张明医生可查看 SIM001 历史快照，越权查看 SIM002 拒绝 404
+            with factory.begin() as ses:
+                existing_zm = (
+                    ses.query(SysUser)
+                    .filter(SysUser.display_name == "张明医生")
+                    .first()
+                )
+                if existing_zm is None:
+                    existing_zm = SysUser(
+                        id="u-doc-zm-r2",
+                        username="doc_zm_r2",
+                        display_name="张明医生",
+                        role="doctor",
+                        roles_json='["doctor"]',
+                        department="心血管内科",
+                        institute_id=INST,
+                        is_active=True,
+                    )
+                    ses.add(existing_zm)
+                zm_user_id = existing_zm.id
+                zm_username = existing_zm.username
+                ses.add(
+                    MedicalRecordFrontpage(
+                        institute_id=INST,
+                        patient_id="SIM001",
+                        visit_id="SIM-V001",
+                        discharge_dept_name="心血管内科",
+                        attending_physician_sign="张明医生",
+                    )
+                )
+            actor_box["user"] = {
+                "id": zm_user_id,
+                "username": zm_username,
+                "display_name": "张明医生",
+                "department": "心血管内科",
+                "institute_id": INST,
+                "roles": ["doctor"],
+            }
+            doc_ok = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": "2026-12-26"},
+            )
+            assert doc_ok.status_code == 200
+            assert doc_ok.json()["data"]["summary"]["current_issue_count"] == 0
+            doc_deny = client.get(
+                "/api/v1/qc/running/records/SIM-V002/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM002", "qc_date": "2026-12-26"},
+            )
+            assert doc_deny.status_code == 404
+
+            # 5. Standards 静态风险回归：删除 2026-12-27 的 071 快照并清空 12-27 历史明细后，
+            # tracking 严禁借用当前追踪行字段或默认状态重新推导，必须明确标明 snapshot_available=False
+            actor_box["user"] = {
+                "id": "u-qcmgr",
+                "username": "syn_qcmgr",
+                "institute_id": INST,
+                "roles": ["qc_manager"],
+            }
+            with factory() as ses:
+                ses.execute(
+                    sa.text(f"DELETE FROM {RUNNING_QC_DAILY_CASE_SNAPSHOTS_TABLE} WHERE qc_date = '2026-12-27'")
+                )
+                ses.execute(
+                    sa.text(f"DELETE FROM {RUNNING_QC_DAILY_ISSUE_SNAPSHOTS_TABLE} WHERE qc_date = '2026-12-27'")
+                )
+                ses.execute(
+                    sa.text(
+                        f"UPDATE {RUNNING_QC_ISSUE_TRACKS_TABLE} SET history_json = '[]' WHERE visit_id = 'SIM-V001'"
+                    )
+                )
+                ses.commit()
+            tr_missing_hist = client.get(
+                "/api/v1/qc/running/records/SIM-V001/tracking",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": "2026-12-27"},
+            )
+            assert tr_missing_hist.status_code == 200
+            d_mh = tr_missing_hist.json()["data"]
+            assert d_mh["snapshot_available"] is False
+            assert d_mh["tracks"] == []
+            assert "禁止借用当前状态" in (d_mh["snapshot_notice"] or "")
+    finally:
+        engine.dispose()
