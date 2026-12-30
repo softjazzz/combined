@@ -2486,3 +2486,282 @@ def test_r6_admission_basis_gate_and_v5_materials_compatibility(monkeypatch):
     mixed_rows[0]["qc_admission_datetime"] = None
     assert asyncio.run(_run_sched(mixed_rows)) == (200, [1])
     assert len(jobs["J0"]["filters"]["daily_schedule"]["frozen_denominator_refs"]) == 1
+
+
+def test_r6_v6_e2e_frozen_snapshot_admission_eval_070_071_analytics_and_abnormal_materials():
+    """R6 V6 端到端隔离联验：V6 冻结快照 → 业务读取 → 准入(A/B/AB/仅正文/无依据/异常材料) → 规则执行 → 070/071 落账 → 试评与正式统计严格隔离。"""
+    import asyncio
+    from sqlalchemy.pool import StaticPool
+    from app.services import running_qc_analytics as analytics_mod
+    from app.services import running_qc_scheduled_pipeline as pipe
+    from app.services.case_identity import CaseRef
+    from app.services.running_qc import (
+        evaluate_running_case,
+        load_trial_case,
+    )
+
+    cutoff_iso = "2026-04-12T00:00:00+08:00"
+    admit_iso = "2026-04-10T08:00:00+08:00"
+    seen_iso = "2026-04-11T23:55:00+08:00"
+    v6_src = "inpatient_synthetic_v6"
+
+    def _mk_v6_row(
+        visit_id: str,
+        *,
+        basis_type: str,
+        admission_at: str | None,
+        precision: str,
+        time_eligible: bool,
+        materials: list[dict[str, Any]],
+        content_only: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        native = [INST, f"P_{visit_id}", visit_id]
+        sources = (
+            ["admission_record", "inpat_registration"]
+            if basis_type == "AB"
+            else (["admission_record"] if basis_type == "A" else (["inpat_registration"] if basis_type == "B" else []))
+        )
+        return {
+            "institute_id": INST,
+            "patient_id": f"P_{visit_id}",
+            "visit_id": visit_id,
+            "native": native,
+            "checked_at": cutoff_iso,
+            "status": "HIGH",
+            "verified_inpatient": False,
+            "admission_at": admission_at,
+            "admission_precision": precision,
+            "admission_basis": {
+                "type": basis_type,
+                "sources": sources,
+                "time_source": ["inpat_registration"] if basis_type in {"B", "AB"} else (["admission_record"] if time_eligible else []),
+                "time_trusted": time_eligible,
+                "eligible": basis_type != "none",
+            },
+            "content_eligible": basis_type != "none",
+            "time_eligible": time_eligible,
+            "content_only_materials": content_only,
+            "materials": materials,
+            "department": "心血管内科",
+            "department_confidence": "document_hint",
+            "coverage": {
+                "clinical": {
+                    "last_seen": seen_iso,
+                    "through": None,
+                    "completeness": "partial",
+                    "complete_sources": [],
+                }
+            },
+        }
+
+    def _mat(visit_id: str, source: str, kind: str, key: str, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source": source,
+            "kind": kind,
+            "key": f"{kind}/{key}",
+            "native": [INST, f"P_{visit_id}", visit_id],
+            "seen": seen_iso,
+            "at": admit_iso,
+            "modified_at": admit_iso,
+            "state": "active",
+            "version": f"ver-{key}",
+            "data": {
+                "institute_id": INST,
+                "patient_id": f"P_{visit_id}",
+                "visit_id": visit_id,
+                **data,
+            },
+        }
+
+    def _content_mat(visit_id: str, key: str, data: dict[str, Any], *, at_val: str | None = None) -> dict[str, Any]:
+        return {
+            "native": [INST, f"P_{visit_id}", visit_id],
+            "kind": "admission_record",
+            "key": f"admission_record/{key}",
+            "version": f"cver-{key}",
+            "seen": "2026-04-11T23:55:00.123456+08:00",
+            "at": at_val,
+            "modified_at": None,
+            "data": {
+                "institute_id": INST,
+                "patient_id": f"P_{visit_id}",
+                "visit_id": visit_id,
+                **data,
+            },
+        }
+
+    # 1) 构造 V6 冻结快照：覆盖 AB、A(仅正文无时刻)、B(仅登记时间)、none(无依据)
+    snap = {
+        "contract": "clinical_roster_v1",
+        "source_id": v6_src,
+        "trial_only": True,
+        "as_of": cutoff_iso,
+        "rows": [
+            _mk_v6_row(
+                "V_AB",
+                basis_type="AB",
+                admission_at=admit_iso,
+                precision="second",
+                time_eligible=True,
+                materials=[
+                    _mat("V_AB", "clinical", "admission_record", "ADM_AB", {"document_id": "ADM_AB", "chief_complaint": "胸痛2小时", "record_time": admit_iso}),
+                    _mat("V_AB", "clinical", "nursing_record", "NUR_AB", {"document_id": "NUR_AB", "content": "体温36.5℃"}),
+                    _mat("V_AB", "cache", "labtest_master", "LM_AB", {"order_id": "O_AB", "labtest_result_status": "有效"}),
+                    _mat("V_AB", "cache", "labtest_item_report", "LI_AB", {"test_id": "T_AB", "item_id": "I_AB", "report_status": "有效"}),
+                    _mat("V_AB", "cache", "exam_item_report", "EI_AB", {"exam_id": "E_AB", "item_id": "I_AB2", "report_status": "有效"}),
+                ],
+                content_only=[],
+            ),
+            _mk_v6_row(
+                "V_CONTENT_ONLY",
+                basis_type="A",
+                admission_at=None,
+                precision="unknown",
+                time_eligible=False,
+                materials=[_mat("V_CONTENT_ONLY", "clinical", "daily_course_record", "DC_1", {"document_id": "DC_1", "content": "病情平稳"})],
+                content_only=[_content_mat("V_CONTENT_ONLY", "ADM_CO", {"document_id": "ADM_CO", "chief_complaint": "头晕1天"})],
+            ),
+            _mk_v6_row(
+                "V_REG_ONLY",
+                basis_type="B",
+                admission_at=admit_iso,
+                precision="second",
+                time_eligible=True,
+                materials=[],
+                content_only=[],
+            ),
+            _mk_v6_row(
+                "V_NO_BASIS",
+                basis_type="none",
+                admission_at=None,
+                precision="unknown",
+                time_eligible=False,
+                materials=[],
+                content_only=[],
+            ),
+        ],
+    }
+
+    # 2) 读取与准入核验 + 离线规则执行（不调用真实模型）
+    class _OfflineNoCallLLM:
+        async def generate(self, *args, **kwargs):
+            raise AssertionError("offline test must not call external LLM")
+
+    c_ab = load_trial_case(snap, CaseRef(INST, "P_V_AB", "V_AB"))
+    c_co = load_trial_case(snap, CaseRef(INST, "P_V_CONTENT_ONLY", "V_CONTENT_ONLY"))
+    c_b = load_trial_case(snap, CaseRef(INST, "P_V_REG_ONLY", "V_REG_ONLY"))
+    c_none = load_trial_case(snap, CaseRef(INST, "P_V_NO_BASIS", "V_NO_BASIS"))
+
+    assert c_ab.has_admission_basis and c_ab.admission_basis_type == "AB" and c_ab.is_trial and not c_ab.complete
+    assert c_ab.material_revisions["labtest_master"][0]["source"] == "cache"
+    assert c_ab.material_revisions["labtest_item_report"][0]["source"] == "cache"
+    assert c_ab.material_revisions["exam_item_report"][0]["source"] == "cache"
+    assert len(c_ab.documents["nursing_record"]) == 1
+
+    assert c_co.has_admission_basis and c_co.admission_basis_type == "A" and c_co.admission is None and not c_co.time_eligible
+    assert len(c_co.documents["admission_record"]) == 1
+
+    assert c_b.has_admission_basis and c_b.admission_basis_type == "B" and c_b.admission is not None
+    assert c_b.documents.get("admission_record") is None  # 严禁虚构入院记录
+
+    assert not c_none.has_admission_basis and c_none.admission_basis_type == "none"
+    with pytest.raises(ValueError, match="missing_admission_basis"):
+        asyncio.run(evaluate_running_case(c_none, rule_ids=["LX0609-01-01-01"], llm_client=_OfflineNoCallLLM(), settings=None))
+
+    # 对 AB、仅正文、仅登记时间执行程序型时限规则 LX0609-01-01-01：
+    # - AB：已按时完成入院记录 -> S01（合规）
+    # - 仅正文(A, time_eligible=False)：无可靠入院时间 -> S04（数据不足，不推算时间、不误判违规）
+    # - 仅登记时间(B, partial 覆盖)：无入院记录但覆盖为 partial -> S04（数据不足，不将未读到文书判为临床缺陷）
+    from app.core.settings import get_settings
+
+    settings = get_settings()
+    eval_ab = asyncio.run(evaluate_running_case(c_ab, rule_ids=["LX0609-01-01-01"], llm_client=_OfflineNoCallLLM(), settings=settings))
+    eval_co = asyncio.run(evaluate_running_case(c_co, rule_ids=["LX0609-01-01-01"], llm_client=_OfflineNoCallLLM(), settings=settings))
+    eval_b = asyncio.run(evaluate_running_case(c_b, rule_ids=["LX0609-01-01-01"], llm_client=_OfflineNoCallLLM(), settings=settings))
+    assert eval_ab["results"][0]["business_status_code"] == "S01"
+    assert eval_co["results"][0]["business_status_code"] == "S04"
+    assert eval_b["results"][0]["business_status_code"] == "S04"
+
+    # 3) 异常材料状态拦截（DEMO_OLD 已删除 / DEMO_ZERO 数值 0 / DEMO_FALSE 布尔 False）
+    for bad_kind, bad_src, bad_payload in [
+        ("labtest_item_report", "cache", {"test_id": "T1", "item_id": "I1", "report_status": "已删除"}),
+        ("labtest_item_report", "cache", {"test_id": "T2", "item_id": "I2", "report_status": 0}),
+        ("labtest_master", "cache", {"order_id": "O2", "labtest_result_status": False}),
+        ("exam_item_report", "cache", {"exam_id": "E2", "item_id": "I3", "report_status": "作废"}),
+        ("nursing_record", "clinical", {"document_id": "N2", "document_status": False}),
+    ]:
+        bad_snap = {
+            "contract": "clinical_roster_v1",
+            "source_id": v6_src,
+            "trial_only": True,
+            "as_of": cutoff_iso,
+            "rows": [
+                _mk_v6_row(
+                    "V_BAD",
+                    basis_type="B",
+                    admission_at=admit_iso,
+                    precision="second",
+                    time_eligible=True,
+                    materials=[_mat("V_BAD", bad_src, bad_kind, "BAD1", bad_payload)],
+                    content_only=[],
+                )
+            ],
+        }
+        with pytest.raises(ValueError, match="invalid document status"):
+            load_trial_case(bad_snap, CaseRef(INST, "P_V_BAD", "V_BAD"))
+
+    # 4) 070/071 落账与统计看板试评/正式严格隔离
+    engine = sa.create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}, future=True)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    create_running_qc_tracking_tables(engine)
+    create_running_qc_analytics_snapshot_tables(engine)
+    tracking = RunningQCTrackingService(factory)
+
+    trial_cases = [
+        {"institute_id": INST, "patient_id": "P_V_AB", "visit_id": "V_AB", "department": "心血管内科", "attending_doctor": "张明", "roster_status": "HIGH", "is_trial": True},
+        {"institute_id": INST, "patient_id": "P_V_CONTENT_ONLY", "visit_id": "V_CONTENT_ONLY", "department": "心血管内科", "attending_doctor": "张明", "roster_status": "HIGH", "is_trial": True},
+        {"institute_id": INST, "patient_id": "P_V_REG_ONLY", "visit_id": "V_REG_ONLY", "department": "心血管内科", "attending_doctor": "张明", "roster_status": "HIGH", "is_trial": True},
+    ]
+    trial_items = [
+        {**eval_ab["results"][0], "institute_id": INST, "patient_id": "P_V_AB", "visit_id": "V_AB"},
+        {**eval_co["results"][0], "institute_id": INST, "patient_id": "P_V_CONTENT_ONLY", "visit_id": "V_CONTENT_ONLY"},
+        {**eval_b["results"][0], "institute_id": INST, "patient_id": "P_V_REG_ONLY", "visit_id": "V_REG_ONLY"},
+    ]
+    saved_trial = pipe.sync_running_batch_to_tracking_and_analytics(
+        factory,
+        run_key="v6-trial-2026-04-12",
+        source_id=v6_src,
+        institute_id=INST,
+        qc_date="2026-04-12",
+        evaluation_cutoff=cutoff_iso,
+        evaluated_rule_ids=["LX0609-01-01-01"],
+        frozen_cases=trial_cases,
+        items=trial_items,
+    )
+    assert saved_trial["counts"]["enrolled_cases"] == 3
+
+    # 正式统计视图（cohort_mode="formal"）严禁混入任何 V6 试评病历；试评视图（cohort_mode="trial"）准确呈现 3 例
+    analytics_svc = analytics_mod.RunningQCAnalyticsService(factory, tracking_service=tracking)
+    formal_dash = analytics_svc.build_analytics_dashboard(
+        source_id=v6_src,
+        institute_id=INST,
+        scope_filter=lambda _r: True,
+        restricted_viewer=False,
+        preset="custom",
+        start_date="2026-04-12",
+        end_date="2026-04-12",
+        cohort_mode="formal",
+    )
+    trial_dash = analytics_svc.build_analytics_dashboard(
+        source_id=v6_src,
+        institute_id=INST,
+        scope_filter=lambda _r: True,
+        restricted_viewer=False,
+        preset="custom",
+        start_date="2026-04-12",
+        end_date="2026-04-12",
+        cohort_mode="trial",
+    )
+    assert formal_dash["overview"]["inpatient_cases"] == 0
+    assert trial_dash["overview"]["inpatient_cases"] == 3
+    engine.dispose()

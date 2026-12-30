@@ -200,6 +200,25 @@ def _instant(raw: str) -> datetime:
     return value.astimezone(HOSPITAL_TIMEZONE)
 
 
+def _validate_material_status(kind: str, data: Mapping[str, Any]) -> None:
+    """统一结构化状态校验：拒绝明确作废/删除状态及非文本异常状态（如 0 / false），禁止猜测编码语义。"""
+    for doc_col in ("document_status", "documentstatus"):
+        if doc_col in data and data[doc_col] is not None:
+            val = data[doc_col]
+            if not isinstance(val, str) or is_explicitly_invalid_document_status(val):
+                raise ValueError("invalid document status")
+    if kind in {"exam_item_report", "labtest_item_report"}:
+        if "report_status" in data and data["report_status"] is not None:
+            val = data["report_status"]
+            if not isinstance(val, str) or is_explicitly_invalid_document_status(val):
+                raise ValueError("invalid document status")
+    elif kind == "labtest_master":
+        if "labtest_result_status" in data and data["labtest_result_status"] is not None:
+            val = data["labtest_result_status"]
+            if not isinstance(val, str) or is_explicitly_invalid_document_status(val):
+                raise ValueError("invalid document status")
+
+
 def _parse_instant_relaxed(raw: Any) -> datetime:
     """解析 content_only_materials 中允许含亚秒的时间戳，仅用于不晚于截止时刻比较，不赋予秒级时钟资格。"""
     text = str(raw or "").strip()
@@ -995,11 +1014,12 @@ def load_running_case(
         else:
             continue
         data = material["data"]
-        if is_explicitly_invalid_document_status(data.get("document_status")):
-            raise ValueError("invalid document status")
+        if not isinstance(data, Mapping) or not data:
+            raise ValueError("document identity mismatch")
+        _validate_material_status(kind, data)
         if kind == "discharge_record":
             raise ValueError("discharge evidence needs review")
-        if not data or any(
+        if any(
             k in data and data[k] != v for k, v in ref.as_dict().items()
         ):
             raise ValueError("document identity mismatch")
@@ -1053,8 +1073,7 @@ def load_running_case(
             c_data = cmat.get("data")
             if not isinstance(c_data, Mapping) or not c_data:
                 raise ValueError("document identity mismatch")
-            if is_explicitly_invalid_document_status(c_data.get("document_status")):
-                raise ValueError("invalid document status")
+            _validate_material_status(c_kind, c_data)
             if any(k in c_data and c_data[k] != v for k, v in ref.as_dict().items()):
                 raise ValueError("document identity mismatch")
             if any(
