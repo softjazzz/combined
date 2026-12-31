@@ -9,8 +9,8 @@
 .running-qc-overview {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-4);
-  padding: var(--mq-space-5) var(--mq-space-6);
+  gap: 8px;
+  padding: 10px 16px;
   min-width: 0;
   box-sizing: border-box;
 }
@@ -18,7 +18,7 @@
 .running-qc-overview__head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--mq-space-3) var(--mq-space-4);
   min-width: 0;
@@ -27,7 +27,7 @@
 .running-qc-overview__title-group {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-1);
+  gap: 4px;
   min-width: 0;
   flex: 1 1 320px;
 }
@@ -52,7 +52,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--mq-space-2) var(--mq-space-4);
+  gap: 2px 10px;
   color: var(--mq-text-tertiary);
   font-size: var(--mq-font-12);
   line-height: 1.5;
@@ -88,8 +88,8 @@
 /* 6 项核心指标网格 */
 .running-qc-overview__metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
-  gap: var(--mq-space-3);
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0;
   min-width: 0;
 }
 
@@ -97,14 +97,15 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: var(--mq-space-2);
+  gap: 2px;
   min-width: 0;
-  padding: var(--mq-space-3) var(--mq-space-4);
-  border: 1px solid var(--mq-glass-border);
-  border-radius: var(--mq-workbench-radius-card);
-  background: var(--mq-workbench-glass-bg);
-  box-shadow: var(--mq-shadow-sm);
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   box-sizing: border-box;
+  position: relative;
 }
 
 .running-qc-metric-card__top {
@@ -132,7 +133,7 @@
 .running-qc-metric-card__value {
   color: var(--mq-text-primary);
   font-family: var(--mq-font-display);
-  font-size: var(--mq-font-28);
+  font-size: var(--mq-font-24);
   font-weight: 700;
   line-height: 1.15;
   font-variant-numeric: tabular-nums;
@@ -166,8 +167,9 @@
 /* 试评隔离与数据异常提示条 */
 .running-qc-overview__banners {
   display: flex;
-  flex-direction: column;
-  gap: var(--mq-space-2);
+  flex-direction: row;
+  gap: 6px 10px;
+  flex-wrap: wrap;
 }
 
 .running-qc-banner {
@@ -213,7 +215,7 @@
 .running-qc-workbench {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-4);
+  gap: var(--mq-space-3);
   min-width: 0;
 }
 
@@ -221,7 +223,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--mq-space-3);
-  padding: var(--mq-space-4) var(--mq-space-5);
+  padding: 10px 16px;
   min-width: 0;
 }
 
@@ -229,21 +231,21 @@
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: var(--mq-space-3);
+  gap: 8px;
   min-width: 0;
 }
 
 .running-qc-filter-item {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-1);
+  gap: 4px;
   min-width: 0;
-  flex: 0 1 164px;
+  flex: 1 0 120px;
 }
 
 .running-qc-filter-item--keyword {
-  flex: 1 1 210px;
-  min-width: 180px;
+  flex: 2 0 168px;
+  min-width: 160px;
 }
 
 .running-qc-filter-item--rule {
@@ -252,11 +254,11 @@
 }
 
 .running-qc-filter-item--date {
-  flex: 0 1 156px;
+  flex: 0 0 144px;
 }
 
 .running-qc-filter-item--narrow {
-  flex: 0 1 142px;
+  flex: 1 0 114px;
 }
 
 .running-qc-filter-label {
@@ -271,7 +273,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--mq-space-2);
+  gap: 6px;
   margin-left: auto;
   flex-shrink: 0;
 }
@@ -310,8 +312,8 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: var(--mq-space-4) var(--mq-space-5);
-  gap: var(--mq-space-3);
+  padding: 10px 16px;
+  gap: 8px;
 }
 
 .running-qc-list-head {
@@ -343,6 +345,15 @@
   font-size: var(--mq-font-12);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.running-qc-issues-only {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
 }
 
 .running-qc-list-head__right {
@@ -406,7 +417,7 @@
 }
 
 .running-qc-table thead th {
-  padding: var(--mq-space-3) var(--mq-space-3);
+  padding: 9px 8px;
   background: var(--mq-table-header-bg);
   border-bottom: 1px solid var(--mq-border);
   color: var(--mq-text-tertiary);
@@ -417,9 +428,9 @@
 }
 
 .running-qc-table tbody td {
-  padding: var(--mq-space-3) var(--mq-space-3);
+  padding: 9px 8px;
   border-bottom: 1px solid var(--mq-border);
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 .running-qc-table tbody tr:last-child td {
@@ -884,15 +895,34 @@
 }
 
 /* ---------- 响应式断点（1440 / 1366 / 1280 / 150%缩放≈1024-1208有效宽度） ---------- */
+.running-qc-metric-card + .running-qc-metric-card {
+  border-left: 1px solid var(--mq-border);
+}
+
+.running-qc-metric-card__top > .running-qc-metric-icon {
+  position: absolute;
+  inset: 50% 12px auto auto;
+  transform: translateY(-50%);
+}
+
+.running-qc-overview__banners .running-qc-banner {
+  flex: 1 0 auto;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 5px 10px;
+}
+
+.running-qc-filter-actions .mq-btn {
+  padding-inline: 12px;
+}
+
 @media (max-width: 1440px) {
-  .running-qc-overview {
-    padding: var(--mq-space-4) var(--mq-space-5);
+  .running-qc-metric-card__top > .running-qc-metric-icon {
+    display: none;
   }
+}
 
-  .running-qc-overview__metrics {
-    grid-template-columns: repeat(auto-fit, minmax(144px, 1fr));
-  }
-
+@media (max-width: 1440px) {
   .running-qc-col-patient {
     min-width: 196px;
   }
@@ -911,23 +941,6 @@
 }
 
 @media (max-width: 1280px) {
-  .running-qc-overview {
-    padding: var(--mq-space-4);
-  }
-
-  .running-qc-filter-card,
-  .running-qc-list-card {
-    padding: var(--mq-space-3) var(--mq-space-4);
-  }
-
-  .running-qc-overview__metrics {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .running-qc-metric-card__value {
-    font-size: var(--mq-font-24);
-  }
-
   .running-qc-table thead th,
   .running-qc-table tbody td {
     padding: var(--mq-space-2) var(--mq-space-2);
@@ -959,8 +972,29 @@
 }
 
 @media (max-width: 1080px) {
-  .running-qc-overview__metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .running-qc-filter-grid {
+    gap: 6px;
+  }
+
+  .running-qc-filter-grid .running-qc-filter-item--narrow {
+    flex-basis: 104px;
+  }
+
+  .running-qc-filter-grid .running-qc-filter-item--keyword {
+    flex-basis: 156px;
+    min-width: 150px;
+  }
+
+  .running-qc-filter-actions .mq-btn {
+    padding-inline: 9px;
+  }
+
+  .running-qc-col-patient {
+    min-width: 206px;
+  }
+
+  .running-qc-col-dept {
+    min-width: 118px;
   }
 
   .running-qc-form-grid {

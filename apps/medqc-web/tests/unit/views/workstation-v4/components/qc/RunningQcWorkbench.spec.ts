@@ -598,6 +598,92 @@ describe('Running QC V7.1 Workbench', () => {
     expect(restrictedWrapper.get('[data-testid="running-qc-schedule-save"]').attributes('disabled')).toBeDefined()
   })
 
+  it('临床角色不显示排程，试评只说明一次，保留独立的来源异常', () => {
+    const overview = sampleOverview()
+    overview.data_warnings = [
+      '包含隔离试评队列（HIGH），统计与正式在院队列严格分开。',
+      '当前包含高可信推定在院（HIGH）试评病历，仅用于隔离试评，不计入正式质控评分与科室排名。',
+      '部分病程未同步',
+    ]
+    const wrapper = mount(RunningQcOverviewStrip, {
+      props: { overview, canViewSchedule: false },
+    })
+    mountedWrappers.push(wrapper)
+    expect(wrapper.find('[data-testid="running-qc-schedule-trigger"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="running-qc-trial-notice"]').text()).toContain('不计入正式评分')
+    expect(wrapper.findAll('[data-testid="running-qc-data-warning"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('部分病程未同步')
+    expect(wrapper.text()).not.toContain('HIGH')
+  })
+
+  it('提交遇到 503 时沿用原请求继续，收到明确结果后新复查另取编号', async () => {
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false, readonlyDepartmentMode: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+    const open = async () => {
+      await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+      await wrapper.get('[data-testid="running-qc-batch-recheck"]').trigger('click')
+      await flushPromises()
+    }
+    const submit = async () => {
+      await wrapper.get('[data-testid="running-qc-recheck-confirm"]').trigger('click')
+      await flushPromises()
+    }
+    await open()
+    apiMocks.request.mockRejectedValueOnce({ response: { status: 503 } })
+    await submit()
+    expect(wrapper.get('[data-testid="running-qc-recheck-retry"]').text()).toContain('提交结果尚未确认')
+    await submit()
+    await open()
+    await submit()
+    const payloads = apiMocks.request.mock.calls
+      .filter(([config]) => config.url === '/api/v1/qc/running/jobs/manual')
+      .map(([config]) => config.data)
+    expect(payloads).toHaveLength(3)
+    expect(payloads[0].request_id).toBeTruthy()
+    expect(payloads[1]).toEqual(payloads[0])
+    expect(payloads[2].request_id).not.toBe(payloads[0].request_id)
+  })
+
+  it.each([
+    ['failed', 1, 0, '执行失败，完成 0/1'],
+    ['partial_failed', 2, 1, '部分完成，完成 1/2'],
+    ['completed', 1, 1, '复查成功，完成 1/1'],
+    ['rejected', 0, 0, '未受理'],
+  ])('复查按结构化回执展示 %s，兼容旧接口固定成功文案', async (status, accepted, completed, label) => {
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false, readonlyDepartmentMode: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+    await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+    await wrapper.get('[data-testid="running-qc-batch-recheck"]').trigger('click')
+    await flushPromises()
+    apiMocks.request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        success: true,
+        data: {
+          status,
+          accepted_count: accepted,
+          completed_count: completed,
+          message: '手动运行病历质控执行完成',
+        },
+      },
+    })
+    await wrapper.get('[data-testid="running-qc-recheck-confirm"]').trigger('click')
+    await flushPromises()
+    const banner = wrapper.get('[data-testid="running-qc-recheck-banner"]')
+    expect(banner.text()).toContain(label)
+    expect(banner.text()).not.toContain('执行完成')
+    await wrapper.get('[data-testid="running-qc-filter-reset"]').trigger('click')
+    expect(wrapper.find('[data-testid="running-qc-recheck-banner"]').exists()).toBe(false)
+  })
+
   it('RunningQcWorkbenchSection 不施加默认入院日期截断、可靠床号严格校验、并支持跨日追踪与批量手动复查拦截', async () => {
     const wrapper = mount(RunningQcWorkbenchSection, {
       attachTo: document.body,
@@ -638,15 +724,15 @@ describe('Running QC V7.1 Workbench', () => {
     await wrapper.findAll('[data-testid="running-qc-open-tracking"]')[0]!.trigger('click')
     await flushPromises()
     const trackingDrawer = wrapper.get('[data-testid="running-qc-tracking-drawer"]')
-    expect(trackingDrawer.text()).toContain('连续 3 天 · 不重复扣分')
-    // 仅已整改/已补写的超时问题展示“曾超时已补写”，未闭环的“今日新增”时限缺件绝不误标为已补写
+    expect(trackingDrawer.text().replace(/\s+/g, ' ')).toContain('连续检出 3 个质控日 · 不重复扣分')
+    // 仅已整改/已补写的超时问题展示“曾超时已补写”，未闭环的“当日新增”时限缺件绝不误标为已补写
     const timelinessBadges = trackingDrawer.findAll(
       '[data-testid="running-qc-historical-timeliness-badge"]',
     )
     expect(timelinessBadges).toHaveLength(1)
     expect(timelinessBadges[0]!.text()).toContain('曾超时已补写')
     const trackCards = trackingDrawer.findAll('[data-testid="running-qc-track-card"]')
-    expect(trackCards[0]!.text()).toContain('今日新增')
+    expect(trackCards[0]!.text()).toContain('当日新增')
     expect(trackCards[0]!.text()).not.toContain('曾超时已补写')
     expect(trackingDrawer.text()).toContain('暂无法复核（未自动视为已整改）')
     expect(trackingDrawer.findAll('[data-testid="running-qc-history-run"]')).toHaveLength(3)

@@ -9,7 +9,7 @@
       <div class="running-qc-overview__title-group">
         <div class="running-qc-overview__title-row">
           <h2 class="running-qc-overview__title">
-            本轮运行质控概览
+            本轮概览
           </h2>
           <span
             class="mq-status"
@@ -33,24 +33,24 @@
         </div>
         <div class="running-qc-overview__meta-strip">
           <span class="running-qc-overview__meta-item">
-            最近质控时间：<strong>{{ formatRunningQcTimestamp(overview?.latest_qc_time) }}</strong>
+            最近质控 <strong>{{ formatRunningQcTimestamp(overview?.latest_qc_time) }}</strong>
           </span>
           <span class="running-qc-overview__meta-item">
-            冻结评价截止：<strong>{{ formatRunningQcTimestamp(overview?.evaluation_cutoff) }}</strong>
+            评价截止 <strong>{{ formatRunningQcTimestamp(overview?.evaluation_cutoff) }}</strong>
           </span>
           <span class="running-qc-overview__meta-item">
-            数据更新截止：<strong>{{ formatRunningQcTimestamp(overview?.data_cutoff_time) }}</strong>
+            数据截止 <strong>{{ formatRunningQcTimestamp(overview?.data_cutoff_time) }}</strong>
           </span>
           <span
-            v-if="overview?.schedule"
+            v-if="canViewSchedule && overview?.schedule"
             class="running-qc-overview__meta-item"
           >
-            凌晨定时：
+            定时任务
             <strong>
               {{
                 overview.schedule.enabled
-                  ? `已开启（${overview.schedule.run_time} 执行）`
-                  : `已关闭（默认 ${overview.schedule.run_time}）`
+                  ? `${overview.schedule.run_time} 执行`
+                  : `已关闭`
               }}
             </strong>
           </span>
@@ -68,9 +68,10 @@
             name="rules"
             :size="15"
           />
-          55条规则适配说明
+          规则说明
         </button>
         <button
+          v-if="canViewSchedule"
           type="button"
           class="mq-btn running-qc-overview__action-btn"
           data-testid="running-qc-schedule-trigger"
@@ -80,7 +81,7 @@
             name="task"
             :size="15"
           />
-          凌晨定时配置
+          {{ canManageSchedule ? '定时配置' : '查看排程' }}
         </button>
       </div>
     </header>
@@ -99,6 +100,7 @@
         <div class="running-qc-metric-card__top">
           <span class="running-qc-metric-card__label">{{ metric.label }}</span>
           <MqIconTile
+            class="running-qc-metric-icon"
             :name="metric.icon"
             :tone="metric.iconTone"
             :size="32"
@@ -118,7 +120,7 @@
       v-if="
         failedScheduledRetryAttempt ||
           recheckSummary ||
-          overview?.trial_only_notice ||
+          showTrialNotice ||
           visibleWarnings.length > 0
       "
       class="running-qc-overview__banners"
@@ -175,13 +177,13 @@
         </span>
       </div>
       <div
-        v-if="overview?.trial_only_notice"
+        v-if="showTrialNotice"
         class="running-qc-banner running-qc-banner--info"
         role="note"
         data-testid="running-qc-trial-notice"
       >
-        <span class="running-qc-banner__badge">试评隔离说明</span>
-        <span class="running-qc-banner__body">{{ overview.trial_only_notice }}</span>
+        <span class="running-qc-banner__badge">试评</span>
+        <span class="running-qc-banner__body">推定在院病历仅供试评，不计入正式评分和科室排名。</span>
       </div>
       <div
         v-for="(warning, idx) in visibleWarnings"
@@ -190,7 +192,7 @@
         role="status"
         data-testid="running-qc-data-warning"
       >
-        <span class="running-qc-banner__badge">数据同步提示</span>
+        <span class="running-qc-banner__badge">提示</span>
         <span class="running-qc-banner__body">{{ warning }}</span>
       </div>
     </div>
@@ -321,7 +323,7 @@
       </div>
     </Modal>
 
-    <!-- 55条规则适配说明只读弹窗 -->
+    <!-- 规则说明只读弹窗 -->
     <Modal
       v-model:open="rulesModalOpen"
       :footer="null"
@@ -514,7 +516,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
   const list: OverviewMetricCard[] = [
     {
       key: 'enrolled',
-      label: '本轮纳入病历',
+      label: '纳入病历',
       value: enrolled,
       unit: '份',
       icon: 'stack',
@@ -523,7 +525,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
     },
     {
       key: 'confirmed_cases',
-      label: '存在确定问题病历',
+      label: '有问题病历',
       value: confirmedCases,
       unit: '份',
       icon: 'issue',
@@ -532,7 +534,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
     },
     {
       key: 'new_issues',
-      label: '今日新增问题',
+      label: '当日新增',
       value: newIssues,
       unit: '项',
       icon: 'running',
@@ -541,7 +543,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
     },
     {
       key: 'persisting_issues',
-      label: '持续存在问题',
+      label: '持续问题',
       value: persistingIssues,
       unit: '项',
       icon: 'history',
@@ -550,7 +552,7 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
     },
     {
       key: 'rectified_issues',
-      label: '当日新整改',
+      label: '当日整改',
       value: rectifiedIssues,
       unit: '项',
       icon: 'success',
@@ -604,9 +606,18 @@ const triggerModeLabel = computed(() => {
   return ''
 })
 
-const visibleWarnings = computed(() =>
-  (props.overview?.data_warnings || []).map((item) => String(item || '').trim()).filter(Boolean),
+// 只合并已知的重复系统通知，保留其他来源和执行异常的原始提示。
+const trialNotices = new Set([
+  '包含隔离试评队列（HIGH），统计与正式在院队列严格分开。',
+  '当前包含高可信推定在院（HIGH）试评病历，仅用于隔离试评，不计入正式质控评分与科室排名。',
+])
+const warnings = computed(() => [...new Set(
+  (props.overview?.data_warnings || []).map((item) => item.trim()).filter(Boolean),
+)])
+const showTrialNotice = computed(() =>
+  Boolean(props.overview?.trial_only_notice) || warnings.value.some((text) => trialNotices.has(text)),
 )
+const visibleWarnings = computed(() => warnings.value.filter((text) => !trialNotices.has(text)))
 
 const failedScheduledRetryAttempt = computed(() => {
   const attempt = props.overview?.latest_scheduled_attempt
@@ -734,7 +745,7 @@ async function saveScheduleConfig() {
   }
 }
 
-/* ---------- 55条规则适配说明只读弹窗 ---------- */
+/* ---------- 规则说明只读弹窗 ---------- */
 const RULE_GROUP_OPTIONS = [
   { value: 'ALL', label: '全部' },
   { value: 'A', label: 'A组' },

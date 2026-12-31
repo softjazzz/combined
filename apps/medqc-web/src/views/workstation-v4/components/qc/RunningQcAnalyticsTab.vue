@@ -48,7 +48,7 @@
 
           <Select
             v-if="!isDoctorOnly"
-            :value="readonlyDepartmentMode && lockedDepartment ? lockedDepartment : activeDepartment"
+            :value="readonlyDepartmentMode && lockedDepartment ? lockedDepartment : activeDepartment || undefined"
             aria-label="科室筛选"
             style="width: 160px"
             :disabled="readonlyDepartmentMode"
@@ -61,7 +61,7 @@
 
           <Select
             v-if="!isDoctorOnly"
-            v-model:value="activeDoctor"
+            :value="activeDoctor || undefined"
             aria-label="主管医生筛选"
             style="width: 150px"
             :options="doctorFilterOptions"
@@ -177,8 +177,10 @@
           class="rqa-def-card"
         >
           <strong>{{ def.label }}</strong>
-          <div>分子：{{ def.numerator }}</div>
-          <div>分母：{{ def.denominator }}</div>
+          <template v-if="key !== 'duration_metrics'">
+            <div>分子：{{ def.numerator }}</div>
+            <div>分母：{{ def.denominator }}</div>
+          </template>
           <div>公式：{{ def.formula }}</div>
           <div>说明：{{ def.note }}</div>
         </div>
@@ -248,7 +250,7 @@
         <!-- 模块 1：全院每日质控概览（含昨日同口径对比与区间四维口径） -->
         <section
           class="rqa-kpi-grid"
-          aria-label="全院每日质控概览"
+          :aria-label="scopeName + '每日质控概览'"
           data-testid="rqa-overview-kpis"
         >
           <article class="rqa-kpi-card">
@@ -267,7 +269,7 @@
               <span
                 v-if="yc.has_baseline"
                 class="rqa-delta"
-              >较昨日 {{ formatAnalyticsDelta(yc.inpatient_cases_delta) }}</span>
+              >较前一日 {{ formatAnalyticsDelta(yc.inpatient_cases_delta) }}</span>
             </div>
             <div class="rqa-kpi-card__sub">
               已完成 {{ overview.completed_cases }}
@@ -295,7 +297,7 @@
               >{{ formatAnalyticsDelta(yc.qc_coverage_rate_delta, true) }}</span>
             </div>
             <div class="rqa-kpi-card__sub">
-              {{ overview.completed_cases }} / {{ overview.should_qc_cases }}（不含部分完成/失败）
+              完整执行 / 应质控 <b>{{ overview.completed_cases }}/{{ overview.should_qc_cases }}</b>
             </div>
           </article>
 
@@ -325,7 +327,9 @@
               >{{ formatAnalyticsDelta(yc.confirmed_issue_cases_delta) }}</span>
             </div>
             <div class="rqa-kpi-card__sub">
-              仅 S02 确定问题 · 共 {{ overview.confirmed_issue_total }} 项
+              有问题 / 有效评价
+              <b>{{ overview.confirmed_issue_cases }}/{{ overview.effective_evaluated_cases }}</b>
+              · 共 {{ overview.confirmed_issue_total }} 项
             </div>
           </button>
 
@@ -337,7 +341,7 @@
             @click="focusDrilldownState('new')"
           >
             <div class="rqa-kpi-card__top">
-              <span class="rqa-kpi-card__label">今日新增问题</span>
+              <span class="rqa-kpi-card__label">当日新增问题</span>
               <MqIconTile
                 name="running"
                 tone="danger"
@@ -394,7 +398,7 @@
             @click="focusDrilldownState('rectified')"
           >
             <div class="rqa-kpi-card__top">
-              <span class="rqa-kpi-card__label">今日已整改 / 整改率</span>
+              <span class="rqa-kpi-card__label">当日已整改 / 整改率</span>
               <MqIconTile
                 name="fp_qc"
                 tone="success"
@@ -455,7 +459,7 @@
                   趋势分析
                 </h3>
                 <span class="rqa-panel__hint">
-                  {{ activeDepartment ? `当前科室：${displayDept(activeDepartment)}` : '全院授权范围' }} · 按每日正式批次趋势
+                  {{ activeDepartment ? `当前科室：${displayDept(activeDepartment)}` : scopeName }} · {{ cohortMode === 'trial' ? '试评趋势' : '按每日正式批次趋势' }}
                 </span>
               </div>
               <div
@@ -1065,8 +1069,14 @@ interface DrillCrumb {
   label: string
 }
 
+const scopeName = computed(() => {
+  if (props.isDoctorOnly) return '本人范围'
+  if (props.readonlyDepartmentMode) return props.lockedDepartment || '本科室'
+  return '全院'
+})
+
 const drillCrumbs = computed<DrillCrumb[]>(() => {
-  const list: DrillCrumb[] = [{ key: 'root', label: props.isDoctorOnly ? '本人范围' : '全院' }]
+  const list: DrillCrumb[] = [{ key: 'root', label: scopeName.value }]
   if (activeDepartment.value && !props.readonlyDepartmentMode && !props.isDoctorOnly) {
     list.push({ key: 'dept', label: `科室：${displayDept(activeDepartment.value)}` })
   }
@@ -1117,6 +1127,7 @@ function buildCommonQuery() {
 }
 
 async function loadDashboard() {
+  exportNotice.value = ''
   dashAbort?.abort()
   dashAbort = new AbortController()
   loading.value = true
@@ -1212,7 +1223,8 @@ function handleDepartmentSelect(val: unknown) {
   loadAll()
 }
 
-function handleDoctorSelect() {
+function handleDoctorSelect(value: unknown) {
+  activeDoctor.value = value ? String(value) : ''
   selectedPatientVisitId.value = ''
   selectedPatientName.value = ''
   loadAll()
@@ -1421,7 +1433,9 @@ async function handleExportExcel() {
   exportNotice.value = ''
   exportError.value = false
   try {
+    const sourceDashboard = dashAbort
     const res = await exportRunningQcAnalyticsExcel(buildCommonQuery())
+    if (sourceDashboard !== dashAbort) return
     if (!res.success || !res.data) {
       exportError.value = true
       exportNotice.value = res.message || '导出每日报表失败'

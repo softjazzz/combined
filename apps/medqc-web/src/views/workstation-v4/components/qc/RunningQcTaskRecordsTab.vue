@@ -49,7 +49,7 @@
 
         <div class="rqa-toolbar-right">
           <span
-            v-if="scheduleSummary"
+            v-if="canViewSchedule && scheduleSummary"
             class="rqa-pill rqa-pill--brand"
           >
             凌晨自动质控：{{ scheduleSummary.enabled ? `已启用（${scheduleSummary.run_time}）` : `未启用（默认 ${scheduleSummary.run_time}）` }}
@@ -58,9 +58,9 @@
       </div>
 
       <div class="rqa-banner rqa-banner--info">
-        <span class="rqa-banner__badge">批次防重口径</span>
+        <span class="rqa-banner__badge">统计说明</span>
         <span class="rqa-banner__body">
-          同一业务日内的自动任务、失败重试与手动补充复查均完整留痕；系统自动标明每日唯一正式统计批次，失败重试与手动补充复查绝不重复叠加计入每日统计汇总。
+          每日仅统计正式批次。失败重试与手动复查保留记录，不重复计入。
         </span>
       </div>
     </div>
@@ -69,12 +69,20 @@
       <div class="rqa-panel__head">
         <div>
           <h2 class="rqa-panel__title">
-            运行质控执行台账与版本关系
+            任务记录
           </h2>
           <span class="rqa-panel__hint">
-            共 {{ tasksData?.total ?? 0 }} 条执行记录 · 覆盖 {{ tasksData?.official_date_count ?? 0 }} 个正式统计业务日
+            显示 {{ visibleTasks.length }} / {{ tasksData?.total ?? 0 }} 条 · 覆盖 {{ tasksData?.official_date_count ?? 0 }} 个正式统计日
           </span>
         </div>
+        <label class="rqa-official-only">
+          <input
+            v-model="officialOnly"
+            type="checkbox"
+            data-testid="running-qc-official-only"
+          >
+          只看正式批次
+        </label>
       </div>
 
       <Alert
@@ -90,35 +98,36 @@
         tip="正在加载运行质控任务记录…"
       >
         <div
-          v-if="tasksData && tasksData.items.length > 0"
+          v-if="visibleTasks.length > 0"
           class="rqa-table-wrap"
         >
           <table
-            class="rqa-table"
+            class="rqa-table rqa-tasks-table"
             data-testid="running-qc-tasks-table"
           >
             <thead>
               <tr>
-                <th>业务日期</th>
-                <th>批次性质与版本关系</th>
+                <th>质控日</th>
+                <th>任务批次</th>
                 <th>统计口径</th>
-                <th>触发方式</th>
                 <th>执行状态</th>
-                <th>冻结截止时刻</th>
                 <th>纳入 / 完成</th>
-                <th>确定问题病历</th>
-                <th>新增 / 持续 / 已整改</th>
+                <th>问题病历</th>
+                <th>问题变化（项）</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr
-                v-for="task in tasksData.items"
+                v-for="task in visibleTasks"
                 :key="task.id"
                 :data-testid="`running-qc-task-row-${task.id}`"
               >
                 <td class="mq-mono">
                   {{ task.qc_date }}
+                  <div class="rqa-panel__hint">
+                    截至 {{ formatRunningQcTimestamp(task.evaluation_cutoff) }}
+                  </div>
                 </td>
                 <td>
                   <div style="display: flex; flex-direction: column; gap: 3px">
@@ -139,17 +148,14 @@
                     {{ task.included_in_official_stats ? '计入正式统计' : '不重复计入' }}
                   </span>
                 </td>
-                <td>{{ task.trigger_mode === 'scheduled' ? '凌晨定时' : '手动复查' }}</td>
                 <td>
+                  <div>{{ task.trigger_mode === 'scheduled' ? '凌晨定时' : '手动复查' }}</div>
                   <span
                     class="rqa-pill"
                     :class="statusPillClass(task.task_status)"
                   >
                     {{ statusLabel(task.task_status) }}
                   </span>
-                </td>
-                <td class="mq-mono">
-                  {{ formatRunningQcTimestamp(task.evaluation_cutoff) }}
                 </td>
                 <td>
                   <template v-if="task.scope_unverifiable || task.enrolled_cases === null">
@@ -204,7 +210,7 @@
         <Empty
           v-else
           :image="Empty.PRESENTED_IMAGE_SIMPLE"
-          description="暂无运行病历质控任务记录"
+          :description="officialOnly ? '当前筛选范围内无正式批次' : '暂无运行病历质控任务记录'"
         />
       </Spin>
     </div>
@@ -223,6 +229,7 @@ import { formatRunningQcTimestamp } from '@/services/running-qc-service'
 const props = defineProps<{
   sourceId?: string
   confirmedResultsOnly: boolean
+  canViewSchedule?: boolean
   refreshToken?: number
 }>()
 
@@ -251,6 +258,12 @@ const statusOptions = [
   { value: 'failed', label: '执行失败' },
 ]
 
+const officialOnly = ref(false)
+const visibleTasks = computed(() => {
+  const items = tasksData.value?.items ?? []
+  return officialOnly.value ? items.filter(task => task.included_in_official_stats) : items
+})
+
 const scheduleSummary = computed(() => tasksData.value?.schedule ?? null)
 
 function handleDateRangeChange(value: unknown) {
@@ -262,6 +275,7 @@ function handleDateRangeChange(value: unknown) {
 }
 
 function resetFilters() {
+  officialOnly.value = false
   triggerMode.value = ''
   taskStatus.value = ''
   dateRange.value = null

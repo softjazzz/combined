@@ -556,7 +556,8 @@ export async function exportRunningQcAnalyticsExcel(
 }
 
 export function formatAnalyticsPercent(value?: number | null): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  if (value === null) return '不可计算'
+  if (value === undefined || Number.isNaN(value)) return '—'
   return `${(value * 100).toFixed(1)}%`
 }
 
