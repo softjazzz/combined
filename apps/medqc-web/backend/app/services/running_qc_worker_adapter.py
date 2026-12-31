@@ -17,8 +17,12 @@ from zoneinfo import ZoneInfo
 
 from ..core.settings import get_settings
 from .case_identity import CaseRef, normalize_case_refs
+from .llm_dispatch.provider_profiles import ProviderConfigurationError
 from .luxian_0609.clinical_material_policy import is_valid_admission_record_content
 from .luxian_0609.customer_renderer import ensure_seven_state_fields
+from .qc_cancellation import QCJobCancelled, raise_if_cancelled
+from .qc_execution_errors import safe_exception_failure
+from .qc_workspace.case_ledger import reconcile_batch_accounting
 from .running_qc import evaluate_running_case, load_running_case
 from .running_qc_inpatient_adapter import (
     InpatientRosterAdapter,
@@ -358,11 +362,14 @@ async def execute_inpatient_roster_running_shard(
     total_cache_misses = 0
 
     for idx, ref in enumerate(accepted_refs, start=1):
+        raise_if_cancelled()
         tri = tuple(ref)
         raw_row = rows_by_tri[tri]
         case_meta = _extract_case_meta_from_row(raw_row, fallback_meta=frozen_meta_by_tri.get(tri))
+        phase = "material_capture"
         try:
             case = load_running_case(snapshot, ref, allow_verified=allow_verified)
+            phase = "evaluate_running_case"
             eval_out = await eval_runner(
                 case,
                 rule_ids=rule_ids,
@@ -378,9 +385,10 @@ async def execute_inpatient_roster_running_shard(
             )
             if not raw_results:
                 raise ValueError("running_qc_empty_evaluation_result")
+            case_items = []
             for item in raw_results:
                 if not isinstance(item, Mapping):
-                    continue
+                    raise ValueError("running_qc_invalid_evaluation_result")
                 enriched = {
                     **dict(item),
                     **ensure_seven_state_fields(item),
@@ -395,8 +403,7 @@ async def execute_inpatient_roster_running_shard(
                     "is_trial": case.is_trial,
                     "source_id": case.source_id,
                 }
-                all_items.append(enriched)
-            completed_cases += 1
+                case_items.append(enriched)
             if isinstance(eval_out, Mapping):
                 usage = eval_out.get("usage") if isinstance(eval_out.get("usage"), Mapping) else {}
                 cache_sum = (
@@ -408,25 +415,29 @@ async def execute_inpatient_roster_running_shard(
                 total_tokens += int(usage.get("total_tokens") or 0)
                 total_cache_hits += int(cache_sum.get("hits") or 0)
                 total_cache_misses += int(cache_sum.get("misses") or 0)
+            all_items.extend(case_items)
+            completed_cases += 1
+        except (QCJobCancelled, ProviderConfigurationError):
+            raise
         except Exception as exc:
+            failure = safe_exception_failure(exc)
             logger.warning(
-                "运行质控独立在院分片单病例执行异常 job_id=%s visit_id=%s err=%s",
-                job_id,
-                ref.visit_id,
-                type(exc).__name__,
+                "运行质控独立在院分片单病例执行异常 job_id=%s index=%d reason=%s",
+                job_id, idx, failure["reason_code"],
             )
-            all_failed_records.append(
-                {
-                    "institute_id": ref.institute_id,
-                    "patient_id": ref.patient_id,
-                    "visit_id": ref.visit_id,
-                    "record_id": ref.visit_id,
-                    "department": case_meta["department"],
-                    "attending_doctor": case_meta["attending_doctor"],
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "error_phase": "evaluate_running_case",
-                }
-            )
+            failed_case = {
+                **ref.as_dict(),
+                "record_id": ref.visit_id,
+                "department": case_meta["department"],
+                "attending_doctor": case_meta["attending_doctor"],
+                "error_phase": phase,
+                **failure,
+            }
+            # 取材失败按病例登记。整例执行中断时，该例未交付的规则逐项登记。
+            if phase == "material_capture":
+                all_failed_records.append(failed_case)
+            else:
+                all_failed_records.extend({**failed_case, "rule_id": rid} for rid in rule_ids)
 
         if idx == total_records or idx % 50 == 0:
             workspace.update_batch_job_progress(
@@ -441,17 +452,26 @@ async def execute_inpatient_roster_running_shard(
                     "processed_records": idx,
                     "total_records": total_records,
                     "completed_cases": completed_cases,
-                    "failed_cases": len(all_failed_records),
+                    "failed_cases": idx - completed_cases,
                 },
             )
 
-    failed_count = len(all_failed_records)
+    raise_if_cancelled()
+    accounting = reconcile_batch_accounting(
+        batch_items=all_items,
+        batch_failures=all_failed_records,
+        expected_rules=rule_ids,
+        execution_rule_count=len(rule_ids),
+        customer_rule_count=len(rule_ids),
+    )
+    failed_count = total_records - completed_cases
     execution_status = (
         "completed"
         if failed_count == 0
         else ("partial_failed" if completed_cases > 0 else "failed")
     )
     summary = {
+        **accounting.as_summary_counts(),
         "total_records": total_records,
         "processed_records": total_records,
         "rule_count": total_rules,
@@ -476,28 +496,24 @@ async def execute_inpatient_roster_running_shard(
         "finished_at": datetime.now(_SHANGHAI).replace(microsecond=0).isoformat(),
     }
 
-    error_msg: Optional[str] = None
-    if execution_status == "failed":
-        error_msg = f"inpatient_running_shard_all_failed:{failed_count}"
-        workspace.fail_batch_job(
-            job_id=job_id,
-            **attempt_kwargs,
-            error_message=error_msg,
-            summary=summary,
-            items=all_items,
-            failed_records=all_failed_records,
+    # 已执行分片即使全部失败，也须经同一交付校验落账并保留失败明细。
+    error_msg = None
+    if failed_count:
+        error_msg = (
+            f"inpatient_running_shard_all_failed:{failed_count}"
+            if not completed_cases
+            else f"inpatient_running_shard_partial_failed:{failed_count}/{total_records}"
         )
-    else:
-        if execution_status == "partial_failed":
-            error_msg = f"inpatient_running_shard_partial_failed:{failed_count}/{total_records}"
-        workspace.complete_batch_job(
-            job_id=job_id,
-            **attempt_kwargs,
-            summary=summary,
-            items=all_items,
-            failed_records=all_failed_records,
-            error_message=error_msg,
-        )
+    saved = workspace.complete_batch_job(
+        job_id=job_id,
+        **attempt_kwargs,
+        summary=summary,
+        items=all_items,
+        failed_records=all_failed_records,
+        error_message=error_msg,
+    )
+    if saved is False:
+        raise QCJobCancelled("运行质控任务已取消或执行权已变更")
 
     sync_res = sync_completed_workspace_running_job(
         workspace,

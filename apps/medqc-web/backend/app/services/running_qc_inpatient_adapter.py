@@ -571,6 +571,18 @@ def _verify_and_sanitize_frozen_snapshot(
             row_copy["verified_inpatient"] = False
             row_copy["official_eligible"] = False
             row_copy["is_trial"] = True
+        # 身份已核验不能证明资料齐全。只在业务投影降为试评，保留原始封存行及摘要。
+        if row_copy.get("verified_inpatient") is True and str(row_copy.get("status") or "").strip().upper() == "VERIFIED":
+            coverage = row_copy.get("coverage")
+            if not isinstance(coverage, Mapping) or not all(
+                isinstance(coverage.get(source), Mapping)
+                and coverage[source].get("completeness") == "complete"
+                for source in ("clinical", "cache")
+            ):
+                row_copy.update(
+                    status="HIGH", verified_inpatient=False, official_eligible=False,
+                    is_trial=True, trial_only=True,
+                )
         row_copy.setdefault("source_id", snap_source_id)
         sanitized_rows.append(row_copy)
 

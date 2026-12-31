@@ -1673,20 +1673,44 @@ async def _run_batch_attempt(
             if isinstance(filters.get("daily_schedule"), Mapping)
             else None
         )
+
+        def _is_cancelled() -> bool:
+            if progress_writer is not None and progress_writer.canceled_observed:
+                return True
+            if external_cancellation_check is not None and bool(
+                external_cancellation_check()
+            ):
+                return True
+            lightweight_check = getattr(
+                workspace,
+                "is_batch_job_canceled_or_missing",
+                None,
+            )
+            if callable(lightweight_check):
+                return bool(lightweight_check(job_id=job_id, **attempt_kwargs))
+            latest = workspace.get_batch_job_for_processing(job_id=job_id)
+            if not latest:
+                return True
+            return str(latest.get("status") or "").strip().lower() == "canceled"
+
+        def _raise_if_cancelled() -> None:
+            raise_if_cancelled(_is_cancelled)
+
         from .running_qc_worker_adapter import (
             execute_inpatient_roster_running_shard,
             is_inpatient_roster_job_filters,
         )
 
         if job_scope.strip().lower() == "running" and is_inpatient_roster_job_filters(filters):
-            await execute_inpatient_roster_running_shard(
-                job_id=job_id,
-                current_job=current,
-                workspace=workspace,
-                qc_service=qc_service,
-                attempt_kwargs=attempt_kwargs,
-                rule_ids=rule_ids,
-            )
+            with cancellation_scope(_is_cancelled):
+                await execute_inpatient_roster_running_shard(
+                    job_id=job_id,
+                    current_job=current,
+                    workspace=workspace,
+                    qc_service=qc_service,
+                    attempt_kwargs=attempt_kwargs,
+                    rule_ids=rule_ids,
+                )
             return
         scheduled_running_as_of: Optional[str] = None
         if (
@@ -1976,28 +2000,6 @@ async def _run_batch_attempt(
                     total_records - processed_count - active_count,
                 ),
             }
-
-        def _is_cancelled() -> bool:
-            if progress_writer is not None and progress_writer.canceled_observed:
-                return True
-            if external_cancellation_check is not None and bool(
-                external_cancellation_check()
-            ):
-                return True
-            lightweight_check = getattr(
-                workspace,
-                "is_batch_job_canceled_or_missing",
-                None,
-            )
-            if callable(lightweight_check):
-                return bool(lightweight_check(job_id=job_id, **attempt_kwargs))
-            latest = workspace.get_batch_job_for_processing(job_id=job_id)
-            if not latest:
-                return True
-            return str(latest.get("status") or "").strip().lower() == "canceled"
-
-        def _raise_if_cancelled() -> None:
-            raise_if_cancelled(_is_cancelled)
 
         def _build_progress_patch(processed_records_count: int) -> Dict[str, Any]:
             stats = batch_status_summary(all_items, all_failed_records, processed_records_count, final=False, postprocessed=should_postprocess_job)
