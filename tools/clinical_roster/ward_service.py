@@ -98,6 +98,9 @@ def install(cfg):
                 f"CREATE TABLE IF NOT EXISTS cdm.{t}({','.join(k + ' ' + ty for k, ty in fields.items())},PRIMARY KEY({','.join(pk)}))"
             )
 
+        q.execute(
+            "ALTER TABLE cdm.first_course_record ADD COLUMN IF NOT EXISTS record_datetime timestamp"
+        )
         adm.install(q)
 
 
@@ -139,6 +142,43 @@ def columns(q, t):
     return {x for (x,) in q.fetchall()}
 
 
+FIRST = "first_course_record"
+CHAPTERS = {
+    "case_characteristic": "病例特点",
+    "diagnose_based_on": "诊断依据",
+    "differential_diagnosis": "鉴别诊断",
+    "treatment_plan": "诊疗计划",
+}
+
+
+def first_body(data, old):
+    raw = data.get("record_content")
+    chapters = {k: data[k] for k in CHAPTERS if k in data}
+    if any(x is not None and not isinstance(x, str) for x in (raw, *chapters.values())):
+        return None, "invalid_section"
+    prior = old["projection"] if old else {}
+    original = bool(raw and raw.strip())
+    if old and not original and prior.get("content_origin", "original") == "original":
+        return None, "original_loss"
+    if any(
+        (v or "").strip() and not (chapters.get(k) or "").strip()
+        for k, v in prior.get("sections", {}).items()
+    ):
+        return None, "section_loss"
+    if not original:
+        data["record_content"] = "\n".join(
+            f"{CHAPTERS[k]}：{v}" for k, v in chapters.items() if v and v.strip()
+        )
+    return dict(
+        content_origin="original" if original else "structured",
+        original_record_content=raw,
+        sections=chapters,
+        record_time=data.get("record_time"),
+        submit_time=data.get("submit_time"),
+        last_modified_time=data.get("last_modified_time"),
+    ), None
+
+
 def rows(q, t, scope, known):
     keys = (
         (*v.ID,)
@@ -173,6 +213,8 @@ def rows(q, t, scope, known):
     if t == adm.TABLE:
         allowed.update(adm.SECTIONS)
         required.add("document_status")
+    if t == FIRST:
+        allowed.update(CHAPTERS)
     if t == REG and "document_status" not in cols:
         raise ValueError("registration_contract")
     if not required <= cols:
@@ -183,10 +225,16 @@ def rows(q, t, scope, known):
     if "record_status" in names:
         hash_input = "CASE WHEN record_status IS NULL THEN to_jsonb(x)-'record_status' ELSE to_jsonb(x) END"
     # 指纹包含完整三键和材料键；未改变的行只返回身份和摘要。重复键一律交给隔离逻辑。
+    body = "to_jsonb(x)"
+    if t == FIRST:
+        # 旧合同投影完全相同才能在相同源时钟下补充字段，不把升级当成源修订。
+        legacy = "to_jsonb(x)" + "".join(f" - '{k}'" for k in CHAPTERS)
+        body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
+        hash_input = "jsonb_build_array('first-v1',to_jsonb(x))"
     query = f"""WITH x AS (
         SELECT {",".join(names)} FROM public.{t}
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
-        delta AS MATERIALIZED (SELECT {",".join(keys)},to_jsonb(x) AS body,
+        delta AS MATERIALIZED (SELECT {",".join(keys)},{body} AS body,
         encode(sha256(convert_to(({hash_input})::text,'UTF8')),'hex') AS fp FROM x)
         SELECT {",".join(keys)},fp,CASE WHEN fp=ANY(%s::text[]) THEN NULL ELSE body END FROM delta"""
     args = tuple(map(list, zip(*scope))) if scope else ([], [], [])
@@ -421,6 +469,11 @@ def convert(t, k, n, data, old, now):
             return None, "lifecycle_review"
         if data.get("visit_type") not in (None, "", "I", "住院"):
             return None, "non_inpatient_document"
+    if t == FIRST:
+        data = dict(data)
+        extra, problem = first_body(data, old)
+        if problem:
+            return None, problem
     if kind == "admit":
         extra, problem = adm.assemble(data, old)
         if problem:
@@ -469,7 +522,7 @@ def convert(t, k, n, data, old, now):
     row[clock] = instant(at)
     event, reason = v.make_event(t, list(k), list(n), row, old, now)
     if event and extra:
-        event["admission_details"] = extra
+        event["document_details"] = extra
     return event, reason
 
 
@@ -578,14 +631,34 @@ def cycle(cfg):
             else:
                 if not reason:
                     try:
-                        candidate, reason = convert(t, k, n, data, old, now)
+                        enrich = (
+                            t == FIRST
+                            and old
+                            and not prev
+                            and "record_datetime" not in old["target"]
+                            and oldfp == "clinical:" + data["_prior_fp"]
+                        )
+                        candidate, reason = convert(
+                            t, k, n, data, None if enrich else old, now
+                        )
+                        if enrich and candidate:
+                            candidate["version"] = old["version"]
                     except (TypeError, ValueError, OverflowError):
                         reason = "invalid_source_value"
                     if not reason and t != REG:
+                        if (
+                            t == FIRST
+                            and old
+                            and "record_datetime" not in old["target"]
+                        ):
+                            # 升级新增列仅允许空值，整行漂移比较仍由 publish 完成。
+                            old = dict(
+                                old, target=dict(old["target"], record_datetime=None)
+                            )
                         reason = v.publish(q, t, candidate, old, document_pk=True)
-                        if not reason and t == adm.TABLE:
+                        if not reason and t in {adm.TABLE, FIRST}:
                             candidate["projection"].update(
-                                candidate.pop("admission_details")
+                                candidate.pop("document_details")
                             )
                     if not reason:
                         event = candidate

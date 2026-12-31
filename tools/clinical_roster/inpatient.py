@@ -31,7 +31,7 @@ ID = ("institute_id", "patient_id", "visit_id")
 TABLES = {
     "admission_record": ("admit", "admission_time", "admission_datetime"),
     "discharge_record": ("discharge", "discharge_time", "discharge_time"),
-    "first_course_record": ("first", "record_time", None),
+    "first_course_record": ("first", "record_time", "record_datetime"),
     "daily_course_record": ("note", "record_time", "record_datetime"),
     "senior_course_record": ("round", "round_time", None),
     "consultation_record": ("consult", "consultation_time", None),
@@ -86,7 +86,10 @@ def layout(table):
         "date": "date",
     }
     assert p.table == table and p.primary_key[:3] == ID
-    return p.primary_key, {m.target: types[m.target_type] for m in p.mappings}
+    fields = {m.target: types[m.target_type] for m in p.mappings}
+    if table == "first_course_record":
+        fields["record_datetime"] = "timestamp"
+    return p.primary_key, fields
 
 
 def connect(name):

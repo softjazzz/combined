@@ -128,7 +128,7 @@ def export(cases, links, observed, cutoff, decide, cache):
                 if e["kind"] in {"admit", "discharge"}:
                     usable.append(e)
                 if e["kind"] == "admit" or (
-                    not e["at"] and e["kind"] in {"round", "consult"}
+                    not e["at"] and e["kind"] in {"round", "consult", "first"}
                 ):
                     content.append(
                         dict(
