@@ -531,6 +531,7 @@ class CaseEvaluationContext:
     envelope_id: Optional[str] = None
     department: str = ""
     attending_doctor: str = ""
+    confirm_scheduled_closures: bool = False
 
 
 class RunningQCTrackingService:
@@ -1396,6 +1397,11 @@ class RunningQCTrackingService:
                             ctx=ctx,
                             now=now,
                         )
+                        if existing.get("_confirmed_manual_closure"):
+                            batch_evidence_overrides[tid] = {
+                                "summary_text": _safe_str(meta.get("summary_text")),
+                                "evidence": dict(meta.get("evidence_payload") or {}),
+                            }
                         continue
                     if prev_st not in _OPEN_TRACK_STATUSES:
                         continue
@@ -1694,6 +1700,9 @@ class RunningQCTrackingService:
                             "summary_text": override["summary_text"],
                             "issue_summary": override["summary_text"],
                             "evidence": override["evidence"],
+                            "confirmed_manual_closure": bool(
+                                existing_by_id[t_id].get("_confirmed_manual_closure")
+                            ),
                         }
                     )
                 else:
@@ -1714,6 +1723,47 @@ class RunningQCTrackingService:
         finally:
             if owns_session:
                 active_session.close()
+
+    def _pending_manual_closure(
+        self, session: Session, existing: Mapping[str, Any], ctx: CaseEvaluationContext
+    ) -> Optional[list[dict[str, Any]]]:
+        """按当前缺陷周期的 070 事件和批次来源核实：定时检出、手动整改、尚未经定时确认。"""
+        history = _safe_json_loads(existing.get("history_json"), [])
+        if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+            return None
+        closure = history[-1]
+        if (
+            closure.get("track_status") != "rectified"
+            or closure.get("business_status_code") != "S01"
+            or closure.get("checked_at") != existing.get("rectified_at")
+            or not closure.get("run_id")
+            or closure.get("scheduled_confirmation_date")
+            or not closure.get("qc_date")
+            or _safe_str(closure["qc_date"]) >= ctx.qc_date
+        ):
+            return None
+        defect_runs = set()
+        for event in reversed(history[:-1]):
+            if not isinstance(event, Mapping) or event.get("track_status") == "rectified":
+                break
+            if event.get("business_status_code") == "S02" and event.get("run_id"):
+                defect_runs.add(event["run_id"])
+        if not defect_runs:
+            return None
+        runs, _ = self._tables(session)
+        query = select(runs.c.id, runs.c.trigger_mode).where(
+            runs.c.id.in_(defect_runs | {closure["run_id"]}),
+            runs.c.source_id == ctx.source_id,
+            runs.c.institute_id == ctx.institute_id,
+            runs.c.rule_set_key == ctx.rule_set_key,
+            runs.c.task_status.in_(("completed", "partial_failed")),
+        )
+        modes = dict(session.execute(query).all())
+        if modes.get(closure["run_id"]) != "manual":
+            return None
+        if not any(modes.get(run_id) == "scheduled" for run_id in defect_runs):
+            return None
+        return history
 
     def _advance_rectified_check_date(
         self,
@@ -1742,6 +1792,14 @@ class RunningQCTrackingService:
             "latest_envelope_id": ctx.envelope_id,
             "updated_at": now,
         }
+        # 只在当前对象本轮明确合规时确认一次。保留手动整改时间和原始 run_id，
+        # 用同一闭环事件上的确认日去重，不追加第二次状态转换或改写历史快照。
+        if ctx.confirm_scheduled_closures:
+            history = self._pending_manual_closure(session, existing, ctx)
+            if history:
+                history[-1]["scheduled_confirmation_date"] = ctx.qc_date
+                updates["history_json"] = _safe_json_dumps(history)
+                existing["_confirmed_manual_closure"] = True
         session.execute(
             tracks_tbl.update().where(tracks_tbl.c.id == existing["id"]).values(**updates)
         )
@@ -1787,6 +1845,7 @@ class RunningQCTrackingService:
                 "eval_status": eval_status,
                 "business_status_code": bcode,
                 "reason_code": reason_code,
+                **({"scheduled_confirmation_date": ctx.qc_date} if ctx.confirm_scheduled_closures else {}),
                 "track_status": "rectified",
                 "historical_timeliness_defect": hist_time,
                 "missing_doc_resolved": doc_resolved,

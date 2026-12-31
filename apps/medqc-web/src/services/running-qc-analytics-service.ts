@@ -70,6 +70,9 @@ export interface RunningAnalyticsOverview {
   not_run_cases: number
   effective_evaluated_cases: number
   qc_coverage_rate: number | null
+  rule_decided_count?: number | null
+  rule_returned_count?: number | null
+  rule_decided_rate?: number | null
   confirmed_issue_cases: number
   confirmed_issue_case_rate: number | null
   confirmed_issue_total: number
@@ -316,7 +319,9 @@ export interface RunningQcTaskRecord {
   task_status: string
   batch_role: 'official' | 'supplemental' | 'retry' | 'superseded' | string
   batch_role_label: string
+  cohort_mode?: RunningCohortMode
   included_in_official_stats: boolean
+  included_in_trial_stats?: boolean
   version_relation: string
   official_run_id: string | null
   is_trial: boolean
@@ -342,6 +347,7 @@ export interface RunningQcTaskRecord {
 export interface RunningQcTasksResponse {
   total: number
   official_date_count: number
+  trial_date_count?: number
   items: RunningQcTaskRecord[]
   schedule: RunningQcScheduleConfig
 }

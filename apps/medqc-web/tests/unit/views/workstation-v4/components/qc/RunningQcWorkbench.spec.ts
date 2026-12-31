@@ -649,9 +649,52 @@ describe('Running QC V7.1 Workbench', () => {
   })
 
   it.each([
+    { tech: 1, gaps: 14, missed: 0, expected: '技术异常 1 项', scope: '40 项', restricted: false },
+    { tech: 0, gaps: 1, missed: 16, expected: '未复查 16 项', scope: '24 项', restricted: false },
+    { tech: 1, gaps: 14, missed: 0, expected: '已完成 1/1 份', scope: '40 项', restricted: true },
+  ])('复查回执区分规则范围、异常与资料不足 $expected', async ({ tech, gaps, missed, expected, scope, restricted }) => {
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: restricted, readonlyDepartmentMode: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+    await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+    await wrapper.get('[data-testid="running-qc-batch-recheck"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="running-qc-recheck-modal"]').text()).toContain('原定时任务')
+    apiMocks.request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        success: true,
+        data: {
+          status: 'completed', accepted_count: 1, completed_count: 1,
+          evaluated_rule_count: 40 - missed, uncovered_rule_count: missed,
+          data_gap_rule_count: gaps, technical_error_rule_count: tech,
+          results: [{ technical_error_labels: tech ? ['术者查房'] : [], original_rule_count: 40 }],
+          message: '复查成功',
+        },
+      },
+    })
+    await wrapper.get('[data-testid="running-qc-recheck-confirm"]').trigger('click')
+    await flushPromises()
+    const banner = wrapper.get('[data-testid="running-qc-recheck-banner"]')
+    expect(banner.text()).toContain(expected)
+    expect(banner.text()).toContain(scope)
+    expect(banner.text()).not.toContain('复查成功')
+    if (restricted) expect(banner.text()).not.toMatch(/技术异常|数据不足|术者查房/)
+    else if (tech) expect(banner.text()).toContain('术者查房')
+    expect(banner.text()).toContain('原定时任务 40 项')
+    if (!restricted) {
+      expect(banner.text()).toContain(`数据不足 ${gaps} 项`)
+      expect(banner.classes()).toContain('running-qc-banner--warning')
+    }
+  })
+
+  it.each([
     ['failed', 1, 0, '执行失败，完成 0/1'],
     ['partial_failed', 2, 1, '部分完成，完成 1/2'],
-    ['completed', 1, 1, '复查成功，完成 1/1'],
+    ['completed', 1, 1, '已完成 1/1 份'],
     ['rejected', 0, 0, '未受理'],
   ])('复查按结构化回执展示 %s，兼容旧接口固定成功文案', async (status, accepted, completed, label) => {
     const wrapper = mount(RunningQcWorkbenchSection, {
@@ -1504,6 +1547,8 @@ describe('Running QC V7.1 Workbench', () => {
                     qc_date: '2026-12-30',
                     rechecked_at: '2026-12-30T10:20:00+08:00',
                     job_id: 'manual-ok-morning',
+                    technical_error_rule_count: 1,
+                    uncovered_rule_count: 16,
                     current_issue_count: 1,
                     new_issue_count: 0,
                     persisting_issue_count: 1,
@@ -1554,6 +1599,8 @@ describe('Running QC V7.1 Workbench', () => {
 
     // T03 上午有效复查 + 下午失败复查：两者独立展示，前次有效复查不被覆盖
     const preservedRow = rows[1]!
+    expect(preservedRow.text()).toContain('技术异常 1 项')
+    expect(preservedRow.text()).toContain('未复查 16 项')
     expect(preservedRow.get('[data-testid="running-qc-latest-recheck-badge"]').text()).toContain(
       '手动复查已整改（剩 1 项）',
     )

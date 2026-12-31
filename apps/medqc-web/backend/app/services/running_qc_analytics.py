@@ -71,6 +71,13 @@ METRIC_DEFINITIONS: dict[str, dict[str, str]] = {
         "formula": "存在 S02 确定问题病历数 / 已有效质控病历数",
         "note": "仅计 S02 确定问题；未执行及整例失败病历不纳入分母，避免虚降问题率；分母为 0 时显示不可计算。",
     },
+    "rule_decided_rate": {
+        "label": "合规或确认缺陷占比",
+        "numerator": "S01 合规项数 + S02 确认缺陷项数",
+        "denominator": "已返回七态规则项数（S01 至 S07，不含未执行）",
+        "formula": "(S01 + S02) / 已返回七态规则项数",
+        "note": "按规则项统计，S03 不适用不代表失败。七态不完整、权限受限或分母为零时不可计算。",
+    },
     "rule_defect_rate": {
         "label": "规则问题发生率",
         "numerator": "规则判定为 S02 确定问题次数",
@@ -248,10 +255,48 @@ def resolve_date_range(
     return anchor, anchor, "latest"
 
 
+def _cohort_dates(
+    cases_by_date: Mapping[str, Sequence[Mapping[str, Any]]], *, trial: bool
+) -> list[str]:
+    """看板与下钻共用可见病例对应的业务日，防止把纯试评日计入正式统计天数。"""
+    return sorted(
+        d for d, cases in cases_by_date.items()
+        if any(bool(c.get("is_trial")) == trial for c in cases)
+    )
+
+
+def _legacy_case_trial(run: Mapping[str, Any], case: Mapping[str, Any]) -> bool:
+    if run.get("is_trial"):
+        return True
+    if "is_trial" in case:
+        return bool(case["is_trial"])
+    return not case.get("verified_inpatient", _safe_str(case.get("roster_status"), default="VERIFIED").upper() == "VERIFIED")
+
+
+def _daily_batch_fields(*, formal: bool, trial: bool) -> dict[str, Any]:
+    """每日代表批次可以只含试评。混合批次按病例分流，绝不把整批算入正式。"""
+    if formal and trial:
+        label = "每日混合批次"
+        relation = "正式与试评按病例分别统计"
+    elif trial:
+        label = "每日试评批次"
+        relation = "仅计入试评统计，不纳入正式统计"
+    else:
+        label = "每日正式批次"
+        relation = "当日唯一正式统计口径批次"
+    return {
+        "batch_role": "official" if formal else "trial",
+        "batch_role_label": label,
+        "version_relation": relation,
+        "included_in_official_stats": formal,
+        "included_in_trial_stats": trial,
+    }
+
+
 def select_official_daily_batches(
     runs: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """按 (source_id, institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构/跨来源覆盖。
+    """按 (source_id, institute_id, qc_date) 确定唯一凌晨代表批次（优先正式，纯试评日保留试评入口），严禁手动复查伪装成正式批次或跨机构/跨来源覆盖。
 
     规则：
     - 按 (source_id, institute_id, qc_date) 分组，保证同日多机构、多来源各自独立保留唯一正式统计批次（T14）；
@@ -292,8 +337,12 @@ def select_official_daily_batches(
         scheduled = [
             r
             for r in day_runs
-            if _safe_str(r.get("trigger_mode")).lower() == "scheduled"
-            or _safe_str((r.get("summary") or {}).get("batch_role")).lower() in {"official", "retry"}
+            if _safe_str((r.get("summary") or {}).get("batch_role")).lower() != "supplemental"
+            and (
+                _safe_str(r.get("trigger_mode")).lower() == "scheduled"
+                or (not _safe_str(r.get("trigger_mode"))
+                    and _safe_str((r.get("summary") or {}).get("batch_role")).lower() in {"official", "retry"})
+            )
         ]
 
         official: Optional[dict[str, Any]] = None
@@ -328,46 +377,44 @@ def select_official_daily_batches(
                 key = qc_date
             official_by_scope[key] = official
 
-        official_id = _safe_str(official.get("id")) if official else ""
+        representative_id = _safe_str((official or {}).get("id"))
+        selected_trial = bool((official or {}).get("is_trial"))
         for idx, run in enumerate(day_runs):
             rid = _safe_str(run.get("id"))
             trig = _safe_str(run.get("trigger_mode"), default="scheduled").lower()
             st = _safe_str(run.get("task_status"), default="completed").lower()
             summary = run.get("summary") if isinstance(run.get("summary"), Mapping) else {}
             explicit_role = _safe_str(summary.get("batch_role")).lower()
-
-            if rid == official_id and official_id:
-                batch_role = "official"
-                included = True
-                role_label = "每日正式批次"
-                relation = "当日唯一正式统计口径批次"
-                related_run_id = None
+            is_trial = bool(run.get("is_trial"))
+            selected = bool(representative_id and rid == representative_id)
+            role_fields: dict[str, Any] = {
+                "included_in_official_stats": False,
+                "included_in_trial_stats": False,
+            }
+            if selected:
+                role_fields = _daily_batch_fields(formal=not is_trial, trial=is_trial)
             elif trig == "manual" or explicit_role == "supplemental":
-                batch_role = "supplemental"
-                included = False
-                if official_id:
-                    role_label = "手动补充复查"
-                    relation = f"补充复查批次（关联正式批次 {official_id[:8]}，不重复计入当日汇总）"
+                role_fields["batch_role"] = "supplemental"
+                if representative_id:
+                    role_fields["batch_role_label"] = "手动补充复查"
+                    role_fields["version_relation"] = f"关联当日定时批次 {representative_id[:8]}，不重复计入当日汇总"
                 else:
-                    role_label = "手动补充复查（当日凌晨未执行）"
-                    relation = "当日凌晨自动批次未执行，仅记录手动补充复查，不作为正式统计批次"
-                related_run_id = official_id or None
+                    role_fields["batch_role_label"] = "手动补充复查（当日凌晨未执行）"
+                    role_fields["version_relation"] = "当日凌晨自动批次未执行，仅记录手动补充复查，不作为正式统计批次"
             else:
-                batch_role = "retry" if st == "failed" or explicit_role == "retry" else "superseded"
-                included = False
-                role_label = "失败重试（已替代）" if st == "failed" else "重复运行（已替代）"
-                relation = f"已被同日正式批次 {official_id[:8]} 替代，不重复统计" if official_id else "历史重试记录"
-                related_run_id = official_id or None
+                role_fields["batch_role"] = "retry" if st == "failed" or explicit_role == "retry" else "superseded"
+                role_fields["batch_role_label"] = "失败重试（已替代）" if st == "failed" else "重复运行（已替代）"
+                role_fields["version_relation"] = (
+                    f"当日采用定时批次 {representative_id[:8]}，本批次不重复统计" if representative_id else "历史重试记录"
+                )
 
             annotated_tasks.append(
                 {
                     **run,
-                    "batch_role": batch_role,
-                    "batch_role_label": role_label,
-                    "included_in_official_stats": included,
-                    "version_relation": relation,
-                    "official_run_id": official_id or None,
-                    "related_run_id": related_run_id,
+                    **role_fields,
+                    "cohort_mode": "trial" if is_trial else "formal",
+                    "official_run_id": None if selected_trial else (representative_id or None),
+                    "related_run_id": None if selected else (representative_id or None),
                     "day_sequence": len(day_runs) - idx,
                 }
             )
@@ -420,7 +467,7 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             if "verified_inpatient" in raw
             else roster_status == "VERIFIED"
         )
-        is_trial = bool(raw["is_trial"]) if "is_trial" in raw else (not verified_inpatient)
+        is_trial = _legacy_case_trial(run, raw)
         entry = {
             "id": f"fallback:{run_id}:{iid}:{pid}:{vid}",
             "run_id": run_id,
@@ -429,8 +476,8 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             "qc_date": qc_date,
             "evaluation_cutoff": _safe_str(raw.get("evaluation_cutoff"), default=cutoff),
             "data_cutoff_time": run.get("data_cutoff_time"),
-            "batch_role": "official",
-            "is_official_batch": True,
+            "batch_role": "trial" if is_trial else "official",
+            "is_official_batch": not is_trial,
             "patient_id": pid,
             "visit_id": vid,
             "patient_name": _safe_str(raw.get("patient_name")),
@@ -451,14 +498,20 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             "applicable_rule_count": raw.get("applicable_rule_count"),
             "evaluated_rule_count": raw.get("evaluated_rule_count"),
             "compliant_rule_count": raw.get("compliant_rule_count"),
-            "confirmed_issue_rule_count": int(raw.get("current_issue_count") or 0),
+            "confirmed_issue_rule_count": int(raw.get("confirmed_issue_rule_count") or 0),
             "not_applicable_rule_count": raw.get("not_applicable_rule_count"),
             "data_gap_rule_count": raw.get("data_gap_rule_count"),
             "manual_review_rule_count": raw.get("manual_review_rule_count"),
             "not_due_rule_count": raw.get("not_due_rule_count"),
             "technical_error_rule_count": raw.get("technical_error_rule_count"),
             "not_executed_rule_count": raw.get("not_executed_rule_count"),
-            "rule_breakdown_available": bool(raw.get("rule_outcomes")) or (raw.get("data_gap_rule_count") is not None),
+            "rule_breakdown_available": all(
+                raw.get(key) is not None for key in (
+                    "compliant_rule_count", "confirmed_issue_rule_count", "not_applicable_rule_count",
+                    "data_gap_rule_count", "manual_review_rule_count", "not_due_rule_count",
+                    "technical_error_rule_count",
+                )
+            ),
             "confirmed_issue_count": int(raw.get("current_issue_count") or 0),
             "new_issue_count": int(raw.get("new_issue_count") or 0),
             "persisting_issue_count": int(raw.get("persisting_issue_count") or 0),
@@ -753,6 +806,7 @@ class RunningQCAnalyticsService:
 
         return {
             "official_by_date": official_by_date,
+            "representatives_by_id": {run["id"]: run for run in official_runs},
             "annotated_tasks": annotated_tasks,
             "cases_by_date": dict(scoped_cases_by_date),
             "issues_by_date": dict(scoped_issues_by_date),
@@ -911,8 +965,18 @@ class RunningQCAnalyticsService:
 
         seven_state_breakdown_available = bool(
             should_qc_list
-            and all(c.get("rule_breakdown_available", True) for c in should_qc_list)
+            and not restricted_viewer
+            and all(
+                bool(c.get("rule_outcomes")) if normalized_rule_id else c.get("rule_breakdown_available", True)
+                for c in should_qc_list
+            )
         )
+        # 受限视角隐藏部分状态，不能用脱敏后的零值反推分母。
+        rule_returned_count = rule_decided_count = rule_decided_rate = None
+        if seven_state_breakdown_available:
+            rule_returned_count = sum(n for key, n in seven_state_totals.items() if key != "not_executed")
+            rule_decided_count = seven_state_totals["S01_compliant"] + seven_state_totals["S02_confirmed_defect"]
+            rule_decided_rate = _safe_rate(rule_decided_count, rule_returned_count)
 
         return {
             "qc_date": qc_date,
@@ -934,6 +998,9 @@ class RunningQCAnalyticsService:
             "reviewable_issues": reviewable_issues,
             "rectification_rate": rectification_rate,
             "unverifiable_by_cause": dict(unverifiable_by_cause),
+            "rule_returned_count": rule_returned_count,
+            "rule_decided_count": rule_decided_count,
+            "rule_decided_rate": rule_decided_rate,
             "seven_state_totals": seven_state_totals,
             "seven_state_breakdown_available": seven_state_breakdown_available,
         }
@@ -1503,7 +1570,8 @@ class RunningQCAnalyticsService:
             latest_scheduled_date=raw["latest_scheduled_date"],
         )
         is_multi_day = start_d < end_d
-        all_dates_sorted = sorted(raw["official_by_date"].keys())
+        trial_view = _safe_str(cohort_mode).lower() == "trial"
+        all_dates_sorted = _cohort_dates(raw["cases_by_date"], trial=trial_view)
         dates_in_range = [d for d in all_dates_sorted if start_d <= d <= end_d]
 
         # 计算上一等长对比周期
@@ -1566,7 +1634,7 @@ class RunningQCAnalyticsService:
 
         # 昨日同口径对比（以 anchor_date - 1 天为准）
         yesterday_date = (date.fromisoformat(anchor_date) - timedelta(days=1)).isoformat()
-        has_yesterday = yesterday_date in raw["official_by_date"]
+        has_yesterday = yesterday_date in all_dates_sorted
         yesterday_comparison: dict[str, Any]
         if has_yesterday:
             yc, yi = self._filter_cohort_and_dimension(
@@ -1700,7 +1768,13 @@ class RunningQCAnalyticsService:
         aging = self._compute_aging_analysis(anchor_date, anchor_issues)
 
         # 批次溯源信息
-        anchor_run = raw["official_by_date"].get(anchor_date)
+        # 按当前可见病例确定批次归属。同日多机构时不把某一家批次号当作全院统一编号。
+        anchor_ids = {
+            c.get("run_id") for c in anchor_all_cases
+            if bool(c.get("is_trial")) == trial_view and c.get("run_id")
+        }
+        anchor_run = raw["representatives_by_id"].get(next(iter(anchor_ids))) if len(anchor_ids) == 1 else None
+        official_run = {} if trial_view else (anchor_run or {})
         available_departments = sorted(
             {
                 _normalize_dept(c.get("department"))
@@ -1742,9 +1816,10 @@ class RunningQCAnalyticsService:
                 "rule_id": rule_id.upper() if rule_id else None,
                 "evaluation_cutoff": (anchor_run or {}).get("evaluation_cutoff"),
                 "data_cutoff_time": (anchor_run or {}).get("data_cutoff_time"),
-                "official_run_id": (anchor_run or {}).get("id"),
-                "official_trigger_mode": (anchor_run or {}).get("trigger_mode"),
-                "official_task_status": (anchor_run or {}).get("task_status"),
+                "representative_run_id": (anchor_run or {}).get("id"),
+                "official_run_id": official_run.get("id"),
+                "official_trigger_mode": official_run.get("trigger_mode"),
+                "official_task_status": official_run.get("task_status"),
             },
             "trial_isolation": {
                 "cohort_mode": "trial" if _safe_str(cohort_mode).lower() == "trial" else "formal",
@@ -1813,7 +1888,8 @@ class RunningQCAnalyticsService:
             available_dates=raw["available_dates"],
             latest_scheduled_date=raw["latest_scheduled_date"],
         )
-        all_dates_sorted = sorted(raw["official_by_date"].keys())
+        trial_view = _safe_str(cohort_mode).lower() == "trial"
+        all_dates_sorted = _cohort_dates(raw["cases_by_date"], trial=trial_view)
         dates_in_range = [d for d in all_dates_sorted if start_d <= d <= end_d]
         anchor_date = dates_in_range[-1] if dates_in_range else end_d
 
@@ -2038,7 +2114,7 @@ class RunningQCAnalyticsService:
             if rid and rid not in runs_by_id:
                 runs_by_id[rid] = r
         all_runs = list(runs_by_id.values())
-        official_by_date, annotated = select_official_daily_batches(all_runs)
+        _, annotated = select_official_daily_batches(all_runs)
         all_run_ids = [_safe_str(r.get("id")) for r in annotated if _safe_str(r.get("id"))]
         case_snaps = self._snapshots.list_case_snapshots(
             run_ids=all_run_ids,
@@ -2104,8 +2180,8 @@ class RunningQCAnalyticsService:
                     scoped_raw = [c for c in raw_snaps if isinstance(c, Mapping) and scope_filter(c)]
                     if not scoped_raw and task["batch_role"] == "supplemental":
                         continue
-                    formal_cases = [c for c in scoped_raw if not bool(c.get("is_trial"))]
-                    trial_cases = [c for c in scoped_raw if bool(c.get("is_trial"))]
+                    formal_cases = [c for c in scoped_raw if not _legacy_case_trial(task, c)]
+                    trial_cases = [c for c in scoped_raw if _legacy_case_trial(task, c)]
                     enrolled = len(scoped_raw)
                     completed = sum(1 for c in scoped_raw if _safe_str(c.get("qc_status"), default="completed") == "completed")
                     partial = sum(1 for c in scoped_raw if _safe_str(c.get("qc_status")) == "partial_failed")
@@ -2142,6 +2218,13 @@ class RunningQCAnalyticsService:
                     rect_cnt = int(task.get("rectified_issues") or 0)
                     unver_cnt = int(task.get("unverifiable_issues") or 0)
 
+            # 先授权，再展示队列构成。仅可见试评病例时，不显示全院混合批次的正式信息。
+            if formal_cases or trial_cases:
+                task["cohort_mode"] = "formal" if formal_cases else "trial"
+                if task["batch_role"] in {"official", "trial"}:
+                    task.update(_daily_batch_fields(formal=bool(formal_cases), trial=bool(trial_cases)))
+            if task["cohort_mode"] == "trial":
+                task["official_run_id"] = None
             items.append(
                 {
                     "id": rid,
@@ -2157,7 +2240,10 @@ class RunningQCAnalyticsService:
                     "included_in_official_stats": task["included_in_official_stats"],
                     "version_relation": task["version_relation"],
                     "official_run_id": task.get("official_run_id"),
-                    "is_trial": bool(task.get("is_trial")),
+                    "related_run_id": task.get("related_run_id"),
+                    "is_trial": task["cohort_mode"] == "trial",
+                    "cohort_mode": task["cohort_mode"],
+                    "included_in_trial_stats": task["included_in_trial_stats"],
                     "scope_unverifiable": scope_unverifiable,
                     "scope_visibility_note": "该历史批次缺少逐例明细，无法拆分到当前角色权限范围核实" if scope_unverifiable else "",
                     "formal_cases": None if scope_unverifiable else len(formal_cases),
@@ -2178,13 +2264,9 @@ class RunningQCAnalyticsService:
                 }
             )
 
-        official_dates = {
-            _safe_str(r.get("qc_date"))[:10]
-            for r in official_by_date.values()
-            if _safe_str(r.get("qc_date"))
-        }
         return {
             "total": len(items),
-            "official_date_count": len(official_dates),
+            "official_date_count": len({r["qc_date"] for r in items if r["included_in_official_stats"]}),
+            "trial_date_count": len({r["qc_date"] for r in items if r["included_in_trial_stats"]}),
             "items": items[:limit],
         }

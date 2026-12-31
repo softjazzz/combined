@@ -185,7 +185,8 @@
         :readonly-department-mode="readonlyDepartmentMode"
         :locked-department="lockedDepartment"
         :is-doctor-only="isDoctorOnlyRole"
-        :initial-qc-date="runningAnalyticsTargetDate"
+        :initial-qc-date="runningAnalyticsTarget?.date"
+        :initial-cohort="runningAnalyticsTarget?.cohort"
         :refresh-token="runningWorkbenchRefreshToken"
         @open-result="handleOpenRunningResult"
         @open-record="handleOpenRunningMedicalRecord"
@@ -600,6 +601,7 @@ import QcRecordReviewPreview from './components/qc/QcRecordReviewPreview.vue'
 import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.vue'
 import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
 import RunningInspectionPanel from './components/qc/RunningInspectionPanel.vue'
+import type { RunningCohortMode } from '@/services/running-qc-analytics-service'
 import RunningQcAnalyticsTab from './components/qc/RunningQcAnalyticsTab.vue'
 import RunningQcHistoricalSnapshotDrawer from './components/qc/RunningQcHistoricalSnapshotDrawer.vue'
 import RunningQcOverviewStrip from './components/qc/RunningQcOverviewStrip.vue'
@@ -756,7 +758,7 @@ const selectedQcRecordRefs = computed(() =>
 )
 const activeView = ref<'records' | 'analysis'>('records')
 const activeRunningTab = ref<'results' | 'analytics' | 'tasks'>('results')
-const runningAnalyticsTargetDate = ref<string>('')
+const runningAnalyticsTarget = ref<{ date: string; cohort: RunningCohortMode } | null>(null)
 const analysisRefreshKey = ref(0)
 const resolvedSourceEpoch = ref(0)
 const pendingDeepLinkKey = ref('')
@@ -1481,8 +1483,8 @@ function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
   }
 }
 
-function handleInspectRunningTaskDate(qcDate: string) {
-  runningAnalyticsTargetDate.value = qcDate
+function handleInspectRunningTaskDate(qcDate: string, cohort: RunningCohortMode) {
+  runningAnalyticsTarget.value = { date: qcDate, cohort }
   setActiveRunningTab('analytics')
 }
 
@@ -1534,7 +1536,7 @@ watch(
     currentPage.value = 1
     activeView.value = 'records'
     activeRunningTab.value = 'results'
-    runningAnalyticsTargetDate.value = ''
+    runningAnalyticsTarget.value = null
     dateField.value = carePhase === 'inpatient' ? 'admission' : 'discharge'
     if (!hasInitialMountFetch) return
     lastRequestedCarePhase = carePhase

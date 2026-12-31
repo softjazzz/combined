@@ -60,7 +60,7 @@
       <div class="rqa-banner rqa-banner--info">
         <span class="rqa-banner__badge">统计说明</span>
         <span class="rqa-banner__body">
-          每日仅统计正式批次。失败重试与手动复查保留记录，不重复计入。
+          正式与试评分开统计。失败重试与手动复查保留记录，不重复计入。
         </span>
       </div>
     </div>
@@ -72,7 +72,10 @@
             任务记录
           </h2>
           <span class="rqa-panel__hint">
-            显示 {{ visibleTasks.length }} / {{ tasksData?.total ?? 0 }} 条 · 覆盖 {{ tasksData?.official_date_count ?? 0 }} 个正式统计日
+            显示 {{ visibleTasks.length }} / {{ tasksData?.total ?? '—' }} 条 · {{ tasksData?.official_date_count ?? '—' }} 个正式统计日
+            <template v-if="!officialOnly && tasksData?.trial_date_count != null">
+              · {{ tasksData.trial_date_count }} 个试评日
+            </template>
           </span>
         </div>
         <label class="rqa-official-only">
@@ -143,9 +146,9 @@
                 <td>
                   <span
                     class="rqa-pill"
-                    :class="task.included_in_official_stats ? 'rqa-pill--success' : ''"
+                    :class="{ 'rqa-pill--success': isOfficialTask(task), 'rqa-pill--warning': taskCohort(task) === 'trial' }"
                   >
-                    {{ task.included_in_official_stats ? '计入正式统计' : '不重复计入' }}
+                    {{ taskStatisticsLabel(task) }}
                   </span>
                 </td>
                 <td>
@@ -197,7 +200,7 @@
                     type="button"
                     class="mq-btn"
                     :data-testid="`running-qc-task-inspect-${task.qc_date}`"
-                    @click="emit('inspect-date', task.qc_date)"
+                    @click="emit('inspect-date', task.qc_date, taskCohort(task))"
                   >
                     查看当日统计
                   </button>
@@ -222,6 +225,8 @@ import { Alert, Empty, RangePicker, Select, Spin } from 'ant-design-vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   fetchRunningQcTasks,
+  type RunningCohortMode,
+  type RunningQcTaskRecord,
   type RunningQcTasksResponse,
 } from '@/services/running-qc-analytics-service'
 import { formatRunningQcTimestamp } from '@/services/running-qc-service'
@@ -234,7 +239,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'inspect-date', qcDate: string): void
+  (e: 'inspect-date', qcDate: string, cohort: RunningCohortMode): void
 }>()
 
 const triggerMode = ref('')
@@ -258,10 +263,28 @@ const statusOptions = [
   { value: 'failed', label: '执行失败' },
 ]
 
+function taskCohort(task: RunningQcTaskRecord): RunningCohortMode {
+  if (task.cohort_mode) return task.cohort_mode
+  if (task.batch_role === 'trial' || task.is_trial) return 'trial'
+  return task.formal_cases === 0 && (task.trial_cases ?? 0) > 0 ? 'trial' : 'formal'
+}
+
+function isOfficialTask(task: RunningQcTaskRecord): boolean {
+  return taskCohort(task) === 'formal' && task.included_in_official_stats
+}
+
+function taskStatisticsLabel(task: RunningQcTaskRecord): string {
+  if (isOfficialTask(task)) {
+    return task.included_in_trial_stats ? '正式与试评分列' : '计入正式统计'
+  }
+  if (task.included_in_trial_stats) return '计入试评统计'
+  return taskCohort(task) === 'trial' ? '试评不重复计入' : '不重复计入'
+}
+
 const officialOnly = ref(false)
 const visibleTasks = computed(() => {
   const items = tasksData.value?.items ?? []
-  return officialOnly.value ? items.filter(task => task.included_in_official_stats) : items
+  return officialOnly.value ? items.filter(isOfficialTask) : items
 })
 
 const scheduleSummary = computed(() => tasksData.value?.schedule ?? null)
