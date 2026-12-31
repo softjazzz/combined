@@ -671,6 +671,7 @@ describe('Running QC V7.1 Workbench', () => {
           status: 'completed', accepted_count: 1, completed_count: 1,
           evaluated_rule_count: 40 - missed, uncovered_rule_count: missed,
           data_gap_rule_count: gaps, technical_error_rule_count: tech,
+          results: [{ technical_error_labels: tech ? ['术者查房'] : [], original_rule_count: 40 }],
           message: '复查成功',
         },
       },
@@ -681,8 +682,10 @@ describe('Running QC V7.1 Workbench', () => {
     expect(banner.text()).toContain(expected)
     expect(banner.text()).toContain(scope)
     expect(banner.text()).not.toContain('复查成功')
-    if (restricted) expect(banner.text()).not.toMatch(/技术异常|数据不足/)
-    else {
+    if (restricted) expect(banner.text()).not.toMatch(/技术异常|数据不足|术者查房/)
+    else if (tech) expect(banner.text()).toContain('术者查房')
+    expect(banner.text()).toContain('原定时任务 40 项')
+    if (!restricted) {
       expect(banner.text()).toContain(`数据不足 ${gaps} 项`)
       expect(banner.classes()).toContain('running-qc-banner--warning')
     }

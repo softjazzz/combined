@@ -125,6 +125,7 @@ export interface RunningRecheckRuleCounts {
 }
 
 export interface RunningRecheckCaseScope extends RunningRecheckRuleCounts {
+  technical_error_labels?: string[] | null
   rule_scope_source?: 'scheduled' | 'explicit' | 'default'
   original_rule_count?: number | null
 }

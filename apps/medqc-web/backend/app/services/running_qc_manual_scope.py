@@ -73,7 +73,16 @@ def index_scheduled_scopes(
 
 
 def rule_feedback(case: Mapping[str, Any], *, restricted: bool) -> dict[str, Any]:
+    # 仅取既有规则标题。受限视角首查和重放均不返回异常规则或底层错误文本。
+    labels = case.get("technical_error_labels")
+    if not restricted and isinstance(case.get("rule_outcomes"), list):
+        labels = [
+            str(item.get("rule_name") or item["rule_id"])
+            for item in case["rule_outcomes"]
+            if isinstance(item, Mapping) and item.get("business_status_code") == "S07" and item.get("rule_id")
+        ]
     return {
+        "technical_error_labels": None if restricted else labels,
         "rule_scope_source": case.get("rule_scope_source"),
         "original_rule_count": case.get("original_rule_count"),
         **{k: None if restricted and k in _STATUS_COUNTS else case.get(k) for k in _RULE_COUNTS},

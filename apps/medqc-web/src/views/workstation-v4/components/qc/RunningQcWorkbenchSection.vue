@@ -1609,11 +1609,17 @@ async function confirmManualRecheck() {
       const warnings = recheckWarnings(res.data, true)
       if (count != null) {
         const scope = single?.rule_scope_source === 'default' ? '按默认范围' : ''
-        recheckBanner.text += ` ${scope}共复查 ${count} 项。`
+        const original = single?.original_rule_count
+        const basis = original == null ? scope : `原定时任务 ${original} 项，`
+        recheckBanner.text += ` ${basis}共复查 ${count} 项。`
       }
       if (warnings) {
         if (recheckBanner.tone === 'info') recheckBanner.tone = 'warning'
         recheckBanner.text += ` ${warnings}。`
+        if (!props.confirmedResultsOnly && (single?.technical_error_rule_count ?? res.data.technical_error_rule_count ?? 0) > 0 && single?.technical_error_labels?.length) {
+          const labels = single.technical_error_labels
+          recheckBanner.text += ` 异常规则为${labels.slice(0, 2).join('、')}${labels.length > 2 ? '等' : ''}，可点击该行「手动复查」重试。`
+        }
       }
       recheckBanner.text += ' 当日冻结统计保持不变。'
     }

@@ -72,6 +72,7 @@ def test_scheduled_scope_counts_replay_and_explicit_subset(monkeypatch, restrict
                 row = data["executed_cases"][0]
                 assert row["rule_scope_source"] == "scheduled" and row["original_rule_count"] == 40
                 assert data["results"] == [row]
+                assert row["technical_error_labels"] == (None if restricted else ["模拟核验"])
                 records = client.get("/api/v1/qc/running/records", params={"source_id": SRC, "qc_date": DAY})
                 latest = next(r for r in records.json()["data"]["items"] if r["visit_id"] == "V1")
                 for view in (data, row, latest["latest_valid_recheck"]):
