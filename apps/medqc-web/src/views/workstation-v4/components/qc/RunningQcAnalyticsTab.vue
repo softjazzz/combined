@@ -177,8 +177,10 @@
           class="rqa-def-card"
         >
           <strong>{{ def.label }}</strong>
-          <div>分子：{{ def.numerator }}</div>
-          <div>分母：{{ def.denominator }}</div>
+          <template v-if="key !== 'duration_metrics'">
+            <div>分子：{{ def.numerator }}</div>
+            <div>分母：{{ def.denominator }}</div>
+          </template>
           <div>公式：{{ def.formula }}</div>
           <div>说明：{{ def.note }}</div>
         </div>

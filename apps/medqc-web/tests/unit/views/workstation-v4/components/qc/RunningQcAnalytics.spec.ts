@@ -59,6 +59,7 @@ vi.mock('vue-router', async (importOriginal) => {
   }
 })
 
+import { formatAnalyticsPercent } from '@/services/running-qc-analytics-service'
 import QcRecordResultListView from '@/views/workstation-v4/QcRecordResultListView.vue'
 import RunningQcAnalyticsTab from '@/views/workstation-v4/components/qc/RunningQcAnalyticsTab.vue'
 import RunningQcTaskRecordsTab from '@/views/workstation-v4/components/qc/RunningQcTaskRecordsTab.vue'
@@ -353,7 +354,7 @@ const sampleDrilldown = {
       business_status_code: 'S02',
       first_seen_date: '2026-03-28',
       rectified_at: null,
-      age_days: 11,
+      age_days: 10,
       aging_bucket: 'over_7d',
       aging_bucket_label: '超过7天',
       consecutive_days: 11,
@@ -444,6 +445,12 @@ const sampleTasks = {
 }
 
 describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
+  it('区分零分母、真实零值与缺少字段', () => {
+    expect(formatAnalyticsPercent(null)).toBe('不可计算')
+    expect(formatAnalyticsPercent(0)).toBe('0.0%')
+    expect(formatAnalyticsPercent(undefined)).toBe('—')
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     authState.user.roles = ['qc_manager']
@@ -527,6 +534,8 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('66.7%')
+    expect(wrapper.text()).toContain('连续检出 11 个质控日')
+    expect(wrapper.text()).toContain('距首次发现 10 天')
     expect(wrapper.get('[data-testid="rqa-overview-kpis"]').text()).toContain('4/6')
     expect(wrapper.get('[data-testid="rqa-kpi-issue-cases"]').text()).toContain('3/5')
     expect(wrapper.text()).toContain('未核实科室归属（不参与排名）')

@@ -131,6 +131,12 @@
                   {{ issue.aging_bucket_label }}（距首次发现 {{ issue.age_days }} 天）
                 </span>
                 <span
+                  v-if="issue.consecutive_days > 0"
+                  class="rqa-pill"
+                >
+                  连续检出 {{ issue.consecutive_days }} 个质控日
+                </span>
+                <span
                   v-if="issue.historical_timeliness_defect && (issue.issue_state === 'rectified' || issue.missing_doc_resolved)"
                   class="rqa-pill rqa-pill--warning"
                 >
