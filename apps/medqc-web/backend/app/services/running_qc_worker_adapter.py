@@ -62,6 +62,8 @@ def _row_has_valid_admission_doc(row: Mapping[str, Any]) -> bool:
                 continue
             if _safe_str(item.get("kind")) != "admission_record":
                 continue
+            if _safe_str(item.get("state"), default="active").lower() != "active":
+                continue
             data = item.get("data")
             if isinstance(data, Mapping) and is_valid_admission_record_content(data):
                 return True
@@ -200,6 +202,7 @@ def collect_inpatient_roster_admission_records(
     meta = {
         "inpatient_source_mode": INPATIENT_SOURCE_MODE,
         "source_id": snap_source_id,
+        "guard_revision": snapshot.get("guard_revision"),
         "inpatient_roster_batch_id": _safe_str(snapshot.get("batch_id")) or None,
         "inpatient_roster_sha256": _safe_str(snapshot.get("sha256")) or None,
         "inpatient_roster_observed_at": _safe_str(snapshot.get("observed_at")) or None,

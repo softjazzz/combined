@@ -75,4 +75,9 @@ GRANT SELECT ON ward.clinical_roster_v1 TO medqc_running_reader;
    - 在院同步当前为 `trial_only=true` / `official_eligible=false` / `completeness=partial`（缺少可靠出院清单、科室/主管医生全量字段及部分 Cache 表），所有用例自动隔离在「试评」统计口径中；仅当现场补齐权威在院状态、完整来源覆盖且通过院方校验后，方可开放正式绩效统计。
    - 核实 DSH 文书状态字段（`document_status` 与 `record_status` 一致性）、`senior_course_record.round_time` / `consultation_record.consultation_time` 为空时的内容试评口径（严禁用 `record_time` 推定临床事件时间），以及 8 例无出院时间已离院病历的现场归属。
    - 核实检验/检查明细表在 Cache 数据源中的实际表名与字段映射覆盖度。
-3. **每日定时调度默认保持关闭**：本升级包交付默认不启用生产自动定时调度，不修改现有出院 CDM 连接与终末质控排程，待院方窗口期联合验收后按需开启。
+4. **R3 结构化入院文书与缺时正文消费边界（`guard_revision=3`）**：
+   - `admission_record` 按原生三键与完整 `document_id` 逐文书消费，优先使用 `data.sections`（14 项临床章节原值）与 `data.record_content`（区分 `original` / `structured`），不重复组装正文、不跨文书拼接或填补缺失章节；`Save` / `NULL` 仅保留原始状态且 `review_verified=false`，支持部分章节缺失继续进入试评。
+   - `data.diagnoses` 按 `(document_id, source_table, diagnosis_id)` 独立归属对应文书（区分 `admission_record_diagnosis` 与 `admission_record_tcm_diagnosis`），校验 `last_modified_time` 与 `observed_at` 不晚于午夜截止，不拼入正文，也不充当入院依据。
+   - `content_only_materials` 中 `at=null` 的 `senior_course_record` / `consultation_record` 在业务侧清除全部非事件时间字段，仅进入内容试评（如 `LX0609-03-01-05`），严禁进入时限规则（如 `LX0609-02-01-01/02/03`、`LX0609-03-01-01/04`）或用记录/提交/修改/观察时间替代实际事件时间；同一来源同时存在有时刻与无时刻文书时按单份文书分别判定时间资格。
+   - 剩余接口差异：`LX0609-01-01-02` 主诉长度已消费 `data.sections.chief_complaint`，但第一诊断语义一致性因通用 `diagnosis` 表尚未纳入同步而保守保持 `S04`；`LX0609-01-01-01`（24h 入院记录时限）在仅有 A 类文书、缺少独立 `inpat_registration` 登记表时保守保持 `S04`，严禁混用登记时间与文书时间。
+5. **每日定时调度默认保持关闭**：本升级包交付默认不启用生产自动定时调度，不修改现有出院 CDM 连接与终末质控排程，待院方窗口期联合验收后按需开启。

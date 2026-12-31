@@ -29,6 +29,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, URL, make_url
 
 from .case_identity import CaseRef
+from .luxian_0609.clinical_material_policy import ADMISSION_R3_SECTION_FIELDS
+from .validation_material_source import is_explicitly_invalid_document_status
 
 logger = logging.getLogger(__name__)
 
@@ -515,7 +517,14 @@ def _verify_and_sanitize_frozen_snapshot(
             )
         seen_natives.add(native_tuple)
 
-        # 纵深防御：逐条核验每份材料的 native、data 身份三键与全微秒截断边界（未来 1 微秒及跨患者材料一律拦截）
+        # 纵深防御：逐条核验每份材料的 native、data 身份三键、R3 入院结构化契约与全微秒截断边界
+        seen_admission_doc_ids: set[str] = set()
+        raw_excluded = row_copy.get("excluded")
+        if raw_excluded is not None and not isinstance(raw_excluded, list):
+            raise InpatientRosterIntegrityError(
+                "inpatient_roster_excluded_invalid",
+                "封存快照行 excluded 非数组结构",
+            )
         for container_key in ("materials", "content_only_materials"):
             mat_list = row_copy.get(container_key)
             if mat_list is None:
@@ -541,6 +550,8 @@ def _verify_and_sanitize_frozen_snapshot(
                         "inpatient_roster_cross_patient_material",
                         "封存快照材料 native 与所属病例三键不一致，疑似跨患者串用，已拒绝消费",
                     )
+                mat_kind = str(mat.get("kind") or "").strip()
+                mat_key = str(mat.get("key") or "").strip()
                 mat_data = mat.get("data")
                 if isinstance(mat_data, Mapping):
                     for id_idx, id_col in enumerate(("institute_id", "patient_id", "visit_id")):
@@ -550,6 +561,134 @@ def _verify_and_sanitize_frozen_snapshot(
                                     "inpatient_roster_cross_patient_material",
                                     "封存快照材料正文身份字段与所属病例三键不一致，已拒绝消费",
                                 )
+                    for st_col in ("document_status", "documentstatus", "record_status"):
+                        if st_col in mat_data and mat_data[st_col] is not None:
+                            st_val = mat_data[st_col]
+                            if not isinstance(st_val, str) or is_explicitly_invalid_document_status(st_val):
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_invalid_document_status",
+                                    f"封存快照材料包含明确无效状态（{st_col}），已拒绝消费",
+                                )
+                    if mat_kind == "admission_record":
+                        doc_id_raw = mat_data.get("document_id")
+                        doc_id_str = ""
+                        if doc_id_raw is not None:
+                            if isinstance(doc_id_raw, bool) or not isinstance(doc_id_raw, str) or not doc_id_raw.strip():
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_invalid_document_id",
+                                    "入院记录缺少合法完整 document_id",
+                                )
+                            doc_id_str = doc_id_raw.strip()
+                            if mat_key.startswith("admission_record/") and mat_key[len("admission_record/"):] != doc_id_str:
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_document_id_mismatch",
+                                    "入院记录 key 与完整 document_id 不一致，已拒绝消费",
+                                )
+                            if doc_id_str in seen_admission_doc_ids:
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_duplicate_document_id",
+                                    "同一住院存在重复 document_id 的入院记录，已拒绝消费",
+                                )
+                            seen_admission_doc_ids.add(doc_id_str)
+                        origin_raw = mat_data.get("content_origin")
+                        if origin_raw is not None and str(origin_raw).strip() not in {"original", "structured"}:
+                            raise InpatientRosterIntegrityError(
+                                "inpatient_roster_invalid_content_origin",
+                                "入院记录 content_origin 非法",
+                            )
+                        sections_raw = mat_data.get("sections")
+                        if sections_raw is not None:
+                            if not isinstance(sections_raw, Mapping):
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_invalid_sections",
+                                    "入院记录 sections 非对象结构",
+                                )
+                            for sec_k, sec_v in sections_raw.items():
+                                if sec_v is not None and not isinstance(sec_v, str):
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_invalid_sections",
+                                        f"入院记录章节 {sec_k} 值类型非法",
+                                    )
+                                if (
+                                    sec_k in ADMISSION_R3_SECTION_FIELDS
+                                    and isinstance(sec_v, str)
+                                    and sec_v.strip()
+                                    and isinstance(mat_data.get(sec_k), str)
+                                    and mat_data[sec_k].strip()
+                                    and mat_data[sec_k].strip() != sec_v.strip()
+                                ):
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_section_conflict",
+                                        f"入院记录章节 {sec_k} 与顶层字段冲突，已拒绝消费",
+                                    )
+                        diagnoses_raw = mat_data.get("diagnoses")
+                        if diagnoses_raw is not None:
+                            if not isinstance(diagnoses_raw, list):
+                                raise InpatientRosterIntegrityError(
+                                    "inpatient_roster_invalid_diagnoses",
+                                    "入院记录 diagnoses 非数组结构",
+                                )
+                            seen_dx_in_doc: set[tuple[str, str]] = set()
+                            for dx in diagnoses_raw:
+                                if not isinstance(dx, Mapping):
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_invalid_diagnoses",
+                                        "入院记录 diagnoses 子项非对象结构",
+                                    )
+                                dx_table = str(dx.get("source_table") or "").strip()
+                                dx_id_raw = dx.get("diagnosis_id")
+                                if (
+                                    not dx_table
+                                    or dx_id_raw is None
+                                    or isinstance(dx_id_raw, bool)
+                                    or not str(dx_id_raw).strip()
+                                ):
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_invalid_diagnoses",
+                                        "入院诊断子项缺少 source_table 或 diagnosis_id",
+                                    )
+                                dx_key = (dx_table, str(dx_id_raw).strip())
+                                if dx_key in seen_dx_in_doc:
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_duplicate_diagnosis",
+                                        "同一入院文书内存在重复诊断子项，已拒绝消费",
+                                    )
+                                seen_dx_in_doc.add(dx_key)
+                                for id_idx, id_col in enumerate(("institute_id", "patient_id", "visit_id")):
+                                    if id_col in dx and dx[id_col] is not None:
+                                        if str(dx[id_col]).strip() != native_tuple[id_idx]:
+                                            raise InpatientRosterIntegrityError(
+                                                "inpatient_roster_cross_patient_material",
+                                                "入院诊断子项身份字段与所属病例三键不一致，已拒绝消费",
+                                            )
+                                if doc_id_str and dx.get("document_id") is not None:
+                                    if str(dx.get("document_id")).strip() != doc_id_str:
+                                        raise InpatientRosterIntegrityError(
+                                            "inpatient_roster_cross_document_diagnosis",
+                                            "入院诊断子项 document_id 与所属入院文书不一致，已拒绝消费",
+                                        )
+                                dx_del = dx.get("is_deleted")
+                                if dx_del is True or str(dx_del or "").strip().lower() in {"1", "true", "yes"}:
+                                    raise InpatientRosterIntegrityError(
+                                        "inpatient_roster_deleted_diagnosis",
+                                        "入院诊断子项标记已删除，已拒绝消费",
+                                    )
+                                for dx_st_col in ("document_status", "documentstatus", "record_status"):
+                                    if dx_st_col in dx and dx[dx_st_col] is not None:
+                                        dx_st_val = dx[dx_st_col]
+                                        if not isinstance(dx_st_val, str) or is_explicitly_invalid_document_status(dx_st_val):
+                                            raise InpatientRosterIntegrityError(
+                                                "inpatient_roster_invalid_document_status",
+                                                "入院诊断子项包含无效状态，已拒绝消费",
+                                            )
+                                for dx_ts_col in ("last_modified_time", "observed_at"):
+                                    dx_ts = dx.get(dx_ts_col)
+                                    if dx_ts is not None and str(dx_ts).strip():
+                                        if _parse_aware_shanghai(dx_ts, field_name=f"diagnosis.{dx_ts_col}") > row_cutoff:
+                                            raise InpatientRosterIntegrityError(
+                                                "inpatient_roster_future_material",
+                                                f"入院诊断子项包含晚于午夜截止的未来时间（{dx_ts_col}），已拒绝消费",
+                                            )
                 for ts_col in ("seen", "seen_exact", "at", "modified_at", "updated_at"):
                     ts_val = mat.get(ts_col)
                     if ts_val is not None and str(ts_val).strip():
@@ -579,6 +718,7 @@ def _verify_and_sanitize_frozen_snapshot(
 
     return {
         "contract": EXPECTED_ROSTER_CONTRACT,
+        "guard_revision": snapshot_obj.get("guard_revision"),
         "source_id": snap_source_id,
         "batch_id": batch_id_str,
         "cutoff": row_cutoff.isoformat(timespec="seconds"),

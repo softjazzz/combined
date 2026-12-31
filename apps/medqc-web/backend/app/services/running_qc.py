@@ -18,7 +18,10 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .case_identity import CaseRef
 from .discharge_time import HOSPITAL_TIMEZONE, hospital_business_time
-from .luxian_0609.clinical_material_policy import is_valid_admission_record_content
+from .luxian_0609.clinical_material_policy import (
+    ADMISSION_R3_SECTION_FIELDS,
+    is_valid_admission_record_content,
+)
 from .luxian_0609.customer_renderer import (
     ensure_seven_state_fields,
     summarize_seven_state_counts,
@@ -91,6 +94,7 @@ DOCUMENTS = frozenset(
 RUNNING_CLINICAL_SOURCES = frozenset(
     {
         *DOCUMENTS,
+        "admission_record_tcm_diagnosis",
         "consultation_record",
         "surgery_record",
         "anesthesia_record",
@@ -223,9 +227,38 @@ def _instant(raw: str) -> datetime:
     return value.astimezone(HOSPITAL_TIMEZONE)
 
 
+_CONTENT_ONLY_NON_EVENT_TIME_FIELDS = frozenset(
+    {
+        "at",
+        "round_time",
+        "round_datetime",
+        "consultation_time",
+        "consultation_datetime",
+        "completion_time",
+        "record_time",
+        "record_datetime",
+        "submit_time",
+        "submit_datetime",
+        "seniorphy_sign_datetime",
+        "last_modified_datetime",
+        "last_modified_time",
+        "update_time",
+        "modified_at",
+        "updated_at",
+        "seen",
+        "seen_exact",
+        "request_time",
+        "request_datetime",
+    }
+)
+
+
 def _validate_material_status(kind: str, data: Mapping[str, Any]) -> None:
-    """统一结构化状态校验：拒绝明确作废/删除状态及非文本异常状态（如 0 / false），禁止猜测编码语义。"""
-    for doc_col in ("document_status", "documentstatus"):
+    """统一结构化状态校验：拒绝明确作废/删除状态及非文本异常状态（如 0 / false），禁止猜测编码语义。
+
+    Save、NULL 仅保留原始状态，不视为已审核或已签署。
+    """
+    for doc_col in ("document_status", "documentstatus", "record_status"):
         if doc_col in data and data[doc_col] is not None:
             val = data[doc_col]
             if not isinstance(val, str) or is_explicitly_invalid_document_status(val):
@@ -240,6 +273,131 @@ def _validate_material_status(kind: str, data: Mapping[str, Any]) -> None:
             val = data["labtest_result_status"]
             if not isinstance(val, str) or is_explicitly_invalid_document_status(val):
                 raise ValueError("invalid document status")
+
+
+def _normalize_r3_admission_material(
+    data: Mapping[str, Any],
+    ref: CaseRef,
+    cutoff_local: datetime,
+    *,
+    mat_key: str,
+) -> tuple[dict[str, Any], str, list[tuple[str, dict[str, Any], tuple[str, str, str]]]]:
+    """按 R3 合同逐文书规范化入院记录（完整 document_id、结构化 sections 与独立 diagnoses）。
+
+    红线：
+    - 严禁跨文书拼接或从其他病程补齐缺失章节；
+    - Save / NULL 保留原始状态且 review_verified=False，绝不视为已审核；
+    - data.diagnoses 独立返回并按 (document_id, source_table, diagnosis_id) 去重，绝不拼入正文，也不构造入院依据。
+    """
+    merged = {**data, **ref.as_dict()}
+    doc_id_raw = merged.get("document_id")
+    doc_id = ""
+    if doc_id_raw is not None:
+        if isinstance(doc_id_raw, bool) or not isinstance(doc_id_raw, str) or not doc_id_raw.strip():
+            raise ValueError("invalid admission document_id")
+        doc_id = doc_id_raw.strip()
+        if mat_key.startswith("admission_record/") and mat_key[len("admission_record/"):] != doc_id:
+            raise ValueError("document identity mismatch")
+        merged["document_id"] = doc_id
+
+    origin = merged.get("content_origin")
+    if origin is not None and str(origin).strip() not in {"original", "structured"}:
+        raise ValueError("invalid admission content_origin")
+
+    raw_status = merged.get("document_status")
+    if "review_verified" not in merged:
+        merged["review_verified"] = False
+    elif raw_status is None or (isinstance(raw_status, str) and raw_status.strip() in {"", "Save"}):
+        merged["review_verified"] = False
+
+    raw_sections = merged.get("sections")
+    if raw_sections is not None:
+        if not isinstance(raw_sections, Mapping):
+            raise ValueError("invalid admission sections")
+        normalized_sections: dict[str, str] = {}
+        for sec_k, sec_v in raw_sections.items():
+            if sec_v is None:
+                continue
+            if not isinstance(sec_v, str):
+                raise ValueError("invalid admission sections")
+            if not sec_v.strip():
+                continue
+            normalized_sections[sec_k] = sec_v
+            if sec_k in ADMISSION_R3_SECTION_FIELDS:
+                existing_val = merged.get(sec_k)
+                if isinstance(existing_val, str) and existing_val.strip():
+                    if existing_val.strip() != sec_v.strip():
+                        raise ValueError("admission section conflict")
+                else:
+                    merged[sec_k] = sec_v
+        merged["sections"] = normalized_sections
+
+    projected_diagnoses: list[tuple[str, dict[str, Any], tuple[str, str, str]]] = []
+    raw_diagnoses = merged.get("diagnoses")
+    if raw_diagnoses is not None:
+        if not isinstance(raw_diagnoses, list):
+            raise ValueError("invalid admission diagnoses")
+        seen_in_doc: set[tuple[str, str]] = set()
+        sanitized_dx_list: list[dict[str, Any]] = []
+        for dx in raw_diagnoses:
+            if not isinstance(dx, Mapping):
+                raise ValueError("invalid admission diagnoses")
+            src_table = str(dx.get("source_table") or "").strip()
+            dx_id_raw = dx.get("diagnosis_id")
+            if (
+                not src_table
+                or dx_id_raw is None
+                or isinstance(dx_id_raw, bool)
+                or not str(dx_id_raw).strip()
+            ):
+                raise ValueError("invalid admission diagnoses")
+            dx_id = str(dx_id_raw).strip()
+            if (src_table, dx_id) in seen_in_doc:
+                raise ValueError("duplicate admission diagnosis")
+            seen_in_doc.add((src_table, dx_id))
+            if any(k in dx and dx[k] is not None and str(dx[k]).strip() != v for k, v in ref.as_dict().items()):
+                raise ValueError("document identity mismatch")
+            if doc_id and dx.get("document_id") is not None and str(dx.get("document_id")).strip() != doc_id:
+                raise ValueError("document identity mismatch")
+            dx_del = dx.get("is_deleted")
+            if dx_del is True or str(dx_del or "").strip().lower() in {"1", "true", "yes"}:
+                raise ValueError("invalid document status")
+            _validate_material_status(src_table, dx)
+            if _value_after_cutoff(dx.get("last_modified_time"), cutoff_local) or _value_after_cutoff(
+                dx.get("observed_at"), cutoff_local
+            ):
+                raise ValueError("invalid frozen material")
+            dx_copy = {
+                k: v
+                for k, v in dx.items()
+                if k != "is_deleted" and v is not None
+            }
+            sanitized_dx_list.append(dx_copy)
+            target_source = (
+                "admission_record_tcm_diagnosis"
+                if src_table == "admission_record_tcm_diagnosis"
+                else "admission_record_diagnosis"
+            )
+            dx_row = {
+                **dx_copy,
+                **ref.as_dict(),
+                "source_table": src_table,
+                "diagnosis_id": dx_id,
+                **({"document_id": doc_id} if doc_id else {}),
+            }
+            projected_diagnoses.append((target_source, dx_row, (doc_id, src_table, dx_id)))
+        merged["diagnoses"] = sanitized_dx_list
+
+    return merged, doc_id, projected_diagnoses
+
+
+def _strip_content_only_non_event_times(row: Mapping[str, Any]) -> dict[str, Any]:
+    """清除无事件时间 content_only_materials 中的非事件时间，严禁以记录/提交/修改/观察时间替代实际事件时间。"""
+    return {
+        k: v
+        for k, v in row.items()
+        if k not in _CONTENT_ONLY_NON_EVENT_TIME_FIELDS
+    }
 
 
 def _parse_instant_relaxed(raw: Any) -> datetime:
@@ -517,6 +675,26 @@ class TrialCase:
     time_eligible: bool = True
     admission_gate_reason: str = ""
     content_only_sources: frozenset[str] = field(default_factory=frozenset)
+    content_only_documents: Mapping[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=dict
+    )
+    excluded_materials: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    guard_revision: int | None = None
+
+    def has_missing_event_time_exclusion(self, source_key: str) -> bool:
+        """判断某来源是否存在因缺少事件时间（at=null）而转入 content_only / excluded 的文书。"""
+        c_docs = self.content_only_documents.get(source_key) or ()
+        if any(row.get("_event_time_missing") is True for row in c_docs):
+            return True
+        prefix = f"{source_key}/"
+        for item in self.excluded_materials:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("reason") or "").strip() == "missing_event_time":
+                key = str(item.get("key") or "").strip()
+                if key == source_key or key.startswith(prefix):
+                    return True
+        return False
 
     def is_source_complete(self, source_key: str) -> bool:
         """精确核验指定来源在 ``cutoff`` 时刻是否已获完整覆盖证明。"""
@@ -601,12 +779,15 @@ class TrialCase:
         source_key: str,
         *,
         strip_future_stops: bool = False,
+        exclude_untimed_content_only: bool = False,
     ) -> list[dict[str, Any]]:
         cutoff_local = hospital_business_time(self.cutoff)
         raw_rows = self.documents.get(source_key, [])
         filtered: list[dict[str, Any]] = []
         for row in raw_rows:
             if not isinstance(row, Mapping):
+                continue
+            if exclude_untimed_content_only and row.get("_event_time_missing") is True:
                 continue
             item = _filter_row_by_cutoff(
                 row,
@@ -617,6 +798,25 @@ class TrialCase:
                 filtered.append(item)
         return filtered
 
+    def read_for_timeliness(
+        self,
+        *,
+        source_key: str,
+        institute_id: str,
+        patient_id: str,
+        visit_id: str,
+        source_schema: str | None,
+    ) -> SnapshotSourceRows:
+        """时限规则专用读取器：排除 at=null 的无事件时间 content_only 文书，并保留缺时排除覆盖降级。"""
+        return self.read(
+            source_key=source_key,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            source_schema=source_schema,
+            exclude_untimed_content_only=True,
+        )
+
     def read(
         self,
         *,
@@ -625,6 +825,7 @@ class TrialCase:
         patient_id: str,
         visit_id: str,
         source_schema: str | None,
+        exclude_untimed_content_only: bool = False,
     ) -> SnapshotSourceRows:
         if (
             institute_id,
@@ -801,12 +1002,18 @@ class TrialCase:
             source_key in self.documents
             or self.is_source_complete(source_key)
             or source_key in self.coverage_through_by_source
+            or self.has_missing_event_time_exclusion(source_key)
         ):
             strip_stops = source_key in {"inpat_nondrug_order", "inpat_drug_order"}
             rows = self._filtered_rows_for_source(
-                source_key, strip_future_stops=strip_stops
+                source_key,
+                strip_future_stops=strip_stops,
+                exclude_untimed_content_only=exclude_untimed_content_only,
             )
             source_complete = self.is_source_complete(source_key)
+            if exclude_untimed_content_only and self.has_missing_event_time_exclusion(source_key):
+                # 存在因缺少事件时间而排除时限评价的文书时，禁止凭空集推定临床缺失
+                source_complete = False
             return SnapshotSourceRows.create(
                 source_key=source_key,
                 rows=rows,
@@ -1017,6 +1224,21 @@ def load_running_case(
     documents: dict[str, list[dict[str, Any]]] = {}
     material_revisions: dict[str, list[dict[str, Any]]] = {}
     content_only_sources: set[str] = set()
+    content_only_documents: dict[str, list[dict[str, Any]]] = {}
+    seen_admission_doc_ids: set[str] = set()
+    seen_diagnosis_keys: set[tuple[str, str, str]] = set()
+    raw_excluded = row.get("excluded")
+    excluded_materials: list[dict[str, Any]] = []
+    if isinstance(raw_excluded, Sequence) and not isinstance(raw_excluded, (str, bytes)):
+        for ex_item in raw_excluded:
+            if isinstance(ex_item, Mapping):
+                excluded_materials.append(dict(ex_item))
+    guard_revision_raw = snapshot.get("guard_revision")
+    guard_revision = (
+        int(guard_revision_raw)
+        if isinstance(guard_revision_raw, int) and not isinstance(guard_revision_raw, bool)
+        else None
+    )
     keys: set[tuple[str, str]] = set()
     unrecognized_clinical_material = False
     cutoff_local = hospital_business_time(cutoff)
@@ -1063,7 +1285,35 @@ def load_running_case(
             for field_name in _ROW_TIME_FIELDS
         ):
             raise ValueError("invalid frozen material")
-        merged_row = {**data, **ref.as_dict()}
+        projected_diagnoses: list[tuple[str, dict[str, Any], tuple[str, str, str]]] = []
+        if kind == "admission_record":
+            merged_row, doc_id, projected_diagnoses = _normalize_r3_admission_material(
+                data,
+                ref,
+                cutoff_local,
+                mat_key=str(material["key"]),
+            )
+            if doc_id:
+                if doc_id in seen_admission_doc_ids:
+                    raise ValueError("ambiguous document version")
+                seen_admission_doc_ids.add(doc_id)
+        else:
+            merged_row = {**data, **ref.as_dict()}
+            if kind == "senior_course_record" and not merged_row.get("round_time"):
+                merged_row["round_time"] = str(material["at"])
+            elif kind == "consultation_record" and not merged_row.get("consultation_time"):
+                merged_row["consultation_time"] = str(material["at"])
+        merged_row["_material_key"] = str(material["key"])
+        merged_row["_material_version"] = str(material["version"])
+        if kind == "admission_record_diagnosis":
+            standalone_dx_key = (
+                str(merged_row.get("document_id") or "").strip(),
+                str(merged_row.get("source_table") or "admission_record_diagnosis").strip(),
+                str(merged_row.get("diagnosis_id") or material["key"]).strip(),
+            )
+            if standalone_dx_key in seen_diagnosis_keys:
+                continue
+            seen_diagnosis_keys.add(standalone_dx_key)
         documents.setdefault(kind, []).append(merged_row)
         material_revisions.setdefault(kind, []).append(
             {
@@ -1077,8 +1327,27 @@ def load_running_case(
                 "data": merged_row,
             }
         )
+        for dx_target, dx_row, dx_uid in projected_diagnoses:
+            if dx_uid in seen_diagnosis_keys:
+                continue
+            seen_diagnosis_keys.add(dx_uid)
+            documents.setdefault(dx_target, []).append(dx_row)
+            material_revisions.setdefault(dx_target, []).append(
+                {
+                    "source": mat_source,
+                    "key": f"{dx_target}/{dx_uid[0]}:{dx_uid[2]}",
+                    "version": str(material["version"]),
+                    "state": str(material["state"]),
+                    "at": str(material["at"]),
+                    "seen": str(material["seen"]),
+                    "modified_at": str(modified_raw or ""),
+                    "data": dx_row,
+                }
+            )
 
-    # 消费同步 V5/V6 无时刻或亚秒入院正文 content_only_materials（仅用于内容质控，严禁截断或推算入院时钟）
+    # 消费同步 V5/V6/R3 无时刻或亚秒内容试评材料 content_only_materials：
+    # - admission_record 仅用于内容试评与结构化章节/诊断核验，严禁推算入院时钟；
+    # - senior_course_record / consultation_record 在 at 为空时清除全部非事件时间字段，仅进入内容试评，绝不进入时限评价。
     raw_content_only = row.get("content_only_materials") or ()
     if isinstance(raw_content_only, Sequence) and not isinstance(raw_content_only, (str, bytes)):
         for cmat in raw_content_only:
@@ -1086,11 +1355,14 @@ def load_running_case(
                 continue
             c_state = str(cmat.get("state") or "active").strip().lower()
             c_seen_raw = cmat.get("seen")
+            c_seen_exact_raw = cmat.get("seen_exact")
             c_at_raw = cmat.get("at")
             c_mod_raw = cmat.get("modified_at") or cmat.get("updated_at")
             if _native(cmat["native"]) != native or c_state != "active":
                 raise ValueError("invalid frozen material")
             if c_seen_raw and _parse_instant_relaxed(c_seen_raw) > cutoff:
+                raise ValueError("invalid frozen material")
+            if c_seen_exact_raw and _parse_instant_relaxed(c_seen_exact_raw) > cutoff:
                 raise ValueError("invalid frozen material")
             if c_at_raw and _parse_instant_relaxed(c_at_raw) > cutoff:
                 raise ValueError("invalid frozen material")
@@ -1116,13 +1388,36 @@ def load_running_case(
                 for field_name in _ROW_TIME_FIELDS
             ):
                 raise ValueError("invalid frozen material")
-            merged_c_row = {**c_data, **ref.as_dict()}
+            c_projected_diagnoses: list[tuple[str, dict[str, Any], tuple[str, str, str]]] = []
+            if c_kind == "admission_record":
+                merged_c_row, c_doc_id, c_projected_diagnoses = _normalize_r3_admission_material(
+                    c_data,
+                    ref,
+                    cutoff_local,
+                    mat_key=c_key[1],
+                )
+                if c_doc_id:
+                    if c_doc_id in seen_admission_doc_ids:
+                        raise ValueError("ambiguous document version")
+                    seen_admission_doc_ids.add(c_doc_id)
+            else:
+                merged_c_row = {**c_data, **ref.as_dict()}
+            event_time_missing = c_at_raw is None or not str(c_at_raw).strip()
+            if event_time_missing:
+                merged_c_row = _strip_content_only_non_event_times(merged_c_row)
+            merged_c_row["_content_only_material"] = True
+            merged_c_row["_event_time_missing"] = event_time_missing
+            merged_c_row["_material_key"] = c_key[1]
+            merged_c_row["_material_version"] = str(cmat["version"])
             documents.setdefault(c_kind, []).append(merged_c_row)
             content_only_sources.add(c_kind)
+            content_only_documents.setdefault(c_kind, []).append(merged_c_row)
+            c_source = str(cmat.get("source") or "clinical").strip().lower()
             material_revisions.setdefault(c_kind, []).append(
                 {
-                    "source": str(cmat.get("source") or "clinical").strip().lower(),
+                    "source": c_source,
                     "content_only": True,
+                    "event_time_missing": event_time_missing,
                     "key": c_key[1],
                     "version": str(cmat["version"]),
                     "state": c_state,
@@ -1132,6 +1427,24 @@ def load_running_case(
                     "data": merged_c_row,
                 }
             )
+            for dx_target, dx_row, dx_uid in c_projected_diagnoses:
+                if dx_uid in seen_diagnosis_keys:
+                    continue
+                seen_diagnosis_keys.add(dx_uid)
+                documents.setdefault(dx_target, []).append(dx_row)
+                material_revisions.setdefault(dx_target, []).append(
+                    {
+                        "source": c_source,
+                        "content_only": True,
+                        "key": f"{dx_target}/{dx_uid[0]}:{dx_uid[2]}",
+                        "version": str(cmat["version"]),
+                        "state": c_state,
+                        "at": str(c_at_raw or ""),
+                        "seen": str(c_seen_raw or ""),
+                        "modified_at": str(c_mod_raw or ""),
+                        "data": dx_row,
+                    }
+                )
 
     # 业务侧独立强制入院依据准入核验（不盲信上游 status=VERIFIED/HIGH，也不把文书时间当作独立登记证明）：
     # - A 依据必须实际存在有效非空 admission_record（materials 或 content_only_materials）；
@@ -1280,6 +1593,9 @@ def load_running_case(
         time_eligible=time_eligible,
         admission_gate_reason=admission_gate_reason,
         content_only_sources=frozenset(content_only_sources),
+        content_only_documents={k: tuple(v) for k, v in content_only_documents.items()},
+        excluded_materials=tuple(excluded_materials),
+        guard_revision=guard_revision,
     )
 
 
@@ -1309,7 +1625,9 @@ def compute_running_maturity_signature(
         hours, target_source = TIMERS[normalized_rule]
         due_local = admission_local + timedelta(hours=hours) if admission_local else None
         matured = bool(due_local is not None and cutoff_local >= due_local)
-        target_rows = case._filtered_rows_for_source(target_source)
+        target_rows = case._filtered_rows_for_source(
+            target_source, exclude_untimed_content_only=True
+        )
         return build_maturity_signature(
             {
                 "rule_id": normalized_rule,
@@ -1318,7 +1636,8 @@ def compute_running_maturity_signature(
                 "due": due_local.isoformat() if due_local else None,
                 "matured": matured,
                 "has_target_doc": bool(target_rows),
-                "source_complete": case.is_source_complete(target_source),
+                "source_complete": case.is_source_complete(target_source)
+                and not case.has_missing_event_time_exclusion(target_source),
             }
         )
 
@@ -1331,7 +1650,7 @@ def compute_running_maturity_signature(
         # 72h 精确间隔依赖最新病程到 cutoff_local 的秒级差值，必须把超过 72h 边界纳入签名
         course_times: list[datetime] = []
         for c_src in ("first_course_record", "daily_course_record", "senior_course_record"):
-            for r in case._filtered_rows_for_source(c_src):
+            for r in case._filtered_rows_for_source(c_src, exclude_untimed_content_only=True):
                 dt = _parse_local_datetime(
                     r.get("record_time")
                     or r.get("record_datetime")
@@ -1767,51 +2086,78 @@ async def evaluate_running_case(
             task_frozen_date=day,
         )
         horizon["running_as_of"] = case.cutoff.astimezone(HOSPITAL_TIMEZONE).isoformat()
-        other, context = await prepare_luxian_0609_execution(
-            rule_set_key="luxian_0609_qc_v1",
-            prepared_rules=[],
-            **case.ref.as_dict(),
-            selected_customer_rule_ids=uncached_tuple,
-            medical_text="",
-            evidence_payload={},
-            llm_client=llm_client,
-            settings=settings,
-            evaluation_as_of_date=day,
-            evaluation_horizon_snapshot=horizon,
-            trial_row_reader=case.read,
-        )
-        if other or not context.enabled or not context.unified_engine_used:
-            raise ValueError("running execution unavailable")
-        aggregated = aggregate_luxian_0609_orchestrated_results(
-            orchestrated={},
-            context=context,
-            visit_id=case.ref.visit_id,
-            model_name=resolved_model_name,
-            evidence_payload={},
-            execution_rule_count=len(uncached_tuple),
-        )
-        if Counter(row["rule_id"] for row in aggregated["results"]) != Counter(uncached_tuple):
-            raise ValueError("incomplete running result")
 
-        llm_call_count = int(context.native_llm_call_count or 0)
-        prompt_tokens = int(context.native_prompt_tokens or 0)
-        completion_tokens = int(context.native_completion_tokens or 0)
-        total_tokens = int(context.native_total_tokens or 0)
+        has_untimed_content_only = any(
+            any(row.get("_event_time_missing") is True for row in docs)
+            for docs in case.content_only_documents.values()
+        ) or any(
+            isinstance(ex, Mapping) and str(ex.get("reason") or "").strip() == "missing_event_time"
+            for ex in case.excluded_materials
+        )
 
-        # 按族归因粗略估算单规则调用量与 token，仅用于缓存节省统计，不影响医学判定
+        execution_batches: list[tuple[tuple[str, ...], Any]] = []
+        if has_untimed_content_only:
+            timeliness_ids = tuple(
+                rid
+                for rid in uncached_tuple
+                if (spec := get_running_qc_rule_adaptation(rid)) is not None and spec.is_timeliness
+            )
+            content_ids = tuple(rid for rid in uncached_tuple if rid not in set(timeliness_ids))
+            if timeliness_ids:
+                execution_batches.append((timeliness_ids, case.read_for_timeliness))
+            if content_ids:
+                execution_batches.append((content_ids, case.read))
+        else:
+            execution_batches.append((uncached_tuple, case.read))
+
         rule_llm_calls: dict[str, int] = {}
         rule_tokens: dict[str, int] = {}
-        for attr in context.native_usage_attributions:
-            covered = tuple(attr.covered_customer_rule_ids or ())
-            if not covered:
-                continue
-            per_rule_calls = max(1, attr.llm_call_count // len(covered)) if attr.llm_call_count > 0 else 0
-            per_rule_tokens = attr.total_tokens // len(covered) if attr.total_tokens > 0 else 0
-            for rid in covered:
-                rule_llm_calls[rid] = rule_llm_calls.get(rid, 0) + per_rule_calls
-                rule_tokens[rid] = rule_tokens.get(rid, 0) + per_rule_tokens
+        aggregated_rows: list[dict[str, Any]] = []
 
-        for row in aggregated["results"]:
+        for batch_rule_ids, row_reader in execution_batches:
+            other, context = await prepare_luxian_0609_execution(
+                rule_set_key="luxian_0609_qc_v1",
+                prepared_rules=[],
+                **case.ref.as_dict(),
+                selected_customer_rule_ids=batch_rule_ids,
+                medical_text="",
+                evidence_payload={},
+                llm_client=llm_client,
+                settings=settings,
+                evaluation_as_of_date=day,
+                evaluation_horizon_snapshot=horizon,
+                trial_row_reader=row_reader,
+            )
+            if other or not context.enabled or not context.unified_engine_used:
+                raise ValueError("running execution unavailable")
+            aggregated = aggregate_luxian_0609_orchestrated_results(
+                orchestrated={},
+                context=context,
+                visit_id=case.ref.visit_id,
+                model_name=resolved_model_name,
+                evidence_payload={},
+                execution_rule_count=len(batch_rule_ids),
+            )
+            if Counter(row["rule_id"] for row in aggregated["results"]) != Counter(batch_rule_ids):
+                raise ValueError("incomplete running result")
+
+            llm_call_count += int(context.native_llm_call_count or 0)
+            prompt_tokens += int(context.native_prompt_tokens or 0)
+            completion_tokens += int(context.native_completion_tokens or 0)
+            total_tokens += int(context.native_total_tokens or 0)
+
+            for attr in context.native_usage_attributions:
+                covered = tuple(attr.covered_customer_rule_ids or ())
+                if not covered:
+                    continue
+                per_rule_calls = max(1, attr.llm_call_count // len(covered)) if attr.llm_call_count > 0 else 0
+                per_rule_tokens = attr.total_tokens // len(covered) if attr.total_tokens > 0 else 0
+                for rid in covered:
+                    rule_llm_calls[rid] = rule_llm_calls.get(rid, 0) + per_rule_calls
+                    rule_tokens[rid] = rule_tokens.get(rid, 0) + per_rule_tokens
+            aggregated_rows.extend(aggregated["results"])
+
+        for row in aggregated_rows:
             rid = str(row["rule_id"]).upper()
             enriched = {**row, **ensure_seven_state_fields(row), "cache_hit": False}
             fresh_results_by_rule[rid] = enriched

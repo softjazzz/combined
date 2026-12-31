@@ -813,3 +813,446 @@ def test_codex_pr295_microsecond_precision_future_1us_cross_patient_and_dsh_mate
     assert exc_cross.value.code == "inpatient_roster_cross_patient_material"
     with pytest.raises(ValueError, match="document identity mismatch"):
         load_running_case(snap_c, CaseRef("WHOLE", "12", "V"))
+
+
+def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation():
+    """R3 永久回归：结构化入院章节/独立诊断、Save/NULL 原始态、部分缺项、多文书隔离与无时刻查房/会诊分流。"""
+    from copy import deepcopy
+
+    day = "2031-02-02"
+    cutoff = f"{day}T00:00:00+08:00"
+    cutoff_dt = datetime.fromisoformat(cutoff)
+    observed = "2031-02-01T23:48:00.000321+08:00"
+    observed_dt = datetime.fromisoformat(observed)
+    cfg = InpatientRosterAdapterConfig(
+        enabled=True,
+        database_url="postgresql+psycopg2://ro_user@127.0.0.1:5432/medqc_inpatient_cdm",
+        expected_database="medqc_inpatient_cdm",
+    )
+
+    row_multi = {
+        "institute_id": "R3",
+        "patient_id": "1",
+        "visit_id": "V",
+        "native": ["R3", "1", "V"],
+        "status": "HIGH",
+        "verified_inpatient": False,
+        "official_eligible": False,
+        "checked_at": cutoff,
+        "admission_at": "2031-02-01T12:00:00+08:00",
+        "admission_precision": "second",
+        "content_eligible": True,
+        "time_eligible": True,
+        "admission_basis": {
+            "eligible": True,
+            "type": "A",
+            "sources": ["admission_record"],
+            "time_source": ["admission_record"],
+            "time_trusted": True,
+        },
+        "coverage": {
+            "clinical": {"completeness": "partial", "complete_sources": [], "through": None},
+            "cache": {"completeness": "partial", "complete_sources": [], "through": None},
+        },
+        "excluded": [
+            {
+                "key": "consultation_record/n1",
+                "reason": "missing_event_time",
+                "at": None,
+                "modified_at": None,
+                "seen": observed,
+            },
+            {
+                "key": "senior_course_record/n1",
+                "reason": "missing_event_time",
+                "at": None,
+                "modified_at": None,
+                "seen": observed,
+            },
+        ],
+        "materials": [
+            {
+                "source": "clinical",
+                "kind": "admission_record",
+                "key": "admission_record/A1",
+                "native": ["R3", "1", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": "2031-02-01T12:00:00+08:00",
+                "modified_at": "2031-02-01T12:00:00+08:00",
+                "state": "active",
+                "version": "v-a1",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "1",
+                    "visit_id": "V",
+                    "document_id": "A1",
+                    "admission_datetime": "2031-02-01T12:00:00+08:00",
+                    "document_status": None,
+                    "review_verified": False,
+                    "content_origin": "structured",
+                    "record_content": "主诉：合成主诉\n现病史：现病史一",
+                    "sections": {
+                        "chief_complaint": "合成主诉",
+                        "history_of_present_illness": "现病史一",
+                    },
+                    "diagnoses": [
+                        {
+                            "source_table": "admission_record_diagnosis",
+                            "diagnosis_id": "b",
+                            "diagnosis_type": "初步诊断",
+                            "diagnosis_no": 2,
+                            "diagnosis_name": "乙诊断",
+                            "diagnosis_code": "I10",
+                            "last_modified_time": "2031-02-01T12:00:00+08:00",
+                        },
+                        {
+                            "source_table": "admission_record_diagnosis",
+                            "diagnosis_id": "a",
+                            "diagnosis_type": "初步诊断",
+                            "diagnosis_no": 10,
+                            "diagnosis_name": "甲诊断",
+                            "last_modified_time": "2031-02-01T12:00:00+08:00",
+                        },
+                        {
+                            "source_table": "admission_record_tcm_diagnosis",
+                            "diagnosis_id": "a",
+                            "diagnosis_type": "中医诊断",
+                            "diagnosis_name": "合成中医",
+                        },
+                    ],
+                },
+            },
+            {
+                "source": "clinical",
+                "kind": "admission_record",
+                "key": "admission_record/A1b",
+                "native": ["R3", "1", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": "2031-02-01T12:00:00+08:00",
+                "modified_at": "2031-02-01T12:00:00+08:00",
+                "state": "active",
+                "version": "v-a1b",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "1",
+                    "visit_id": "V",
+                    "document_id": "A1b",
+                    "admission_datetime": "2031-02-01T12:00:00+08:00",
+                    "document_status": "Save",
+                    "review_verified": False,
+                    "content_origin": "structured",
+                    "record_content": "主诉：第二份部分缺项",
+                    "sections": {"chief_complaint": "第二份部分缺项"},
+                    "diagnoses": [
+                        {
+                            "source_table": "admission_record_diagnosis",
+                            "diagnosis_id": "a",
+                            "diagnosis_type": "初步诊断",
+                            "diagnosis_no": 1,
+                            "diagnosis_name": "另文书诊断",
+                            "last_modified_time": "2031-02-01T12:00:00+08:00",
+                        }
+                    ],
+                },
+            },
+            {
+                "source": "clinical",
+                "kind": "senior_course_record",
+                "key": "senior_course_record/n3",
+                "native": ["R3", "1", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": "2031-02-01T13:00:00+08:00",
+                "modified_at": None,
+                "state": "active",
+                "version": "v-n3",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "1",
+                    "visit_id": "V",
+                    "document_id": "n3",
+                    "record_content": "有时刻上级医师查房正文",
+                },
+            },
+        ],
+        "content_only_materials": [
+            {
+                "kind": "senior_course_record",
+                "key": "senior_course_record/n1",
+                "native": ["R3", "1", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": None,
+                "modified_at": "2031-02-01T18:00:00+08:00",
+                "version": "v-n1-sr",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "1",
+                    "visit_id": "V",
+                    "document_id": "n1",
+                    "record_time": "2031-02-01T17:00:00+08:00",
+                    "submit_datetime": "2031-02-01T17:30:00+08:00",
+                    "record_content": "无事件时间上级查房仅内容试评",
+                },
+            },
+            {
+                "kind": "consultation_record",
+                "key": "consultation_record/n1",
+                "native": ["R3", "1", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": None,
+                "modified_at": "2031-02-01T19:00:00+08:00",
+                "version": "v-n1-cr",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "1",
+                    "visit_id": "V",
+                    "document_id": "n1",
+                    "record_time": "2031-02-01T18:30:00+08:00",
+                    "submit_time": "2031-02-01T18:45:00+08:00",
+                    "record_content": "无事件时间会诊记录仅内容试评",
+                },
+            },
+        ],
+    }
+
+    # 仅有诊断、无任何正文与章节的入院记录不得构成入院依据
+    row_dx_only = {
+        **row_multi,
+        "patient_id": "2",
+        "native": ["R3", "2", "V"],
+        "excluded": [],
+        "content_only_materials": [],
+        "materials": [
+            {
+                "source": "clinical",
+                "kind": "admission_record",
+                "key": "admission_record/DX_ONLY",
+                "native": ["R3", "2", "V"],
+                "seen": "2031-02-01T23:48:01+08:00",
+                "seen_exact": observed,
+                "at": "2031-02-01T12:00:00+08:00",
+                "modified_at": "2031-02-01T12:00:00+08:00",
+                "state": "active",
+                "version": "v-dx-only",
+                "data": {
+                    "institute_id": "R3",
+                    "patient_id": "2",
+                    "visit_id": "V",
+                    "document_id": "DX_ONLY",
+                    "document_status": "Save",
+                    "review_verified": False,
+                    "content_origin": "structured",
+                    "record_content": "",
+                    "sections": {},
+                    "diagnoses": [
+                        {
+                            "source_table": "admission_record_diagnosis",
+                            "diagnosis_id": "dx1",
+                            "diagnosis_type": "初步诊断",
+                            "diagnosis_name": "仅诊断无正文",
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+    bid = "r3-batch-01"
+    snap = {
+        "contract": "clinical_roster_v1",
+        "guard_revision": 3,
+        "source_id": "clinical_inpatient_v1",
+        "batch_id": bid,
+        "as_of": cutoff,
+        "observed_at": observed,
+        "trial_only": True,
+        "official_eligible": False,
+        "rows": [row_multi, row_dx_only],
+        "observation_only": [
+            {"institute_id": "R3", "patient_id": "deleted", "visit_id": "V", "native": ["R3", "deleted", "V"], "status": "C2"}
+        ],
+    }
+    dig = sha256_hex(canonical_json(snap))
+    eng = _FakeEngine(frozen_by_cutoff={cutoff_dt: (bid, cutoff_dt, observed_dt, dig, snap)})
+    adapter = InpatientRosterAdapter(cfg, engine=eng)
+    verified = adapter.read_frozen_snapshot(cutoff)
+    assert verified["guard_revision"] == 3
+    assert verified["observation_only_count"] == 1
+    assert verified["trial_only"] is True and verified["official_eligible"] is False
+
+    # 1. 多文书逐篇消费、章节不跨文书补齐、Save/NULL 保留 review_verified=False、诊断独立映射不拼正文
+    loaded = load_running_case(verified, CaseRef("R3", "1", "V"))
+    assert loaded.guard_revision == 3
+    assert loaded.verified_inpatient is False and loaded.is_trial is True
+    assert loaded.has_admission_basis is True and loaded.admission_basis_type == "A"
+    adm_docs = loaded.documents["admission_record"]
+    assert [d["document_id"] for d in adm_docs] == ["A1", "A1b"]
+    assert adm_docs[0]["document_status"] is None and adm_docs[0]["review_verified"] is False
+    assert adm_docs[1]["document_status"] == "Save" and adm_docs[1]["review_verified"] is False
+    assert adm_docs[0]["chief_complaint"] == "合成主诉"
+    assert adm_docs[0]["history_of_present_illness"] == "现病史一"
+    assert adm_docs[1]["chief_complaint"] == "第二份部分缺项"
+    assert "history_of_present_illness" not in adm_docs[1]
+    assert "乙诊断" not in adm_docs[0]["record_content"]
+
+    dx_docs = loaded.documents["admission_record_diagnosis"]
+    tcm_docs = loaded.documents["admission_record_tcm_diagnosis"]
+    assert len(dx_docs) == 3
+    assert {(d["document_id"], d["diagnosis_id"], d["diagnosis_name"]) for d in dx_docs} == {
+        ("A1", "b", "乙诊断"),
+        ("A1", "a", "甲诊断"),
+        ("A1b", "a", "另文书诊断"),
+    }
+    assert len(tcm_docs) == 1 and tcm_docs[0]["diagnosis_name"] == "合成中医"
+
+    # 2. 混合存在有时刻与无时刻文书：时限读取器只见有时刻 n3 且禁止推定临床缺失；内容读取器逐文书可见且 n1 零伪造时间
+    sr_time = loaded.read_for_timeliness(
+        source_key="senior_course_record",
+        institute_id="R3",
+        patient_id="1",
+        visit_id="V",
+        source_schema=None,
+    )
+    assert [r["document_id"] for r in sr_time.rows] == ["n3"]
+    assert sr_time.rows[0]["round_time"] == "2031-02-01T13:00:00+08:00"
+    assert sr_time.material_scope["can_judge_clinical_absence"] is False
+
+    sr_content = loaded.read(
+        source_key="senior_course_record",
+        institute_id="R3",
+        patient_id="1",
+        visit_id="V",
+        source_schema=None,
+    )
+    assert [r["document_id"] for r in sr_content.rows] == ["n3", "n1"]
+    n1_sr = sr_content.rows[1]
+    assert n1_sr["_material_key"] == "senior_course_record/n1"
+    assert n1_sr["_material_version"] == "v-n1-sr"
+    assert n1_sr["_event_time_missing"] is True
+    for forbidden_ts in ("round_time", "record_time", "submit_datetime", "modified_at", "seen", "at"):
+        assert forbidden_ts not in n1_sr
+
+    cr_time = loaded.read_for_timeliness(
+        source_key="consultation_record",
+        institute_id="R3",
+        patient_id="1",
+        visit_id="V",
+        source_schema=None,
+    )
+    assert cr_time.rows == ()
+    assert cr_time.material_scope["can_judge_clinical_absence"] is False
+
+    cr_content = loaded.read(
+        source_key="consultation_record",
+        institute_id="R3",
+        patient_id="1",
+        visit_id="V",
+        source_schema=None,
+    )
+    assert len(cr_content.rows) == 1 and cr_content.rows[0]["document_id"] == "n1"
+    for forbidden_ts in ("consultation_time", "record_time", "submit_time", "modified_at", "seen", "at"):
+        assert forbidden_ts not in cr_content.rows[0]
+
+    # 3. 仅有诊断无临床正文不得构成入院依据
+    dx_only_case = load_running_case(verified, CaseRef("R3", "2", "V"))
+    assert dx_only_case.has_admission_basis is False
+    assert dx_only_case.admission_basis_type == "none"
+
+    # 4. 反例防护：已删除状态、重复 document_id、跨文书诊断、未来 observed_at 与章节冲突均须拒绝
+    bad_deleted = deepcopy(snap)
+    bad_deleted["rows"] = [deepcopy(row_multi)]
+    bad_deleted["rows"][0]["materials"][0]["data"]["record_status"] = "已删除"
+    eng_del = _FakeEngine(
+        frozen_by_cutoff={cutoff_dt: (bid, cutoff_dt, observed_dt, sha256_hex(canonical_json(bad_deleted)), bad_deleted)}
+    )
+    with pytest.raises(InpatientRosterIntegrityError) as exc_del:
+        InpatientRosterAdapter(cfg, engine=eng_del).read_frozen_snapshot(cutoff)
+    assert exc_del.value.code == "inpatient_roster_invalid_document_status"
+
+    bad_cross_dx = deepcopy(snap)
+    bad_cross_dx["rows"] = [deepcopy(row_multi)]
+    bad_cross_dx["rows"][0]["materials"][0]["data"]["diagnoses"][0]["document_id"] = "OTHER_DOC"
+    eng_cdx = _FakeEngine(
+        frozen_by_cutoff={cutoff_dt: (bid, cutoff_dt, observed_dt, sha256_hex(canonical_json(bad_cross_dx)), bad_cross_dx)}
+    )
+    with pytest.raises(InpatientRosterIntegrityError) as exc_cdx:
+        InpatientRosterAdapter(cfg, engine=eng_cdx).read_frozen_snapshot(cutoff)
+    assert exc_cdx.value.code == "inpatient_roster_cross_document_diagnosis"
+
+    bad_dup_doc = deepcopy(snap)
+    bad_dup_doc["rows"] = [deepcopy(row_multi)]
+    bad_dup_doc["rows"][0]["materials"][1]["key"] = "admission_record/A1"
+    bad_dup_doc["rows"][0]["materials"][1]["data"]["document_id"] = "A1"
+    eng_dup = _FakeEngine(
+        frozen_by_cutoff={cutoff_dt: (bid, cutoff_dt, observed_dt, sha256_hex(canonical_json(bad_dup_doc)), bad_dup_doc)}
+    )
+    with pytest.raises(InpatientRosterIntegrityError) as exc_dup:
+        InpatientRosterAdapter(cfg, engine=eng_dup).read_frozen_snapshot(cutoff)
+    assert exc_dup.value.code == "inpatient_roster_duplicate_document_id"
+
+    bad_future_dx_obs = deepcopy(snap)
+    bad_future_dx_obs["rows"] = [deepcopy(row_multi)]
+    bad_future_dx_obs["rows"][0]["materials"][0]["data"]["diagnoses"][0]["observed_at"] = "2031-02-02T00:00:00.000001+08:00"
+    eng_fdx = _FakeEngine(
+        frozen_by_cutoff={cutoff_dt: (bid, cutoff_dt, observed_dt, sha256_hex(canonical_json(bad_future_dx_obs)), bad_future_dx_obs)}
+    )
+    with pytest.raises(InpatientRosterIntegrityError) as exc_fdx:
+        InpatientRosterAdapter(cfg, engine=eng_fdx).read_frozen_snapshot(cutoff)
+    assert exc_fdx.value.code == "inpatient_roster_future_material"
+    with pytest.raises(ValueError, match="invalid frozen material"):
+        load_running_case(bad_future_dx_obs, CaseRef("R3", "1", "V"), allow_verified=False)
+
+    # 5. 实际业务规则消费验证（零真实模型）：
+    #    - 混存有时刻 n3 + 无时刻 n1 时，LX0609-02-01-01 消费有时刻 n3 返回 S01；
+    #    - 仅有无时刻 n1（at=null，纵有 record_time/submit_datetime/seen）时，LX0609-02-01-01 不得判 S01 或 S02；
+    #    - 结构化 sections.chief_complaint 超 20 字时，LX0609-01-01-02 实际消费结构化主诉检出 S02；
+    #    - 无时刻会诊正文不得令 LX0609-03-01-01 误认会诊已执行。
+    import asyncio
+    import types
+    from app.core.settings import get_settings
+    from app.services.running_qc import evaluate_running_case
+
+    dummy_llm = types.SimpleNamespace()
+    eval_mixed = asyncio.run(
+        evaluate_running_case(
+            loaded,
+            rule_ids=("LX0609-02-01-01", "LX0609-03-01-01"),
+            llm_client=dummy_llm,
+            settings=get_settings(),
+        )
+    )
+    by_rule_mixed = {r["rule_id"]: r["business_status_code"] for r in eval_mixed["results"]}
+    assert by_rule_mixed["LX0609-02-01-01"] == "S01"
+    assert by_rule_mixed["LX0609-03-01-01"] == "S04"  # 仅有无时刻会诊正文不得直接判已执行
+
+    # 仅留无时刻查房 n1（移除有时刻 n3）+ 构造超 20 字结构化主诉（缺少其余章节）验证实际消费
+    row_untimed_and_long_cc = deepcopy(row_multi)
+    row_untimed_and_long_cc["materials"] = [
+        m for m in row_untimed_and_long_cc["materials"] if m["key"] == "admission_record/A1b"
+    ]
+    long_cc = "反复胸闷气促伴双下肢水肿加重并夜间阵发性呼吸困难十余天入院检查"
+    row_untimed_and_long_cc["materials"][0]["data"]["sections"] = {"chief_complaint": long_cc}
+    row_untimed_and_long_cc["materials"][0]["data"]["record_content"] = f"主诉：{long_cc}"
+    snap_u = deepcopy(snap)
+    snap_u["rows"] = [row_untimed_and_long_cc]
+    case_u = load_running_case(snap_u, CaseRef("R3", "1", "V"), allow_verified=False)
+    eval_u = asyncio.run(
+        evaluate_running_case(
+            case_u,
+            rule_ids=("LX0609-02-01-01", "LX0609-01-01-02"),
+            llm_client=dummy_llm,
+            settings=get_settings(),
+        )
+    )
+    by_rule_u = {r["rule_id"]: r for r in eval_u["results"]}
+    assert by_rule_u["LX0609-02-01-01"]["business_status_code"] == "S04"  # 绝不用 record_time/submit_datetime/seen 伪造查房时刻
+    # LX0609-01-01-02 真实消费 data.sections.chief_complaint 触发 requirement_violated，
+    # 同时因 completeness=partial 被最终门控保守置为 S04（严禁由来源不完整直接判临床缺陷 S02）
+    r_0102 = by_rule_u["LX0609-01-01-02"]
+    assert r_0102["business_status_code"] == "S04"
+    assert r_0102["reason_code"] == "source_readiness_unproven"
+    assert (r_0102.get("data_gap_details") or {}).get("trigger_reason_code") == "requirement_violated"

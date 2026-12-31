@@ -12,16 +12,25 @@ FRONTPAGE_SOURCE_KEYS = frozenset({"mr", "mr_surgery", "mr_diagnosis", "mr_blood
 CLINICAL_MATERIAL_POLICY_VERSION = "primary-clinical-documents-v1"
 _HOSPITAL_TZ = ZoneInfo("Asia/Shanghai")
 _NON_EXECUTABLE_ROSTER_STATUSES = frozenset({"NEW", "POSSIBLE", "OUT", "LEAVING", "CONFLICT", "UNKNOWN", "OBSERVATION_ONLY"})
-_ADMISSION_RECORD_CONTENT_FIELDS = (
-    "record_content",
+ADMISSION_R3_SECTION_FIELDS = (
     "chief_complaint",
     "history_of_present_illness",
     "past_history",
-    "allergy_history",
     "personal_history",
+    "marital_delivery_history",
+    "menstrual_history",
     "family_history",
+    "allergy_history",
+    "drug_allergy_history",
+    "food_allergy_history",
+    "vaccination_history",
     "checkup",
+    "checkup_special",
     "assist_exam",
+)
+_ADMISSION_RECORD_CONTENT_FIELDS = (
+    "record_content",
+    *ADMISSION_R3_SECTION_FIELDS,
     "physical_exam",
     "admission_condition",
     "initial_diagnosis",
@@ -40,12 +49,14 @@ def _read_attr_or_key(obj: Any, field: str) -> Any:
 def is_valid_admission_record_content(record_or_data: Any) -> bool:
     """判定单条入院记录是否构成有效且非空的 A 类入院文书依据。
 
-    - 明确删除/撤销/作废/取消或非文本异常状态直接拒绝；
-    - 空白或纯空格正文且无任何非空临床病史/主诉/查体字段直接拒绝。
+    - 明确删除/撤销/作废/取消或非文本异常状态直接拒绝（同时核验 document_status / documentstatus / record_status）；
+    - Save / NULL 仅保留原始状态，不视为已审核或已签署；
+    - 支持 R3 结构化 data.sections（14 项任意非空临床章节即可构成非空临床内容，不因部分章节缺失拒绝整例）；
+    - 严禁以 data.diagnoses 构造入院依据；空白正文且无任何非空临床章节直接拒绝。
     """
     if record_or_data is None:
         return False
-    for status_field in ("document_status", "documentstatus"):
+    for status_field in ("document_status", "documentstatus", "record_status"):
         status_val = _read_attr_or_key(record_or_data, status_field)
         if status_val is not None:
             if not isinstance(status_val, str) or is_explicitly_invalid_document_status(status_val):
@@ -54,6 +65,12 @@ def is_valid_admission_record_content(record_or_data: Any) -> bool:
         val = _read_attr_or_key(record_or_data, field)
         if isinstance(val, str) and val.strip():
             return True
+    sections = _read_attr_or_key(record_or_data, "sections")
+    if isinstance(sections, Mapping):
+        for sec_key in ADMISSION_R3_SECTION_FIELDS:
+            sec_val = sections.get(sec_key)
+            if isinstance(sec_val, str) and sec_val.strip():
+                return True
     return False
 
 
@@ -119,7 +136,7 @@ def has_running_admission_basis(
     admit_utc = _parse_utc_instant(record.get("qc_admission_datetime"))
     if admit_utc is None:
         precision = str(record.get("admission_precision") or "").strip().lower()
-        if precision in {"", "second"}:
+        if precision in {"", "second", "microsecond"}:
             admit_utc = _parse_utc_instant(record.get("admission_at"))
 
     if cutoff_utc is not None:
