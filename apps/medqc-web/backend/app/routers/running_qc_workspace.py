@@ -66,6 +66,11 @@ from ..services.running_qc_batch_policy import (
     project_official_batch_summary,
     resolve_daily_batch_selection,
 )
+from ..services.running_qc_manual_scope import (
+    index_scheduled_scopes,
+    project_manual_feedback,
+    rule_feedback,
+)
 from ..services.running_qc_snapshot_reader import (
     RESTRICTED_EMPTY_VISIBILITY_NOTICE,
     SnapshotBatchMismatchError,
@@ -578,6 +583,7 @@ def _build_merged_records_dataset(
     actor: Mapping[str, Any],
     case_scope: DepartmentCaseScope | DoctorCaseScope | None,
     restricted_viewer: bool,
+    manual_scope_keys: Optional[set[tuple[str, str, str]]] = None,
 ) -> dict[str, Any]:
     """合并授权在院底册快照、每日运行账本与跨日追踪，输出一致的运行质控视图。"""
     tracking = _tracking_service(request)
@@ -1172,6 +1178,7 @@ def _build_merged_records_dataset(
             else:
                 r_label = f"手动复查最新未闭环 {r_open} 项"
             latest_valid_recheck = {
+                **rule_feedback(valid_snap, restricted=restricted_viewer),
                 "has_update": True,
                 "status": "completed",
                 "qc_date": effective_qc_date,
@@ -1302,6 +1309,9 @@ def _build_merged_records_dataset(
         "available_dates": available_dates,
         "available_official_dates": list(batch_selection.available_official_dates),
         "records": authorized_records,
+        "_manual_scope_index": (
+            index_scheduled_scopes(scheduled_runs, source_id, manual_scope_keys) if manual_scope_keys else {}
+        ),
     }
 
 
@@ -3407,6 +3417,9 @@ async def create_manual_running_qc_job(
         actor=actor,
         case_scope=case_scope,
         restricted_viewer=restricted_viewer,
+        manual_scope_keys={
+            (ref.institute_id.strip(), ref.patient_id.strip(), ref.visit_id.strip()) for ref in payload.record_refs
+        },
     )
     records_by_tri = {
         (r["institute_id"], r["patient_id"], r["visit_id"]): r
@@ -3889,13 +3902,14 @@ async def create_manual_running_qc_job(
                 idempotent_replay=True,
             )
             return success_response(
-                data=replay_payload,
+                data=project_manual_feedback(replay_payload, restricted=restricted_viewer),
                 message=_safe_str(replay_payload.get("message")),
                 trace_id=get_trace_id(request),
             )
 
     # A2 Phase 1（事务外执行）：严格禁止将 LLM / 规则执行包入数据库长事务；
     # 部分分组已落账后以同 request_id 重试时，跳过已落账分组避免重复执行与结果漂移。
+    scope_index = dataset["_manual_scope_index"]
     group_eval_outcomes: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for group_key, ref, rec, roster_status, pre_snap in prepared_cases:
         if group_key in pre_existing_runs_by_group:
@@ -3954,9 +3968,22 @@ async def create_manual_running_qc_job(
             is_trial = bool(case_obj.is_trial)
             case_cutoff = case_obj.cutoff.isoformat(timespec="seconds")
             case_qc_date = case_cutoff[:10]
+            key = (ref.institute_id, ref.patient_id, ref.visit_id)
+            original_ids = next((
+                ids for cutoff, ids in scope_index.get((key, is_trial), ())
+                if cutoff <= case_obj.cutoff
+            ), ())
+            if requested_rule_ids_explicit:
+                scope_source, case_rule_ids = "explicit", filtered_rule_ids
+            elif original_ids:
+                scope_source, case_rule_ids = "scheduled", _filter_running_rules_for_manual(original_ids)[0]
+                if not case_rule_ids:
+                    raise ValueError("running_qc_scheduled_scope_no_longer_executable")
+            else:
+                scope_source, case_rule_ids = "default", None
             eval_items = await _evaluate_single_running_case(
                 case_obj,
-                rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
+                rule_ids=case_rule_ids,
                 llm_client=llm_client,
                 settings=settings,
                 cache=cache,
@@ -3976,8 +4003,9 @@ async def create_manual_running_qc_job(
                     raise ValueError("running_qc_result_missing_rule_id")
                 merged_item["rule_id"] = rid_val
                 normalized_items.append(merged_item)
-            if requested_rule_ids_explicit and filtered_rule_ids and not normalized_items:
+            if not normalized_items:
                 raise ValueError("running_qc_empty_evaluation_result")
+            actual_ids = {item["rule_id"] for item in normalized_items}
 
             group_eval_outcomes.setdefault((ref.institute_id, case_qc_date), []).append(
                 {
@@ -3989,6 +4017,10 @@ async def create_manual_running_qc_job(
                     "case_qc_date": case_qc_date,
                     "case_cutoff": case_cutoff,
                     "normalized_items": normalized_items,
+                    "evaluated_rule_ids": sorted(actual_ids),
+                    "rule_scope_source": scope_source,
+                    "original_rule_count": len(original_ids) if original_ids else None,
+                    "uncovered_rule_count": len(set(original_ids) - actual_ids) if original_ids else None,
                 }
             )
         except HTTPException:
@@ -4143,9 +4175,7 @@ async def create_manual_running_qc_job(
                             track_res = tracking.record_case_evaluation(
                                 ctx,
                                 normalized_items,
-                                evaluated_rule_ids=(
-                                    filtered_rule_ids if requested_rule_ids_explicit else None
-                                ),
+                                evaluated_rule_ids=entry["evaluated_rule_ids"],
                                 session=ses,
                             )
                             # 071 补充问题快照仅记录本批次实际参评规则（携带当次证据）；
@@ -4196,11 +4226,6 @@ async def create_manual_running_qc_job(
                                 _safe_str(it.get("business_status_code")).upper()
                                 for it in normalized_items
                             )
-                            eval_rids = (
-                                list(filtered_rule_ids)
-                                if requested_rule_ids_explicit
-                                else sorted({_safe_str(it.get("rule_id")).upper() for it in normalized_items if _safe_str(it.get("rule_id"))})
-                            )
                             snap_entry = {
                                 **rec,
                                 "is_trial": is_trial,
@@ -4210,7 +4235,10 @@ async def create_manual_running_qc_job(
                                 "data_cutoff_time": case_cutoff,
                                 "qc_status": "completed",
                                 "qc_execution_status": "completed",
-                                "evaluated_rule_ids": eval_rids,
+                                "evaluated_rule_ids": entry["evaluated_rule_ids"],
+                                "rule_scope_source": entry["rule_scope_source"],
+                                "original_rule_count": entry["original_rule_count"],
+                                "uncovered_rule_count": entry["uncovered_rule_count"],
                                 "applicable_rule_count": len(normalized_items),
                                 "evaluated_rule_count": len(normalized_items),
                                 "compliant_rule_count": int(seven_counts.get("S01", 0)),
@@ -4294,6 +4322,7 @@ async def create_manual_running_qc_job(
                             inst_snaps.append(snap_entry)
                             group_executed_cases.append(
                                 {
+                                    **rule_feedback(snap_entry, restricted=False),
                                     "record_ref": ref.as_dict(),
                                     "roster_status": roster_status,
                                     "is_trial": is_trial,
@@ -4540,7 +4569,7 @@ async def create_manual_running_qc_job(
             idempotent_replay=is_full_replay,
         )
         return success_response(
-            data=final_payload,
+            data=project_manual_feedback(final_payload, restricted=restricted_viewer),
             message=_safe_str(final_payload.get("message")),
             trace_id=get_trace_id(request),
         )
@@ -4564,7 +4593,7 @@ async def create_manual_running_qc_job(
         idempotent_replay=False,
     )
     return success_response(
-        data={
+        data=project_manual_feedback({
             "request_id": norm_request_id,
             "run_id": final_run_id,
             "run_key": primary_run_key,
@@ -4589,7 +4618,7 @@ async def create_manual_running_qc_job(
             "blocked_cases": blocked_cases,
             "errors": [] if restricted_viewer else errors,
             "message": overall_message,
-        },
+        }, restricted=restricted_viewer),
         message=overall_message,
         trace_id=get_trace_id(request),
     )
