@@ -51,12 +51,16 @@ async def run():
     with s.session(cfg["target"], "target") as q:
         q.execute("select snapshot,sha256 from ward.clinical_roster_v1 order by cutoff")
         snaps = q.fetchall()
-    for snap, sha in snaps:
+    r2 = "--r2" in sys.argv[2:]
+    if r2:
+        assert len(snaps) == 5
+    for index, (snap, sha) in enumerate(snaps):
+        org = "FRACTION" if r2 and index >= 3 else "I"
         assert s.digest(snap) == sha
         frozen = []
         items = []
         for row in snap["rows"]:
-            if row["patient_id"] not in {"1", "2", "3", "4"}:
+            if row["native"][0] != org or row["patient_id"] not in {"1", "2", "3", "4"}:
                 continue
             ref = CaseRef(*row["native"])
             obj = load_trial_case(snap, ref)
@@ -65,14 +69,19 @@ async def run():
                 row["admission_basis"]["type"] == obj.admission_basis_type
                 and obj.time_eligible == row["time_eligible"]
             )
-            if row["patient_id"] == "3":
+            if org == "FRACTION":
+                assert row["status"] == "HIGH"
+                assert len(row["materials"]) == 2
+                assert all(m.get("seen_exact") for m in row["materials"])
+                assert obj.documents["daily_course_record"]
+            elif row["patient_id"] == "3":
                 for t in ("nursing_record", *s.v.CACHE):
                     src = obj.read(source_key=t, **ref.as_dict(), source_schema=None)
                     assert (
                         len(src.rows) == 1
                         and not src.material_scope["can_judge_clinical_absence"]
                     )
-            if row["patient_id"] == "4":
+            if org == "I" and row["patient_id"] == "4":
                 assert obj.documents["admission_record"] and not obj.time_eligible
             result = await evaluate_running_case(
                 obj, rule_ids=[rule], llm_client=client, settings=get_settings()
@@ -95,7 +104,7 @@ async def run():
                 sessionmaker(bind=engine),
                 run_key="trial-" + snap["batch_id"],
                 source_id=snap["source_id"],
-                institute_id="I",
+                institute_id=org,
                 qc_date=snap["as_of"][:10],
                 evaluation_cutoff=snap["as_of"],
                 frozen_cases=frozen,
@@ -106,14 +115,18 @@ async def run():
                 evaluated_rule_ids=[rule],
             )
             assert out["persisted"], out
-        print(snap["as_of"], len(frozen), out.get("task_status"), flush=True)
+        print(org, snap["as_of"], len(frozen), out.get("task_status"), flush=True)
     with engine.connect() as c:
         counts = [
             c.scalar(sa.select(sa.func.count()).select_from(t))
             for t in (runs, tracks, cases, issues)
         ]
         print("runs tracks cases issues", counts, "model", client.calls)
-        assert counts[0] == len(snaps) == 3 and counts[2] == 12 and client.calls == 0
+        assert (
+            counts[0] == len(snaps) == (5 if r2 else 3)
+            and counts[2] == (20 if r2 else 12)
+            and client.calls == 0
+        )
         assert not c.scalar(
             sa.select(sa.func.count())
             .select_from(cases)

@@ -72,6 +72,15 @@ def group(items):
     return result
 
 
+def observation_fields(raw):
+    # 业务 v1 仅读取整秒。向上取整作为可见上界，保留原值供逐值复核。
+    value = datetime.fromisoformat(raw)
+    if not value.microsecond:
+        return {"seen": raw}
+    ceiling = value + timedelta(microseconds=1_000_000 - value.microsecond)
+    return {"seen": ceiling.isoformat(), "seen_exact": raw}
+
+
 def export(cases, links, observed, cutoff, decide, cache):
     rows = []
     observation_only = []
@@ -86,7 +95,7 @@ def export(cases, links, observed, cutoff, decide, cache):
         for e in events:
             t = e["source"]
             if any(
-                datetime.fromisoformat(e[v]) > observed
+                datetime.fromisoformat(e[v]) > min(observed, cutoff)
                 for v in ("seen", "modified", "at")
                 if e.get(v)
             ):
@@ -101,7 +110,7 @@ def export(cases, links, observed, cutoff, decide, cache):
             key = t + "/" + e["key"]
             fractional = [
                 v
-                for v in ("at", "modified", "seen")
+                for v in ("at", "modified")
                 if e[v] and datetime.fromisoformat(e[v]).microsecond
             ]
             if not e["at"] or fractional:
@@ -126,7 +135,7 @@ def export(cases, links, observed, cutoff, decide, cache):
                             key=key,
                             data=e["projection"],
                             version=sha256_hex(canonical_json(e["projection"])),
-                            seen=e["seen"],
+                            **observation_fields(e["seen"]),
                             at=e["at"],
                             modified_at=e["modified"],
                         )
@@ -143,7 +152,7 @@ def export(cases, links, observed, cutoff, decide, cache):
                     kind=t,
                     key=key,
                     native=list(native),
-                    seen=e["seen"],
+                    **observation_fields(e["seen"]),
                     at=e["at"],
                     modified_at=e["modified"],
                     state="active",

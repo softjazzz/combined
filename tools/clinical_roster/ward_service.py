@@ -214,11 +214,56 @@ def preflight(cfg):
     )
 
 
+def document_tables(q, tables):
+    # 会诊的机构+完整文书号有现场主键证据。其余仅接受目录实际证明的相同主键。
+    q.execute(
+        """
+        SELECT r.relname FROM pg_catalog.pg_constraint c
+        JOIN pg_catalog.pg_class r ON r.oid=c.conrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=ANY(c.conkey)
+        WHERE n.nspname='public' AND c.contype='p' AND r.relname=ANY(%s)
+        GROUP BY r.relname
+        HAVING array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C") =
+               ARRAY['document_id','institute_id']
+    """,
+        ([t for t in tables if t != REG and v.TABLES[t][0] in v.DOC],),
+    )
+    return {"consultation_record", *(name for (name,) in q)}
+
+
+def clinical_pins(q, tables, prior, records, pins):
+    # current_item 永不物理删除。升级先核对历史键，再登记首次观测，不能由排序裁决多归属。
+    tables.update(t for t, origin in pins if t not in v.CACHE)
+    owners = defaultdict(set)
+    identities = {}
+    for t, k in prior.keys() | records.keys():
+        if t in tables:
+            origin = "clinical:" + digest([t, k[0], k[3]])
+            identities[t, k] = origin
+            if (t, k) in prior:
+                owners[t, origin].add(k)
+    historical = set(owners)
+    for (t, k), origin in identities.items():
+        if (t, origin) not in historical:
+            owners[t, origin].add(k)
+    new = []
+    for tag, keys in owners.items():
+        if tag not in pins:
+            # 空数组是多归属封锁标记；不能随源行消失而自动解除。
+            pins[tag] = next(iter(keys)) if len(keys) == 1 else ()
+            new.append((*tag, list(pins[tag])))
+    if new:
+        execute_values(q, "INSERT INTO ward.origins(t,origin,k) VALUES %s", new)
+    return identities
+
+
 def capture(cfg, now, previous, known):
     result = defaultdict(list)
     mapping = links(cfg)
     with session(cfg["clinical"], "clinical") as c, session(cfg["cache"], "cache") as r:
         tables = validate(cfg)
+        documents = document_tables(c, tables)
         anchors = tables & {
             REG,
             "admission_record",
@@ -281,7 +326,7 @@ def capture(cfg, now, previous, known):
                 result[t, host + (doc,)].append(
                     (mapping[host], str(origin), data, None)
                 )
-    return result, mapping, scope
+    return result, mapping, scope, documents
 
 
 def convert(t, k, n, data, old, now):
@@ -368,7 +413,7 @@ def seal(q, now):
     )
     q.execute(
         """INSERT INTO ward.frozen(batch_id,cutoff,observed_at,snapshot,sha256) SELECT DISTINCT ON (cutoff) batch,cutoff,observed,snapshot,sha256
-        FROM ward.frames WHERE confirmed<=cutoff AND cutoff<=%s ORDER BY cutoff,observed DESC ON CONFLICT DO NOTHING""",
+        FROM ward.frames WHERE snapshot->>'guard_revision'='2' AND confirmed<=cutoff AND cutoff<=%s ORDER BY cutoff,observed DESC ON CONFLICT DO NOTHING""",
         (now,),
     )
     q.execute("DELETE FROM ward.frames WHERE cutoff<=%s", (now,))
@@ -394,9 +439,10 @@ def cycle(cfg):
         for (t, _), (_, _, fp, _, reason) in prior.items():
             if fp.startswith("clinical:") and reason not in retry:
                 known[t].append(fp[9:])
-        records, mapping, scope = capture(cfg, now, previous, known)
+        records, mapping, scope, documents = capture(cfg, now, previous, known)
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
+        sources = clinical_pins(q, documents, prior, records, pins)
         updates = []
         changes = []
         items = []
@@ -412,6 +458,10 @@ def cycle(cfg):
                 reason = "source_missing"
             if len(found) > 1:
                 reason = "duplicate_source_key"
+            if (t, k) in sources:
+                src = sources[t, k]
+                if pins[t, src] != k:
+                    reason = "source_owner_drift"
             if t in v.CACHE:
                 for _, origin, _, _ in found:
                     if (t, origin) not in pins:
@@ -509,6 +559,7 @@ def cycle(cfg):
                 v.CACHE,
             )
             snap.update(
+                guard_revision=2,
                 source_id="clinical_inpatient_v1",
                 batch_id=batch,
                 official_eligible=False,
