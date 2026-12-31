@@ -89,6 +89,14 @@ from ..services.running_qc_tracking import (
     normalize_run_key,
     summarize_tracks_counts,
 )
+from ..services.running_qc_inpatient_adapter import (
+    InpatientRosterAdapter,
+    InpatientRosterAdapterError,
+    get_active_inpatient_roster_adapter,
+    get_effective_running_roster_reader,
+    is_inpatient_roster_adapter_enabled,
+    resolve_running_qc_source_id,
+)
 from ..services.ward_assistant.access import (
     resolve_request_clinical_source_id,
     resolve_ward_assistant_actor,
@@ -296,6 +304,16 @@ def _case_allowed_for_actor(
     return False
 
 
+def _resolve_running_source_id(
+    request: Request,
+    explicit_source_id: Optional[str] = None,
+) -> str:
+    """运行质控统一数据源解析：启用独立在院适配器时强制与出院 CDM 解耦隔离，保留兼容测试钩子。"""
+    if get_active_inpatient_roster_adapter(request) is not None:
+        return resolve_running_qc_source_id(request, explicit_source_id)
+    return resolve_request_clinical_source_id(request, explicit_source_id)
+
+
 def _read_roster_snapshot(
     request: Request,
     source_id: str,
@@ -304,8 +322,19 @@ def _read_roster_snapshot(
     *,
     raise_on_error: bool = False,
 ) -> Optional[Mapping[str, Any]]:
-    reader = getattr(request.app.state, "running_roster_reader", None)
+    reader = get_effective_running_roster_reader(request)
+    is_inpatient_adapter = bool(
+        isinstance(reader, InpatientRosterAdapter)
+        or getattr(reader, "is_inpatient_roster_adapter", False)
+    )
+    inpatient_mode = is_inpatient_adapter or is_inpatient_roster_adapter_enabled()
     if reader is None:
+        if inpatient_mode and raise_on_error:
+            raise InpatientRosterAdapterError(
+                "inpatient_roster_reader_unregistered",
+                "独立在院数据源只读适配器尚未就绪，未回退出院库",
+                status_code=503,
+            )
         return None
     try:
         sig = inspect.signature(reader)
@@ -333,11 +362,83 @@ def _read_roster_snapshot(
             return reader(source_id, None, **extra_kw) if extra_kw else reader(source_id, None)
         except TypeError:
             return reader(source_id)
+    except InpatientRosterAdapterError:
+        logger.warning("独立在院数据源读取不可用 source_id=%s", source_id)
+        if raise_on_error:
+            raise
+        return None
     except Exception:
         logger.warning("running_roster_reader 读取失败 source_id=%s", source_id, exc_info=True)
         if raise_on_error:
             raise
         return None
+
+
+def _read_roster_snapshot_with_status(
+    request: Request,
+    source_id: str,
+    ref: Optional[CaseRef] = None,
+    evaluation_cutoff: Optional[str] = None,
+    *,
+    raise_on_error: bool = False,
+) -> tuple[Optional[Mapping[str, Any]], dict[str, Any]]:
+    reader = get_effective_running_roster_reader(request)
+    is_inpatient_adapter = bool(
+        isinstance(reader, InpatientRosterAdapter)
+        or getattr(reader, "is_inpatient_roster_adapter", False)
+    )
+    inpatient_mode = is_inpatient_adapter or is_inpatient_roster_adapter_enabled()
+    status_meta: dict[str, Any] = {
+        "inpatient_adapter_mode": inpatient_mode,
+        "inpatient_source_status": "unconfigured" if reader is None else "available",
+        "source_unavailable": False,
+        "source_error_code": None,
+        "source_error_message": None,
+        "inpatient_batch_id": None,
+        "inpatient_observed_at": None,
+        "inpatient_sha256": None,
+    }
+    try:
+        snap = _read_roster_snapshot(
+            request,
+            source_id,
+            ref,
+            evaluation_cutoff,
+            raise_on_error=True,
+        )
+    except InpatientRosterAdapterError as exc:
+        status_meta["inpatient_source_status"] = (
+            "no_frozen_snapshot"
+            if exc.code == "inpatient_roster_no_frozen_snapshot"
+            else "unavailable"
+        )
+        status_meta["source_unavailable"] = True
+        status_meta["source_error_code"] = exc.code
+        status_meta["source_error_message"] = exc.user_message
+        if raise_on_error:
+            raise
+        return None, status_meta
+    except Exception:
+        if inpatient_mode:
+            status_meta["inpatient_source_status"] = "unavailable"
+            status_meta["source_unavailable"] = True
+            status_meta["source_error_code"] = "inpatient_roster_read_failed"
+            status_meta["source_error_message"] = "独立在院数据源读取失败，未回退出院库"
+        if raise_on_error:
+            raise
+        return None, status_meta
+
+    if isinstance(snap, Mapping):
+        status_meta["inpatient_source_status"] = "available"
+        status_meta["inpatient_batch_id"] = _safe_str(snap.get("batch_id")) or None
+        status_meta["inpatient_observed_at"] = _safe_str(snap.get("observed_at")) or None
+        status_meta["inpatient_sha256"] = _safe_str(snap.get("sha256")) or None
+    elif inpatient_mode:
+        status_meta["inpatient_source_status"] = "unavailable"
+        status_meta["source_unavailable"] = True
+        status_meta["source_error_code"] = "inpatient_roster_empty_response"
+        status_meta["source_error_message"] = "独立在院数据源未返回有效封存快照，未回退出院库"
+    return snap, status_meta
 
 
 def _parse_datetime(raw: Any) -> Optional[datetime]:
@@ -662,11 +763,33 @@ def _build_merged_records_dataset(
     manual_runs_for_date = list(batch_selection.all_manual_runs_for_date)
 
     is_restricted_scope = isinstance(case_scope, (DepartmentCaseScope, DoctorCaseScope))
+    inpatient_adapter_active = (
+        get_active_inpatient_roster_adapter(request) is not None
+        or is_inpatient_roster_adapter_enabled()
+    )
+    roster_query_cutoff: Optional[str] = None
+    if inpatient_adapter_active:
+        target_roster_day = (
+            qc_date
+            or batch_selection.qc_date
+            or datetime.now(_SHANGHAI).date().isoformat()
+        )
+        roster_query_cutoff = f"{target_roster_day}T00:00:00+08:00"
+
     if not qc_date and is_restricted_scope:
         try:
-            roster_snapshot = _read_roster_snapshot(
-                request, source_id, None, raise_on_error=True
+            roster_snapshot, roster_status_meta = _read_roster_snapshot_with_status(
+                request,
+                source_id,
+                None,
+                roster_query_cutoff,
+                raise_on_error=True,
             )
+        except InpatientRosterAdapterError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail="权威在院底册读取失败，已拒绝受限实时访问",
+            ) from exc
         except Exception:
             raise HTTPException(
                 status_code=503,
@@ -678,7 +801,12 @@ def _build_merged_records_dataset(
                 detail="权威在院底册不可用，已拒绝受限实时访问",
             )
     else:
-        roster_snapshot = _read_roster_snapshot(request, source_id, None)
+        roster_snapshot, roster_status_meta = _read_roster_snapshot_with_status(
+            request,
+            source_id,
+            None,
+            roster_query_cutoff,
+        )
     snapshot_as_of = _safe_str((roster_snapshot or {}).get("as_of"))
     snapshot_date = snapshot_as_of[:10] if len(snapshot_as_of) >= 10 else ""
     fallback_manual_run = manual_runs_for_date[0] if (not has_official_daily_batch and manual_runs_for_date) else None
@@ -900,9 +1028,14 @@ def _build_merged_records_dataset(
                 records_by_key[key]["department_confidence"] = "unknown"
                 records_by_key[key]["attending_doctor"] = ""
 
-    # 3. 仅在未指定具体历史/目标日期且既无运行快照又无在线底册时，才允许兜底查询当前 CDM 在院病历；
-    # 显式指定无对应冻结批次的 qc_date 时，严禁回退当前 CDM 或任意其他日期的历史追踪。
-    if not records_by_key and not qc_date and not is_historical_date_query:
+    # 3. 启用独立在院适配器时，严禁静默回退出院 CDM（_load_cdm_inpatients）；
+    # 仅在未启用独立在院适配器的兼容模式、且未指定具体历史/目标日期且既无运行快照又无在线底册时才兜底。
+    if (
+        not inpatient_adapter_active
+        and not records_by_key
+        and not qc_date
+        and not is_historical_date_query
+    ):
         for item in _load_cdm_inpatients(source_id, institute_id=inst_filter):
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if all(key):
@@ -1309,6 +1442,13 @@ def _build_merged_records_dataset(
         "available_dates": available_dates,
         "available_official_dates": list(batch_selection.available_official_dates),
         "records": authorized_records,
+        "source_id": source_id,
+        "source_unavailable": bool(roster_status_meta.get("source_unavailable")),
+        "inpatient_source_status": roster_status_meta.get("inpatient_source_status"),
+        "source_error_code": roster_status_meta.get("source_error_code"),
+        "source_error_message": roster_status_meta.get("source_error_message"),
+        "inpatient_batch_id": roster_status_meta.get("inpatient_batch_id"),
+        "inpatient_observed_at": roster_status_meta.get("inpatient_observed_at"),
         "_manual_scope_index": (
             index_scheduled_scopes(scheduled_runs, source_id, manual_scope_keys) if manual_scope_keys else {}
         ),
@@ -1324,7 +1464,7 @@ async def get_running_qc_overview(
     doctor: Optional[str] = Query(default=None, max_length=128),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
@@ -1408,11 +1548,24 @@ async def get_running_qc_overview(
         bed_msg = "部分在院病历床号尚未具备可靠同步来源，已按空值展示，不展示猜测床号。"
         if bed_msg not in warnings:
             warnings.append(bed_msg)
+    source_unavailable = bool(dataset.get("source_unavailable"))
+    source_error_message = (
+        "独立在院数据源暂不可用，当前未回退出院库，运行质控指标暂不可用。"
+        if (source_unavailable and restricted_viewer)
+        else dataset.get("source_error_message")
+    )
+    if source_unavailable:
+        unavail_msg = _safe_str(
+            source_error_message,
+            default="独立在院数据源暂不可用，当前未回退出院库，运行质控指标暂不可用。",
+        )
+        if unavail_msg not in warnings:
+            warnings.insert(0, unavail_msg)
     if restricted_viewer:
         warnings = [
             w
             for w in warnings
-            if ("试评" in w or "床号" in w or "未执行" in w or "定时重试失败" in w)
+            if ("试评" in w or "床号" in w or "未执行" in w or "定时重试失败" in w or "数据源" in w or "在院底册" in w)
         ]
 
     roles = set(actor["roles"])
@@ -1522,6 +1675,9 @@ async def get_running_qc_overview(
     if has_official_daily_batch and selected_run is not None:
         overview_task_status = _safe_str(selected_run.get("task_status"), default="completed")
         overview_trigger_mode = _safe_str(selected_run.get("trigger_mode"), default="scheduled")
+    elif source_unavailable:
+        overview_task_status = "source_unavailable"
+        overview_trigger_mode = "scheduled"
     elif dataset.get("manual_runs_for_date"):
         overview_task_status = "not_run"
         overview_trigger_mode = "manual_only"
@@ -1533,6 +1689,13 @@ async def get_running_qc_overview(
 
     data = {
         "qc_date": dataset["qc_date"],
+        "source_id": resolved_source,
+        "source_unavailable": source_unavailable,
+        "inpatient_source_status": dataset.get("inpatient_source_status"),
+        "source_error_code": None if restricted_viewer else dataset.get("source_error_code"),
+        "source_error_message": source_error_message,
+        "inpatient_batch_id": dataset.get("inpatient_batch_id"),
+        "inpatient_observed_at": dataset.get("inpatient_observed_at"),
         "latest_qc_time": latest_qc_time,
         "evaluation_cutoff": dataset["evaluation_cutoff"],
         "task_status": overview_task_status,
@@ -1605,7 +1768,7 @@ async def list_running_qc_records(
     page_size: int = Query(default=20, ge=1, le=200),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
@@ -1737,6 +1900,17 @@ async def list_running_qc_records(
             "total": total,
             "page": page,
             "page_size": page_size,
+            "source_id": resolved_source,
+            "source_unavailable": bool(dataset.get("source_unavailable")),
+            "inpatient_source_status": dataset.get("inpatient_source_status"),
+            "source_error_code": None if restricted_viewer else dataset.get("source_error_code"),
+            "source_error_message": (
+                "独立在院数据源暂不可用，当前未回退出院库。"
+                if (dataset.get("source_unavailable") and restricted_viewer)
+                else dataset.get("source_error_message")
+            ),
+            "inpatient_batch_id": dataset.get("inpatient_batch_id"),
+            "inpatient_observed_at": dataset.get("inpatient_observed_at"),
             "qc_date": dataset["qc_date"],
             "latest_qc_date": latest_available_date,
             "is_historical_view": is_historical_list_view,
@@ -1771,7 +1945,7 @@ async def get_running_qc_record_tracking(
     qc_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
@@ -2568,7 +2742,7 @@ async def get_running_qc_record_snapshot_result(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """按指定质控日读取运行病历当日冻结快照结果与原文快照可用性；绝不静默返回其他日期或最新结果。"""
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
@@ -3077,7 +3251,7 @@ async def get_running_qc_record_snapshot_documents(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """按指定质控日读取当日冻结保存的历史病历原文快照（A4 / T12 / T19 / T20，绝不回退 current）。"""
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )
@@ -3388,7 +3562,11 @@ async def create_manual_running_qc_job(
     payload: ManualRunningQCRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, payload.source_id)
+    resolved_source = _resolve_running_source_id(request, payload.source_id)
+    inpatient_adapter_active = (
+        get_active_inpatient_roster_adapter(request) is not None
+        or is_inpatient_roster_adapter_enabled()
+    )
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=True
     )
@@ -3451,7 +3629,14 @@ async def create_manual_running_qc_job(
     run_uuid = str(uuid4())
     norm_request_id = _safe_str(payload.request_id) or None
     now_shanghai = datetime.now(_SHANGHAI).replace(microsecond=0)
-    default_cutoff = payload.evaluation_cutoff or now_shanghai.isoformat()
+    if inpatient_adapter_active and not payload.evaluation_cutoff:
+        default_cutoff = (
+            _safe_str(dataset.get("evaluation_cutoff"))
+            or f"{now_shanghai.date().isoformat()}T00:00:00+08:00"
+        )
+    else:
+        default_cutoff = payload.evaluation_cutoff or now_shanghai.isoformat()
+    effective_query_cutoff = payload.evaluation_cutoff or (default_cutoff if inpatient_adapter_active else None)
     qc_date = default_cutoff[:10]
 
     blocked_cases: list[dict[str, Any]] = []
@@ -3475,9 +3660,24 @@ async def create_manual_running_qc_job(
         rec = records_by_tri.get(tri)
         if rec is None:
             # 尝试直接按底册读取单份，仍必须通过角色/机构/医生范围核验
-            single_snap = await run_in_threadpool(
-                _read_roster_snapshot, request, resolved_source, ref, payload.evaluation_cutoff
-            )
+            try:
+                single_snap = await run_in_threadpool(
+                    _read_roster_snapshot,
+                    request,
+                    resolved_source,
+                    ref,
+                    effective_query_cutoff,
+                    raise_on_error=inpatient_adapter_active,
+                )
+            except InpatientRosterAdapterError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=(
+                        "独立在院数据源暂不可用，请稍后重试"
+                        if restricted_viewer
+                        else exc.user_message
+                    ),
+                ) from exc
             matched_row = None
             if isinstance(single_snap, Mapping):
                 for row in single_snap.get("rows") or []:
@@ -3501,13 +3701,24 @@ async def create_manual_running_qc_job(
 
         roster_status = _safe_str(rec.get("roster_status"), default="HIGH").upper()
         # 评价与写入前整批预检：校验单例快照来源、显式截面及最终实时归属权限（防转科后原科室越权执行）
-        pre_snap = await run_in_threadpool(
-            _read_roster_snapshot,
-            request,
-            resolved_source,
-            ref,
-            payload.evaluation_cutoff,
-        )
+        try:
+            pre_snap = await run_in_threadpool(
+                _read_roster_snapshot,
+                request,
+                resolved_source,
+                ref,
+                effective_query_cutoff,
+                raise_on_error=inpatient_adapter_active,
+            )
+        except InpatientRosterAdapterError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=(
+                    "独立在院数据源暂不可用，请稍后重试"
+                    if restricted_viewer
+                    else exc.user_message
+                ),
+            ) from exc
         effective_rec = rec
         effective_roster_status = roster_status
         snapshot_cutoff = default_cutoff

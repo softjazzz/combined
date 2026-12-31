@@ -1673,6 +1673,21 @@ async def _run_batch_attempt(
             if isinstance(filters.get("daily_schedule"), Mapping)
             else None
         )
+        from .running_qc_worker_adapter import (
+            execute_inpatient_roster_running_shard,
+            is_inpatient_roster_job_filters,
+        )
+
+        if job_scope.strip().lower() == "running" and is_inpatient_roster_job_filters(filters):
+            await execute_inpatient_roster_running_shard(
+                job_id=job_id,
+                current_job=current,
+                workspace=workspace,
+                qc_service=qc_service,
+                attempt_kwargs=attempt_kwargs,
+                rule_ids=rule_ids,
+            )
+            return
         scheduled_running_as_of: Optional[str] = None
         if (
             job_scope.strip().lower() == "running"

@@ -29,6 +29,12 @@ from ..services.running_qc_analytics import (
 )
 from ..services.running_qc_analytics_export import render_running_qc_analytics_workbook
 from ..services.running_qc_analytics_store import RunningQCAnalyticsSnapshotStore
+from ..services.running_qc_inpatient_adapter import (
+    InpatientRosterAdapterError,
+    get_active_inpatient_roster_adapter,
+    is_inpatient_roster_adapter_enabled,
+    resolve_running_qc_source_id,
+)
 from ..services.ward_assistant.access import resolve_request_clinical_source_id
 from .running_qc_workspace import (
     _case_allowed_for_actor,
@@ -40,6 +46,15 @@ from .running_qc_workspace import (
 
 
 router = APIRouter(prefix="/api/v1/qc/running", tags=["running-qc-analytics"])
+
+
+def _resolve_running_source_id(
+    request: Request,
+    explicit_source_id: Optional[str] = None,
+) -> str:
+    if get_active_inpatient_roster_adapter(request) is not None:
+        return resolve_running_qc_source_id(request, explicit_source_id)
+    return resolve_request_clinical_source_id(request, explicit_source_id)
 
 
 def _analytics_service(request: Request) -> RunningQCAnalyticsService:
@@ -114,7 +129,7 @@ async def get_running_qc_analytics_dashboard(
     rule_id: Optional[str] = Query(default=None, max_length=64),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     resolved_cohort = _validate_cohort_mode(cohort_mode)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
@@ -140,6 +155,45 @@ async def get_running_qc_analytics_dashboard(
         doctor=eff_doctor,
         rule_id=rule_id,
     )
+    inpatient_adapter = get_active_inpatient_roster_adapter(request)
+    if inpatient_adapter is not None or is_inpatient_roster_adapter_enabled():
+        target_day = qc_date or (
+            (data.get("scope") or {}).get("anchor_date")
+            if isinstance(data.get("scope"), Mapping)
+            else None
+        )
+        target_cutoff = f"{target_day}T00:00:00+08:00" if target_day else None
+        source_unavailable = False
+        source_status = "available"
+        source_error_msg: Optional[str] = None
+        if inpatient_adapter is None:
+            source_unavailable = True
+            source_status = "unavailable"
+            source_error_msg = "独立在院数据源只读适配器尚未就绪，未回退出院库。"
+        else:
+            try:
+                await run_in_threadpool(inpatient_adapter.probe_availability, target_cutoff)
+            except InpatientRosterAdapterError as exc:
+                source_unavailable = True
+                source_status = (
+                    "no_frozen_snapshot"
+                    if exc.code == "inpatient_roster_no_frozen_snapshot"
+                    else "unavailable"
+                )
+                source_error_msg = (
+                    "独立在院数据源暂不可用，当前未回退出院库。"
+                    if restricted_viewer
+                    else exc.user_message
+                )
+        if isinstance(data.get("scope"), dict):
+            data["scope"]["source_unavailable"] = source_unavailable
+            data["scope"]["inpatient_source_status"] = source_status
+            data["scope"]["source_error_message"] = source_error_msg
+        if source_unavailable:
+            warnings_list = list(data.get("data_warnings") or [])
+            if source_error_msg and source_error_msg not in warnings_list:
+                warnings_list.insert(0, source_error_msg)
+            data["data_warnings"] = warnings_list
     return success_response(
         data=data,
         message="获取运行病历质控每日统计分析成功",
@@ -167,7 +221,7 @@ async def get_running_qc_analytics_drilldown(
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     resolved_cohort = _validate_cohort_mode(cohort_mode)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
@@ -221,7 +275,7 @@ async def export_running_qc_analytics_excel(
     rule_id: Optional[str] = Query(default=None, max_length=64),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     resolved_cohort = _validate_cohort_mode(cohort_mode)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
@@ -311,7 +365,7 @@ async def list_running_qc_tasks(
     limit: int = Query(default=100, ge=1, le=200),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    resolved_source = resolve_request_clinical_source_id(request, source_id)
+    resolved_source = _resolve_running_source_id(request, source_id)
     actor, case_scope, restricted_viewer = _resolve_actor_and_scope(
         request, current_user, require_manual_write=False
     )

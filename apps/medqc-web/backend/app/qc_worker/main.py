@@ -43,6 +43,11 @@ async def run_worker() -> None:
     assert_schema_ready()
 
     workspace = create_workspace()
+    from app.services.running_qc_inpatient_adapter import (
+        close_inpatient_roster_adapter,
+        configure_inpatient_roster_adapter_from_env,
+    )
+    configure_inpatient_roster_adapter_from_env()
     qc_service_provider = create_qc_service_provider()
     recovery = WorkerRecovery(repository=repository, workspace=workspace)
     recovery_task = asyncio.create_task(recovery.run(), name="qc-worker-recovery")
@@ -112,6 +117,7 @@ async def run_worker() -> None:
                     logger.warning("QC Worker 关闭失效连接时发生错误")
             await asyncio.sleep(5.0)
     finally:
+        close_inpatient_roster_adapter()
         status_task.cancel()
         await asyncio.gather(status_task, return_exceptions=True)
         recovery_task.cancel()

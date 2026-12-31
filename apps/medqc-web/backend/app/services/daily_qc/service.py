@@ -148,9 +148,23 @@ def _options(store, *, institute_id, scope, scoped_institute_id=None):
     from ..qc_rule_sets import list_sichuan_rule_sets
 
     from ...database.clinical_connection import configured
+    from ..running_qc_inpatient_adapter import (
+        InpatientRosterAdapterError,
+        get_active_inpatient_roster_adapter,
+    )
 
     effective_query_institute = institute_id or scoped_institute_id
-    if configured():
+    inpatient_adapter = get_active_inpatient_roster_adapter() if str(scope or "").strip().lower() == "running" else None
+    if inpatient_adapter is not None:
+        try:
+            inpatient_opts = inpatient_adapter.list_institutes_and_departments(
+                institute_id=effective_query_institute
+            )
+        except InpatientRosterAdapterError as exc:
+            raise HTTPException(exc.status_code, exc.user_message) from exc
+        institutes = inpatient_opts["institutes"]
+        filters = {"departments": inpatient_opts["departments"]}
+    elif configured():
         from ..clinical_case_catalog import schedule_options
 
         clinical_options = schedule_options(scope=scope, institute_id=effective_query_institute)
@@ -280,9 +294,35 @@ class BatchAdmission:
             ).scalar_one_or_none()
         return status or "missing"
 
-    def verify_running_source_availability(self, definition: dict) -> dict:
-        """执行运行质控批量调度前校验临床来源/同步覆盖可用性；不可用时抛 503 延迟恢复。"""
+    def verify_running_source_availability(
+        self,
+        definition: dict,
+        *,
+        running_as_of: str | None = None,
+    ) -> dict:
+        """执行运行质控批量调度前校验独立在院数据源可用性；不可用时抛 503 延迟恢复，禁止回退出院库。"""
         from ...database import clinical_connection
+        from ..running_qc_inpatient_adapter import (
+            InpatientRosterAdapterError,
+            get_active_inpatient_roster_adapter,
+            is_inpatient_roster_adapter_enabled,
+        )
+
+        adapter = get_active_inpatient_roster_adapter()
+        if adapter is not None or is_inpatient_roster_adapter_enabled():
+            if adapter is None:
+                raise HTTPException(
+                    503,
+                    "独立在院数据源只读适配器尚未就绪，已拒绝回退出院库，待恢复后重试",
+                )
+            try:
+                probe = adapter.probe_availability(running_as_of)
+            except InpatientRosterAdapterError as exc:
+                raise HTTPException(exc.status_code, exc.user_message) from exc
+            return {
+                **probe,
+                "inpatient_adapter": True,
+            }
 
         selection = clinical_connection.current_selection()
         if isinstance(selection, dict) and selection.get("id"):
@@ -345,9 +385,16 @@ class BatchAdmission:
             raise HTTPException(403, "计划机构超出管理员授权范围")
         is_running_scope = str(definition.get("scope") or "").strip().lower() == "running"
         local_day = date.fromisoformat(run["local_date"])
+        running_as_of = (
+            evaluation_cutoff_datetime(local_day, definition).isoformat(timespec="seconds")
+            if is_running_scope
+            else None
+        )
         source_check = None
         if is_running_scope:
-            source_check = self.verify_running_source_availability(definition)
+            source_check = self.verify_running_source_availability(
+                definition, running_as_of=running_as_of
+            )
         start, end = effective_date_window(local_day, definition)
         explicit_rule_ids = [
             str(r).strip() for r in (definition.get("rule_ids") or []) if str(r).strip()
@@ -366,11 +413,6 @@ class BatchAdmission:
                 effective_rule_ids = _filter_running_rule_ids(
                     list(rule_set.rule_ids) if rule_set else []
                 )
-        running_as_of = (
-            evaluation_cutoff_datetime(local_day, definition).isoformat(timespec="seconds")
-            if is_running_scope
-            else None
-        )
         payload = SichuanWorkspaceBatchJobCreateRequest(
             rule_set_key=definition["rule_set_key"],
             rule_ids=effective_rule_ids if (effective_rule_ids or explicit_rule_ids) else None,
@@ -414,6 +456,16 @@ class BatchAdmission:
                     **(
                         {"source_id": source_check["source_id"]}
                         if isinstance(source_check, dict) and source_check.get("source_id")
+                        else {}
+                    ),
+                    **(
+                        {
+                            "inpatient_source_mode": "inpatient_roster_v1",
+                            "inpatient_roster_batch_id": source_check.get("batch_id"),
+                            "inpatient_roster_sha256": source_check.get("sha256"),
+                            "inpatient_roster_observed_at": source_check.get("observed_at"),
+                        }
+                        if isinstance(source_check, dict) and source_check.get("inpatient_adapter")
                         else {}
                     ),
                 }

@@ -165,6 +165,13 @@ export interface RunningLatestRecheckStatus extends RunningRecheckCaseScope {
 
 export interface RunningQcOverview {
   qc_date: string | null
+  source_id?: string | null
+  source_unavailable?: boolean
+  inpatient_source_status?: string | null
+  source_error_code?: string | null
+  source_error_message?: string | null
+  inpatient_batch_id?: string | null
+  inpatient_observed_at?: string | null
   latest_qc_time: string | null
   evaluation_cutoff: string | null
   task_status: string

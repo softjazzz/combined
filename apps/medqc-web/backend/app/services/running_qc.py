@@ -191,13 +191,35 @@ _EXCLUDED_ORDER_STATUSES = frozenset(
 )
 
 
-def _instant(raw: str) -> datetime:
+def _instant_cutoff(raw: str) -> datetime:
+    """校验医院本地（+08:00）整秒级截断/核验时刻（如午夜 00:00:00+08:00）。"""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("expected local second precision")
     value = datetime.fromisoformat(raw)
     if (
         value.utcoffset() != timedelta(hours=8)
         or value.isoformat(timespec="seconds") != raw
     ):
         raise ValueError("expected local second precision")
+    return value.astimezone(HOSPITAL_TIMEZONE)
+
+
+def _instant(raw: str) -> datetime:
+    """校验医院本地（+08:00）时间戳，兼容 PostgreSQL 整秒与微秒精度且保留完整微秒不做截断。"""
+    if not isinstance(raw, str) or not raw or ("T" not in raw and " " not in raw):
+        raise ValueError("expected local timestamp")
+    value = datetime.fromisoformat(raw)
+    if value.utcoffset() != timedelta(hours=8):
+        raise ValueError("expected local +08:00 timezone")
+    expected = (
+        value.isoformat(timespec="microseconds")
+        if value.microsecond
+        else value.isoformat(timespec="seconds")
+    )
+    if raw != expected:
+        # 允许 1~5 位小数秒的合法 ISO-8601 写法，但必须带完整 +08:00 且无日期缺省
+        if not (raw.endswith("+08:00") and "." in raw and value.microsecond >= 0):
+            raise ValueError("expected local second or microsecond precision")
     return value.astimezone(HOSPITAL_TIMEZONE)
 
 
@@ -941,7 +963,7 @@ def load_running_case(
 
     if snapshot.get("contract") != "clinical_roster_v1" or not all(ref):
         raise ValueError("invalid roster contract")
-    cutoff = _instant(snapshot["as_of"])
+    cutoff = _instant_cutoff(snapshot["as_of"])
     source_id = str(snapshot.get("source_id") or "default").strip() or "default"
     rows = snapshot["rows"]
     matches = [r for r in rows if all(r.get(k) == v for k, v in ref.as_dict().items())]
@@ -953,10 +975,18 @@ def load_running_case(
         raise ValueError("ambiguous native binding")
     status = str(row.get("status") or "").strip().upper()
     verified_flag = row.get("verified_inpatient")
-    if status not in STATUSES or _instant(row["checked_at"]) != cutoff:
+    top_trial_only = snapshot.get("trial_only") is True
+    top_official_eligible = snapshot.get("official_eligible")
+    row_official_eligible = row.get("official_eligible")
+    non_official_enforced = bool(
+        top_trial_only
+        or top_official_eligible is False
+        or row_official_eligible is False
+    )
+    if status not in STATUSES or _instant_cutoff(row["checked_at"]) != cutoff:
         raise ValueError("invalid roster status")
     if status == "VERIFIED":
-        if not allow_verified or verified_flag is not True:
+        if not allow_verified or verified_flag is not True or non_official_enforced:
             raise ValueError("invalid roster status")
         is_trial = False
         verified_inpatient = True
@@ -979,7 +1009,7 @@ def load_running_case(
         )
     admission = (
         _instant(row["admission_at"])
-        if row.get("admission_precision") == "second"
+        if row.get("admission_precision") in {"second", "microsecond"} and row.get("admission_at")
         else None
     )
     if admission and admission > cutoff:
@@ -992,9 +1022,11 @@ def load_running_case(
     cutoff_local = hospital_business_time(cutoff)
     for material in row["materials"]:
         modified_raw = material.get("modified_at") or material.get("updated_at")
+        seen_exact_raw = material.get("seen_exact")
         if (
             _native(material["native"]) != native
             or _instant(material["seen"]) > cutoff
+            or (seen_exact_raw and _instant(seen_exact_raw) > cutoff)
             or _instant(material["at"]) > cutoff
             or (modified_raw and _instant(modified_raw) > cutoff)
             or material["state"] != "active"
@@ -1126,8 +1158,26 @@ def load_running_case(
             if isinstance(raw_sources, Sequence) and not isinstance(raw_sources, (str, bytes))
             else set()
         )
+        raw_time_sources = raw_basis.get("time_source")
+        has_time_source_field = isinstance(raw_time_sources, Sequence) and not isinstance(
+            raw_time_sources, (str, bytes)
+        )
+        declared_time_sources = (
+            {str(s or "").strip().lower() for s in raw_time_sources}
+            if has_time_source_field
+            else set()
+        )
+        # sources 与 time_source 分开核验：A 仅含文书时即便自带时间也不是登记；
+        # 仅 B 依据时（无有效入院文书），若显式声明 time_source 则必须包含 inpat_registration。
+        reg_time_supported = (
+            "inpat_registration" in declared_time_sources
+            if (has_time_source_field and not has_valid_a)
+            else True
+        )
         has_registration_source = bool(
-            "inpat_registration" in declared_sources and time_eligible
+            "inpat_registration" in declared_sources
+            and time_eligible
+            and reg_time_supported
         )
         has_valid_b = has_registration_source
     else:
@@ -1157,7 +1207,8 @@ def load_running_case(
     )
     admission_gate_reason = "" if has_admission_basis else "missing_admission_basis"
 
-    coverage = row["coverage"]["clinical"]
+    coverage_map = row["coverage"]
+    coverage = coverage_map["clinical"]
     declared_complete_sources = frozenset(coverage.get("complete_sources", ()))
     through_dt = _instant(coverage["through"]) if coverage.get("through") else None
     coverage_is_complete_through_cutoff = bool(
@@ -1165,6 +1216,21 @@ def load_running_case(
         and through_dt is not None
         and through_dt == cutoff
     )
+    # clinical 与 cache 来源覆盖分开核验：cache 为 partial 时严禁把缺失检查/检验报告直接视为临床缺陷
+    cache_coverage = coverage_map.get("cache") if isinstance(coverage_map, Mapping) else None
+    cache_complete_sources: frozenset[str] = frozenset()
+    cache_through_dt: datetime | None = None
+    if isinstance(cache_coverage, Mapping):
+        cache_declared = frozenset(cache_coverage.get("complete_sources", ()))
+        cache_through_dt = _instant(cache_coverage["through"]) if cache_coverage.get("through") else None
+        if (
+            cache_coverage.get("completeness") == "complete"
+            and cache_through_dt is not None
+            and cache_through_dt == cutoff
+        ):
+            cache_complete_sources = frozenset(
+                s for s in cache_declared if s in RUNNING_CACHE_SOURCES
+            )
     # 兼容既有 clinical_roster_v1 校验：核心 8 源完整且无未识别线索时 core_complete=True
     complete = bool(
         coverage_is_complete_through_cutoff
@@ -1176,14 +1242,24 @@ def load_running_case(
     )
     if unrecognized_clinical_material:
         complete = False
-    verified_complete_sources = (
-        declared_complete_sources
+    verified_clinical_complete = (
+        frozenset(
+            s
+            for s in declared_complete_sources
+            if (
+                s not in RUNNING_CACHE_SOURCES
+                or not isinstance(cache_coverage, Mapping)
+            )
+        )
         if coverage_is_complete_through_cutoff and not unrecognized_clinical_material
         else frozenset()
     )
-    coverage_through_map = {
-        src: through_dt for src in declared_complete_sources
+    verified_complete_sources = verified_clinical_complete | cache_complete_sources
+    coverage_through_map: dict[str, datetime | None] = {
+        src: through_dt for src in verified_clinical_complete
     }
+    for src in cache_complete_sources:
+        coverage_through_map[src] = cache_through_dt
     return TrialCase(
         ref=ref,
         status=status,

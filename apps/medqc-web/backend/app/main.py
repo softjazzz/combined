@@ -428,6 +428,10 @@ def create_app() -> FastAPI:
         from .database.repository import validate_data_source
         validate_data_source()
 
+        # 独立在院数据源（medqc_inpatient_cdm）正式只读适配器注册（按配置显式启用，配置非法时启动即失败）
+        from .services.running_qc_inpatient_adapter import register_inpatient_roster_adapter
+        register_inpatient_roster_adapter(app)
+
         if startup_mode == "acceptance":
             from .database.connection import DB_SCHEMA_MODE, engine
 
@@ -511,9 +515,11 @@ def create_app() -> FastAPI:
         finally:
             from .services.daily_qc.runner import stop as stop_daily_qc
             from .services.mdt_material.runner import stop as stop_mdt_worker
+            from .services.running_qc_inpatient_adapter import close_inpatient_roster_adapter
 
             await stop_mdt_worker(app)
             await stop_daily_qc(app)
+            close_inpatient_roster_adapter(app)
             close_shared_http_resources()
 
     return app
