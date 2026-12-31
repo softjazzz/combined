@@ -1,0 +1,47 @@
+{
+  "enabled": false,
+  "schedule": false,
+  "interval_seconds": 180,
+  "followup_days": 14,
+  "clinical_tables": [
+    "admission_record",
+    "anesthesia_record",
+    "consultation_record",
+    "daily_course_record",
+    "discharge_record",
+    "first_course_record",
+    "inpat_drug_order",
+    "inpat_nondrug_order",
+    "nursing_record",
+    "senior_course_record",
+    "surgery_record",
+    "transfer_in_record"
+  ],
+  "diagnosis_tables": ["admission_record_diagnosis", "admission_record_tcm_diagnosis"],
+  "verified_pairs": [],
+  "registration_time_verified": false,
+  "target": {
+    "service": "ward_target",
+    "database": "medqc_inpatient_cdm",
+    "ip": "127.0.0.1",
+    "port": 5432,
+    "oid": 0,
+    "user": "REPLACE_ME"
+  },
+  "clinical": {
+    "service": "ward_clinical",
+    "database": "clinical_data",
+    "ip": "127.0.0.1",
+    "port": 5432,
+    "oid": 0,
+    "user": "REPLACE_ME"
+  },
+  "cache": {
+    "service": "ward_cache",
+    "database": "medqc_sync_ingest",
+    "ip": "127.0.0.1",
+    "port": 5432,
+    "oid": 0,
+    "user": "REPLACE_ME"
+  }
+}
