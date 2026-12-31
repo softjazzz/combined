@@ -14,10 +14,12 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import partial
 from typing import Any, Iterable, Mapping, Sequence
 
 from .case_identity import CaseRef
 from .discharge_time import HOSPITAL_TIMEZONE, hospital_business_time
+from .luxian_0609.basic_timeliness_facts import resolve_document_completion_time_scheme_b
 from .luxian_0609.clinical_material_policy import (
     ADMISSION_R3_SECTION_FIELDS,
     is_valid_admission_record_content,
@@ -69,8 +71,9 @@ CONTENT = {
     "LX0609-01-02-02": ("first_course_record", "first_course_record_diagnosis"),
     "LX0609-12-01-01": ("admission_record", "first_course_record"),
 }
+_FIRST_COURSE_TIMER = "LX0609-01-02-01"
 TIMERS = {
-    "LX0609-01-02-01": (8, "first_course_record"),
+    _FIRST_COURSE_TIMER: (8, "first_course_record"),
     "LX0609-01-01-01": (24, "admission_record"),
     "LX0609-02-01-01": (48, "senior_course_record"),
     "LX0609-02-01-02": (72, "senior_course_record"),
@@ -377,6 +380,12 @@ def _strip_content_only_non_event_times(row: Mapping[str, Any]) -> dict[str, Any
         for k, v in row.items()
         if k not in _CONTENT_ONLY_NON_EVENT_TIME_FIELDS
     }
+
+
+def _has_first_course_submission(row: Mapping[str, Any]) -> bool:
+    """仅证明首程完成时点，不能据此推算记录时间或其他临床事件。"""
+    resolution = resolve_document_completion_time_scheme_b(row, prefer_submit_time=True)
+    return resolution.time_basis == "submit" and not resolution.issue
 
 
 def _parse_instant_relaxed(raw: Any) -> datetime:
@@ -759,6 +768,7 @@ class TrialCase:
         *,
         strip_future_stops: bool = False,
         exclude_untimed_content_only: bool = False,
+        allow_first_submission: bool = False,
     ) -> list[dict[str, Any]]:
         cutoff_local = hospital_business_time(self.cutoff)
         raw_rows = self.documents.get(source_key, [])
@@ -767,7 +777,12 @@ class TrialCase:
             if not isinstance(row, Mapping):
                 continue
             if exclude_untimed_content_only and row.get("_event_time_missing") is True:
-                continue
+                if not (
+                    allow_first_submission
+                    and source_key == "first_course_record"
+                    and _has_first_course_submission(row)
+                ):
+                    continue
             item = _filter_row_by_cutoff(
                 row,
                 cutoff_local=cutoff_local,
@@ -785,8 +800,9 @@ class TrialCase:
         patient_id: str,
         visit_id: str,
         source_schema: str | None,
+        allow_first_submission: bool = False,
     ) -> SnapshotSourceRows:
-        """时限规则专用读取器：排除 at=null 的无事件时间 content_only 文书，并保留缺时排除覆盖降级。"""
+        """排除缺事件时钟材料，首程完成时限可单独核实提交证据，仍保留覆盖降级。"""
         return self.read(
             source_key=source_key,
             institute_id=institute_id,
@@ -794,6 +810,7 @@ class TrialCase:
             visit_id=visit_id,
             source_schema=source_schema,
             exclude_untimed_content_only=True,
+            allow_first_submission=allow_first_submission,
         )
 
     def read(
@@ -805,6 +822,7 @@ class TrialCase:
         visit_id: str,
         source_schema: str | None,
         exclude_untimed_content_only: bool = False,
+        allow_first_submission: bool = False,
     ) -> SnapshotSourceRows:
         if (
             institute_id,
@@ -988,6 +1006,7 @@ class TrialCase:
                 source_key,
                 strip_future_stops=strip_stops,
                 exclude_untimed_content_only=exclude_untimed_content_only,
+                allow_first_submission=allow_first_submission,
             )
             source_complete = self.is_source_complete(source_key)
             if exclude_untimed_content_only and self.has_missing_event_time_exclusion(source_key):
@@ -1327,6 +1346,7 @@ def load_running_case(
 
     # 消费同步 V5/V6/R3 无时刻或亚秒内容试评材料 content_only_materials：
     # - admission_record 仅用于内容试评与结构化章节/诊断核验，严禁推算入院时钟；
+    # - first_course_record 缺记录时间仅允许 8h 规则核验独立的首次有效提交；
     # - senior_course_record / consultation_record 在 at 为空时清除全部非事件时间字段，仅进入内容试评，绝不进入时限评价。
     raw_content_only = row.get("content_only_materials") or ()
     if isinstance(raw_content_only, Sequence) and not isinstance(raw_content_only, (str, bytes)):
@@ -1384,8 +1404,21 @@ def load_running_case(
             else:
                 merged_c_row = {**c_data, **ref.as_dict()}
             event_time_missing = c_at_raw is None or not str(c_at_raw).strip()
-            if event_time_missing:
+            c_source = str(cmat.get("source") or "clinical").strip().lower()
+            if event_time_missing or c_kind == "first_course_record":
                 merged_c_row = _strip_content_only_non_event_times(merged_c_row)
+                if (
+                    c_kind == "first_course_record"
+                    and c_source == "clinical"
+                    and c_seen_raw
+                    and event_time_missing
+                    and not (c_data.get("record_time") or c_data.get("record_datetime"))
+                    and _has_first_course_submission(c_data)
+                ):
+                    # 仅保留已通过修订、别名一致性与截面核验的提交证据，绝不补写记录时间。
+                    for field_name in ("submit_time", "submit_datetime"):
+                        if c_data.get(field_name) is not None:
+                            merged_c_row[field_name] = c_data[field_name]
             merged_c_row["_content_only_material"] = True
             merged_c_row["_event_time_missing"] = event_time_missing
             merged_c_row["_material_key"] = c_key[1]
@@ -1393,7 +1426,6 @@ def load_running_case(
             documents.setdefault(c_kind, []).append(merged_c_row)
             content_only_sources.add(c_kind)
             content_only_documents.setdefault(c_kind, []).append(merged_c_row)
-            c_source = str(cmat.get("source") or "clinical").strip().lower()
             material_revisions.setdefault(c_kind, []).append(
                 {
                     "source": c_source,
@@ -1607,12 +1639,13 @@ def compute_running_maturity_signature(
         due_local = admission_local + timedelta(hours=hours) if admission_local else None
         matured = bool(due_local is not None and cutoff_local >= due_local)
         target_rows = case._filtered_rows_for_source(
-            target_source, exclude_untimed_content_only=True
+            target_source, exclude_untimed_content_only=True,
+            allow_first_submission=normalized_rule == _FIRST_COURSE_TIMER,
         )
         return build_maturity_signature(
             {
                 "rule_id": normalized_rule,
-                "kind": "admission_timer",
+                "kind": "first_submission_v1" if normalized_rule == _FIRST_COURSE_TIMER else "admission_timer",
                 "admission": admission_local.isoformat() if admission_local else None,
                 "due": due_local.isoformat() if due_local else None,
                 "matured": matured,
@@ -2084,6 +2117,13 @@ async def evaluate_running_case(
                 if (spec := get_running_qc_rule_adaptation(rid)) is not None and spec.is_timeliness
             )
             content_ids = tuple(rid for rid in uncached_tuple if rid not in set(timeliness_ids))
+            if _FIRST_COURSE_TIMER in timeliness_ids and case.content_only_documents.get("first_course_record"):
+                # 仅首程 8h 可使用独立提交证据，其他规则继续排除缺事件时钟的材料。
+                execution_batches.append((
+                    (_FIRST_COURSE_TIMER,),
+                    partial(case.read_for_timeliness, allow_first_submission=True),
+                ))
+                timeliness_ids = tuple(rid for rid in timeliness_ids if rid != _FIRST_COURSE_TIMER)
             if timeliness_ids:
                 execution_batches.append((timeliness_ids, case.read_for_timeliness))
             if content_ids:
