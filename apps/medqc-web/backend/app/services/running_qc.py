@@ -46,6 +46,7 @@ from .luxian_0609.source_evidence_reader import (
 )
 from .luxian_0609.source_registry import allowed_source_keys
 from .luxian_0609_rule_master import load_luxian_0609_rule_master
+from .running_qc_admission_contract import admission_diagnosis_key, admission_document_id
 from .running_qc_cache import (
     RunningQcCacheKey,
     RunningQcCacheStore,
@@ -278,9 +279,10 @@ def _validate_material_status(kind: str, data: Mapping[str, Any]) -> None:
 def _normalize_r3_admission_material(
     data: Mapping[str, Any],
     ref: CaseRef,
-    cutoff_local: datetime,
+    cutoff: datetime,
     *,
     mat_key: str,
+    guard_revision: int | None,
 ) -> tuple[dict[str, Any], str, list[tuple[str, dict[str, Any], tuple[str, str, str]]]]:
     """按 R3 合同逐文书规范化入院记录（完整 document_id、结构化 sections 与独立 diagnoses）。
 
@@ -289,15 +291,10 @@ def _normalize_r3_admission_material(
     - Save / NULL 保留原始状态且 review_verified=False，绝不视为已审核；
     - data.diagnoses 独立返回并按 (document_id, source_table, diagnosis_id) 去重，绝不拼入正文，也不构造入院依据。
     """
+    cutoff_local = hospital_business_time(cutoff)
     merged = {**data, **ref.as_dict()}
-    doc_id_raw = merged.get("document_id")
-    doc_id = ""
-    if doc_id_raw is not None:
-        if isinstance(doc_id_raw, bool) or not isinstance(doc_id_raw, str) or not doc_id_raw.strip():
-            raise ValueError("invalid admission document_id")
-        doc_id = doc_id_raw.strip()
-        if mat_key.startswith("admission_record/") and mat_key[len("admission_record/"):] != doc_id:
-            raise ValueError("document identity mismatch")
+    doc_id = admission_document_id(data, mat_key, guard_revision)
+    if doc_id:
         merged["document_id"] = doc_id
 
     origin = merged.get("content_origin")
@@ -342,30 +339,17 @@ def _normalize_r3_admission_material(
         for dx in raw_diagnoses:
             if not isinstance(dx, Mapping):
                 raise ValueError("invalid admission diagnoses")
-            src_table = str(dx.get("source_table") or "").strip()
-            dx_id_raw = dx.get("diagnosis_id")
-            if (
-                not src_table
-                or dx_id_raw is None
-                or isinstance(dx_id_raw, bool)
-                or not str(dx_id_raw).strip()
-            ):
-                raise ValueError("invalid admission diagnoses")
-            dx_id = str(dx_id_raw).strip()
+            src_table, dx_id = admission_diagnosis_key(dx, doc_id, cutoff)
             if (src_table, dx_id) in seen_in_doc:
                 raise ValueError("duplicate admission diagnosis")
             seen_in_doc.add((src_table, dx_id))
             if any(k in dx and dx[k] is not None and str(dx[k]).strip() != v for k, v in ref.as_dict().items()):
                 raise ValueError("document identity mismatch")
-            if doc_id and dx.get("document_id") is not None and str(dx.get("document_id")).strip() != doc_id:
-                raise ValueError("document identity mismatch")
             dx_del = dx.get("is_deleted")
             if dx_del is True or str(dx_del or "").strip().lower() in {"1", "true", "yes"}:
                 raise ValueError("invalid document status")
             _validate_material_status(src_table, dx)
-            if _value_after_cutoff(dx.get("last_modified_time"), cutoff_local) or _value_after_cutoff(
-                dx.get("observed_at"), cutoff_local
-            ):
+            if _value_after_cutoff(dx.get("last_modified_time"), cutoff_local):
                 raise ValueError("invalid frozen material")
             dx_copy = {
                 k: v
@@ -373,19 +357,14 @@ def _normalize_r3_admission_material(
                 if k != "is_deleted" and v is not None
             }
             sanitized_dx_list.append(dx_copy)
-            target_source = (
-                "admission_record_tcm_diagnosis"
-                if src_table == "admission_record_tcm_diagnosis"
-                else "admission_record_diagnosis"
-            )
             dx_row = {
                 **dx_copy,
                 **ref.as_dict(),
                 "source_table": src_table,
                 "diagnosis_id": dx_id,
-                **({"document_id": doc_id} if doc_id else {}),
+                "document_id": doc_id,
             }
-            projected_diagnoses.append((target_source, dx_row, (doc_id, src_table, dx_id)))
+            projected_diagnoses.append((src_table, dx_row, (doc_id, src_table, dx_id)))
         merged["diagnoses"] = sanitized_dx_list
 
     return merged, doc_id, projected_diagnoses
@@ -1290,8 +1269,9 @@ def load_running_case(
             merged_row, doc_id, projected_diagnoses = _normalize_r3_admission_material(
                 data,
                 ref,
-                cutoff_local,
+                cutoff,
                 mat_key=str(material["key"]),
+                guard_revision=guard_revision,
             )
             if doc_id:
                 if doc_id in seen_admission_doc_ids:
@@ -1393,8 +1373,9 @@ def load_running_case(
                 merged_c_row, c_doc_id, c_projected_diagnoses = _normalize_r3_admission_material(
                     c_data,
                     ref,
-                    cutoff_local,
+                    cutoff,
                     mat_key=c_key[1],
+                    guard_revision=guard_revision,
                 )
                 if c_doc_id:
                     if c_doc_id in seen_admission_doc_ids:

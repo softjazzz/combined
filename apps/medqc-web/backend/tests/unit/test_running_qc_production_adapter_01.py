@@ -815,6 +815,64 @@ def test_codex_pr295_microsecond_precision_future_1us_cross_patient_and_dsh_mate
         load_running_case(snap_c, CaseRef("WHOLE", "12", "V"))
 
 
+@pytest.mark.parametrize("content_only", [False, True])
+@pytest.mark.parametrize(
+    "fault, error",
+    [
+        ("missing_parent", "invalid_document_id"),
+        ("wrong_key", "document_id_mismatch"),
+        ("unknown_source", "invalid_diagnoses"),
+        ("missing_observation", "missing_timestamp"),
+        ("naive_observation", "naive_timestamp"),
+        ("future_observation", "future_material"),
+    ],
+)
+def test_r3_diagnosis_proof_required_at_both_entry_points(content_only, fault, error):
+    row = _make_contract_row(basis_type="A", content_only=content_only)
+    material = row["content_only_materials" if content_only else "materials"][0]
+    data = material["data"]
+    bid, cutoff, observed, _, snap = _make_contract_snapshot(rows=[row])
+    snap["guard_revision"] = 3
+    dx = {
+        "source_table": "admission_record_diagnosis",
+        "diagnosis_id": "dx1",
+        "diagnosis_name": "合成诊断",
+        "observed_at": cutoff.isoformat(),
+    }
+    data["diagnoses"] = [dx]
+    ref = CaseRef(*row["native"])
+    cfg = InpatientRosterAdapterConfig(enabled=True, expected_database=DEFAULT_INPATIENT_DATABASE)
+
+    def read_frozen():
+        material["version"] = sha256_hex(canonical_json(data))
+        digest = sha256_hex(canonical_json(snap))
+        eng = _FakeEngine(frozen_by_cutoff={cutoff: (bid, cutoff, observed, digest, snap)})
+        return InpatientRosterAdapter(cfg, engine=eng).read_frozen_snapshot(cutoff)
+
+    # 子项独立观察到午夜整点仍可用，不能借父文书的 seen 证明可见性。
+    control = load_running_case(read_frozen(), ref)
+    assert control.documents["admission_record_diagnosis"][0]["document_id"] == data["document_id"]
+    if fault == "missing_parent":
+        del data["document_id"]
+        dx["document_id"] = "another-document"
+    elif fault == "wrong_key":
+        material["key"] = "unrelated/ADM-V001"
+    elif fault == "unknown_source":
+        dx["source_table"] = "unrelated_table"
+    elif fault == "missing_observation":
+        del dx["observed_at"]
+    elif fault == "naive_observation":
+        dx["observed_at"] = observed.replace(tzinfo=None).isoformat()
+    elif fault == "future_observation":
+        dx["observed_at"] = (cutoff + timedelta(microseconds=1)).isoformat()
+
+    with pytest.raises(InpatientRosterIntegrityError) as exc:
+        read_frozen()
+    assert exc.value.code == f"inpatient_roster_{error}"
+    with pytest.raises(ValueError):
+        load_running_case(snap, ref)
+
+
 def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation():
     """R3 永久回归：结构化入院章节/独立诊断、Save/NULL 原始态、部分缺项、多文书隔离与无时刻查房/会诊分流。"""
     from copy import deepcopy
@@ -898,6 +956,7 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
                     },
                     "diagnoses": [
                         {
+                            "observed_at": observed,
                             "source_table": "admission_record_diagnosis",
                             "diagnosis_id": "b",
                             "diagnosis_type": "初步诊断",
@@ -907,6 +966,7 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
                             "last_modified_time": "2031-02-01T12:00:00+08:00",
                         },
                         {
+                            "observed_at": observed,
                             "source_table": "admission_record_diagnosis",
                             "diagnosis_id": "a",
                             "diagnosis_type": "初步诊断",
@@ -915,6 +975,7 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
                             "last_modified_time": "2031-02-01T12:00:00+08:00",
                         },
                         {
+                            "observed_at": observed,
                             "source_table": "admission_record_tcm_diagnosis",
                             "diagnosis_id": "a",
                             "diagnosis_type": "中医诊断",
@@ -947,6 +1008,7 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
                     "sections": {"chief_complaint": "第二份部分缺项"},
                     "diagnoses": [
                         {
+                            "observed_at": observed,
                             "source_table": "admission_record_diagnosis",
                             "diagnosis_id": "a",
                             "diagnosis_type": "初步诊断",
@@ -1050,6 +1112,7 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
                     "sections": {},
                     "diagnoses": [
                         {
+                            "observed_at": observed,
                             "source_table": "admission_record_diagnosis",
                             "diagnosis_id": "dx1",
                             "diagnosis_type": "初步诊断",

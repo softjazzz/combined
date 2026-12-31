@@ -30,6 +30,11 @@ from sqlalchemy.engine import Engine, URL, make_url
 
 from .case_identity import CaseRef
 from .luxian_0609.clinical_material_policy import ADMISSION_R3_SECTION_FIELDS
+from .running_qc_admission_contract import (
+    AdmissionEvidenceError,
+    admission_diagnosis_key,
+    admission_document_id,
+)
 from .validation_material_source import is_explicitly_invalid_document_status
 
 logger = logging.getLogger(__name__)
@@ -570,20 +575,11 @@ def _verify_and_sanitize_frozen_snapshot(
                                     f"封存快照材料包含明确无效状态（{st_col}），已拒绝消费",
                                 )
                     if mat_kind == "admission_record":
-                        doc_id_raw = mat_data.get("document_id")
-                        doc_id_str = ""
-                        if doc_id_raw is not None:
-                            if isinstance(doc_id_raw, bool) or not isinstance(doc_id_raw, str) or not doc_id_raw.strip():
-                                raise InpatientRosterIntegrityError(
-                                    "inpatient_roster_invalid_document_id",
-                                    "入院记录缺少合法完整 document_id",
-                                )
-                            doc_id_str = doc_id_raw.strip()
-                            if mat_key.startswith("admission_record/") and mat_key[len("admission_record/"):] != doc_id_str:
-                                raise InpatientRosterIntegrityError(
-                                    "inpatient_roster_document_id_mismatch",
-                                    "入院记录 key 与完整 document_id 不一致，已拒绝消费",
-                                )
+                        try:
+                            doc_id_str = admission_document_id(mat_data, mat_key, snapshot_obj.get("guard_revision"))
+                        except AdmissionEvidenceError as exc:
+                            raise InpatientRosterIntegrityError(exc.code, exc.user_message) from exc
+                        if doc_id_str:
                             if doc_id_str in seen_admission_doc_ids:
                                 raise InpatientRosterIntegrityError(
                                     "inpatient_roster_duplicate_document_id",
@@ -635,19 +631,10 @@ def _verify_and_sanitize_frozen_snapshot(
                                         "inpatient_roster_invalid_diagnoses",
                                         "入院记录 diagnoses 子项非对象结构",
                                     )
-                                dx_table = str(dx.get("source_table") or "").strip()
-                                dx_id_raw = dx.get("diagnosis_id")
-                                if (
-                                    not dx_table
-                                    or dx_id_raw is None
-                                    or isinstance(dx_id_raw, bool)
-                                    or not str(dx_id_raw).strip()
-                                ):
-                                    raise InpatientRosterIntegrityError(
-                                        "inpatient_roster_invalid_diagnoses",
-                                        "入院诊断子项缺少 source_table 或 diagnosis_id",
-                                    )
-                                dx_key = (dx_table, str(dx_id_raw).strip())
+                                try:
+                                    dx_key = admission_diagnosis_key(dx, doc_id_str, row_cutoff)
+                                except AdmissionEvidenceError as exc:
+                                    raise InpatientRosterIntegrityError(exc.code, exc.user_message) from exc
                                 if dx_key in seen_dx_in_doc:
                                     raise InpatientRosterIntegrityError(
                                         "inpatient_roster_duplicate_diagnosis",
@@ -661,12 +648,6 @@ def _verify_and_sanitize_frozen_snapshot(
                                                 "inpatient_roster_cross_patient_material",
                                                 "入院诊断子项身份字段与所属病例三键不一致，已拒绝消费",
                                             )
-                                if doc_id_str and dx.get("document_id") is not None:
-                                    if str(dx.get("document_id")).strip() != doc_id_str:
-                                        raise InpatientRosterIntegrityError(
-                                            "inpatient_roster_cross_document_diagnosis",
-                                            "入院诊断子项 document_id 与所属入院文书不一致，已拒绝消费",
-                                        )
                                 dx_del = dx.get("is_deleted")
                                 if dx_del is True or str(dx_del or "").strip().lower() in {"1", "true", "yes"}:
                                     raise InpatientRosterIntegrityError(
@@ -681,14 +662,13 @@ def _verify_and_sanitize_frozen_snapshot(
                                                 "inpatient_roster_invalid_document_status",
                                                 "入院诊断子项包含无效状态，已拒绝消费",
                                             )
-                                for dx_ts_col in ("last_modified_time", "observed_at"):
-                                    dx_ts = dx.get(dx_ts_col)
-                                    if dx_ts is not None and str(dx_ts).strip():
-                                        if _parse_aware_shanghai(dx_ts, field_name=f"diagnosis.{dx_ts_col}") > row_cutoff:
-                                            raise InpatientRosterIntegrityError(
-                                                "inpatient_roster_future_material",
-                                                f"入院诊断子项包含晚于午夜截止的未来时间（{dx_ts_col}），已拒绝消费",
-                                            )
+                                modified = dx.get("last_modified_time")
+                                if modified is not None and str(modified).strip():
+                                    if _parse_aware_shanghai(modified, field_name="diagnosis.last_modified_time") > row_cutoff:
+                                        raise InpatientRosterIntegrityError(
+                                            "inpatient_roster_future_material",
+                                            "入院诊断修订时间晚于午夜截止",
+                                        )
                 for ts_col in ("seen", "seen_exact", "at", "modified_at", "updated_at"):
                     ts_val = mat.get(ts_col)
                     if ts_val is not None and str(ts_val).strip():
