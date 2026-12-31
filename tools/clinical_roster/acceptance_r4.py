@@ -234,6 +234,11 @@ def acceptance(folder):
             q.execute(
                 "grant select on all tables in schema public to ward295_clinical_ro"
             )
+        if len(sys.argv) > 4 and sys.argv[4] == "first":
+            from acceptance_first import check_first
+
+            return check_first(cfg, db, D)
+
         from acceptance_reader import check_readers
 
         check_readers(cfg, db, services)

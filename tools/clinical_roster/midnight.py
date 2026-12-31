@@ -127,11 +127,12 @@ def export(cases, links, observed, cutoff, decide, cache):
                 )
                 if e["kind"] in {"admit", "discharge"}:
                     usable.append(e)
-                if e["kind"] == "admit" or (
-                    not e["at"] and e["kind"] in {"round", "consult", "first"}
+                if e["kind"] in {"admit", "first"} or (
+                    not e["at"] and e["kind"] in {"round", "consult"}
                 ):
                     content.append(
                         dict(
+                            **({"source": "clinical"} if e["kind"] == "first" else {}),
                             native=list(native),
                             kind=t,
                             key=key,
