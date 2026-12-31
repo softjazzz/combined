@@ -1,8 +1,8 @@
 """独立在院同步。只读 Clinical 与既有 Cache Raw，唯一写目标为专库。"""
 
 import argparse
-from collections import defaultdict
-from contextlib import closing, contextmanager
+from collections import Counter, defaultdict
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 import json
 import logging
@@ -117,6 +117,10 @@ def triple(xs):
 
 
 def links(cfg):
+    if not isinstance(cfg.get("cache_enabled", True), bool):
+        raise ValueError("cache_enabled")
+    if cfg.get("cache_enabled") is False:
+        return {}
     pairs = [
         (triple(x["host"]), triple(x["native"])) for x in cfg.get("verified_pairs", [])
     ]
@@ -207,20 +211,26 @@ def validate(cfg):
     return tables
 
 
+def cache_session(cfg):
+    # 只有显式关闭或没有候选才不建连接；不能以校验失败替代关闭。
+    return session(cfg["cache"], "cache") if links(cfg) else nullcontext()
+
+
 def preflight(cfg):
     tables = validate(cfg)
     with (
         session(cfg["clinical"], "clinical") as c,
-        session(cfg["cache"], "cache") as r,
+        cache_session(cfg) as r,
         session(cfg["target"], "target") as q,
     ):
         document_tables(c, tables)
         for t in sorted(tables):
             list(rows(c, t, set(), []))
         adm.read(c, cfg.get("diagnosis_tables", []), set(), columns)
-        r.execute(
-            "SELECT interface_name,source_key_hash,payload FROM cache_raw.source_record LIMIT 0"
-        )
+        if r is not None:
+            r.execute(
+                "SELECT interface_name,source_key_hash,payload FROM cache_raw.source_record LIMIT 0"
+            )
         q.execute(
             "SELECT to_regclass('ward.cycles'),to_regnamespace('ward'),to_regnamespace('cdm')"
         )
@@ -285,9 +295,10 @@ def clinical_pins(q, tables, prior, records, pins):
 
 def capture(cfg, now, previous, known):
     result = defaultdict(list)
+    rejected = Counter()
     mapping, proofs = guard.verify(cfg, links(cfg), session, now)
     evidence = {}
-    with session(cfg["clinical"], "clinical") as c, session(cfg["cache"], "cache") as r:
+    with session(cfg["clinical"], "clinical") as c, cache_session(cfg) as r:
         tables = validate(cfg)
         documents = document_tables(c, tables)
         anchors = tables & {
@@ -336,27 +347,44 @@ def capture(cfg, now, previous, known):
             )
             for interface, origin, data in r:
                 t = interface[4:]
+                contract = v.SPECS[interface]
+                # 缺键时不能构造材料身份。只记合同字段名和计数，不输出源值。
+                invalid = next(
+                    (
+                        col
+                        for col in contract.key_fields
+                        if not isinstance(data.get(col), str) or not data[col].strip()
+                    ),
+                    None,
+                )
+                if invalid or not origin:
+                    rejected[interface + ":" + (invalid or "source_key_hash")] += 1
+                    continue
                 host = triple([data[k] for k in v.ID])
                 pk = v.layout(t)[0][-1]
-                spec = v.SPECS[interface].publish
+                spec = contract.publish
                 event, owner, fp = proofs.get((interface, origin), (None, None, None))
                 trusted = event if owner == host and fp == digest(data) else None
                 data = {col: denormalize(val) for col, val in data.items()}
                 if spec.derived_document_id:
                     derived = spec.derived_document_id
-                    parts = [data[col] for col in derived.source_fields]
+                    parts = [data.get(col) for col in derived.source_fields]
                     if not all(isinstance(x, str) and x.strip() for x in parts):
-                        raise ValueError("exam_identity")
+                        rejected[interface + ":exam_identity"] += 1
+                        continue
                     doc = derived.prefix + digest([interface, *parts])
                 else:
-                    doc = data[next(m.source for m in spec.mappings if m.target == pk)]
-                if not isinstance(doc, str) or not doc.strip() or not origin:
-                    raise ValueError("cache_key")
+                    doc = data.get(
+                        next(m.source for m in spec.mappings if m.target == pk)
+                    )
+                if not isinstance(doc, str) or not doc.strip():
+                    rejected[interface + ":cache_key"] += 1
+                    continue
                 evidence[t, host + (doc,)] = trusted
                 result[t, host + (doc,)].append(
                     (mapping[host], str(origin), data, None)
                 )
-    return result, mapping, scope, documents, children, evidence, proofs
+    return result, mapping, scope, documents, children, evidence, proofs, rejected
 
 
 def convert(t, k, n, data, old, now):
@@ -482,8 +510,8 @@ def cycle(cfg):
         for (t, _), (_, _, fp, _, reason) in prior.items():
             if fp.startswith("clinical:") and reason not in retry:
                 known[t].append(fp[9:])
-        records, mapping, scope, documents, children, evidence, proofs = capture(
-            cfg, now, previous, known
+        records, mapping, scope, documents, children, evidence, proofs, rejected = (
+            capture(cfg, now, previous, known)
         )
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
@@ -587,7 +615,9 @@ def cycle(cfg):
                 )
             if t in v.CACHE and reason == "binding_drift":
                 reason = "cache_binding_drift"
-            items.append((list(n), reason, event, t))
+            # 已过回访期的历史报告仍记审计，不能独自重建住院状态。
+            if t not in v.CACHE or n in scope:
+                items.append((list(n), reason, event, t))
         if updates:
             execute_values(
                 q,
@@ -677,7 +707,8 @@ def cycle(cfg):
             diagnosis_changed=dx_changes,
             cases=len(cases),
             changed=len(changes),
-            held=sum(bool(i[1]) for i in items),
+            cache_rejected=dict(rejected),
+            held=sum(bool(i[1]) for i in items) + sum(rejected.values()),
             active=sum(r[1] in ("HIGH", "NEW") for r in roster),
         )
         q.execute(

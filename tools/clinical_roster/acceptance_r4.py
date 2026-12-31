@@ -17,7 +17,8 @@ from contextlib import closing
 def acceptance(folder):
     if not __debug__:
         raise SystemExit("assertions required")
-    repo, pg = map(lambda x: Path(x).resolve(), sys.argv[1:])
+    repo, pg = map(lambda x: Path(x).resolve(), sys.argv[1:3])
+    docker = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
     here = Path(__file__).resolve().parent
     root = Path(folder)
     for k in list(os.environ):
@@ -25,26 +26,33 @@ def acceptance(folder):
             os.environ.pop(k)
     os.chdir(root)
 
+    sys.path.insert(0, str(here))
     head = "2379a37fece2fe1a8725e91c50cdd8a41bdaef10"
-    sp.run(
-        [
-            "git",
-            "-C",
-            repo,
-            "archive",
-            "-o",
-            root / "agy.zip",
-            head,
-            "apps/medqc-web/backend/app",
-        ],
-        check=True,
-    )
-    with zipfile.ZipFile("agy.zip") as z:
-        z.extractall()
+    if docker:
+        from acceptance_r5 import unpack_reader
+
+        backend = unpack_reader(docker, root, head)
+    else:
+        sp.run(
+            [
+                "git",
+                "-C",
+                repo,
+                "archive",
+                "-o",
+                root / "agy.zip",
+                head,
+                "apps/medqc-web/backend/app",
+            ],
+            check=True,
+        )
+        with zipfile.ZipFile("agy.zip") as z:
+            z.extractall()
+        backend = root / "apps/medqc-web/backend"
     sys.path[:0] = [
         str(here),
         str(here.parents[1] / "apps/medqc-data-integration/src"),
-        str(root / "apps/medqc-web/backend"),
+        str(backend),
     ]
     import ward_service as w
     from synthetic_identity import prepare
@@ -349,6 +357,7 @@ def acceptance(folder):
                 cut, expected_batch_id=snap["batch_id"], expected_sha256=snap["sha256"]
             )
             result = {}
+            assert snap["official_eligible"] is False and snap["trial_only"] is True
             for row in snap["rows"]:
                 idx = N.index(tuple(row["native"]))
                 case = load_trial_case(snap, CaseRef(*N[idx]))
@@ -358,7 +367,8 @@ def acceptance(folder):
                 }
             print(day, stats, snap["sha256"], result, flush=True)
             assert all(
-                not row["verified_inpatient"]
+                row["verified_inpatient"] is False
+                and row["official_eligible"] is False
                 and row["coverage"]["clinical"]["completeness"] == "partial"
                 for row in snap["rows"]
             )
@@ -441,6 +451,12 @@ def acceptance(folder):
         print(
             "PASS 12 reports; no mapping and unapproved institution withheld; repeated numbers across visits distinct"
         )
+        if docker and len(sys.argv) > 4 and sys.argv[4] == "X":
+            from acceptance_r5 import regression
+
+            regression(w, cfg, db, tick, freeze, a, D, stored_before, attest, N)
+            engine.dispose()
+            return
         # 以下为隔离反例。两个检查原件属于 A，随后在 B 出现同内容。
         with closing(db("syncache")) as c, c, c.cursor() as q:
             origins = [
