@@ -477,6 +477,13 @@
                         {{ validRecheckOf(row)!.status_label }}
                       </span>
                       <span
+                        v-if="recheckWarnings(validRecheckOf(row))"
+                        class="running-qc-pill running-qc-pill--warning"
+                        data-testid="running-qc-recheck-rule-warning"
+                      >
+                        {{ recheckWarnings(validRecheckOf(row)) }}
+                      </span>
+                      <span
                         v-if="failedRecheckAttemptOf(row)"
                         class="running-qc-pill"
                         :class="failedRecheckAttemptOf(row)!.pillClass"
@@ -596,7 +603,7 @@
               {{ recheckEligibility.eligible.length > 0 ? '确认发起手动运行质控复查' : '所选病历暂不可发起运行质控' }}
             </h3>
             <p class="running-qc-modal-head__desc">
-              系统自动拦截已出院（OUT）、疑似离院（LEAVING）及状态冲突（CONFLICT）病历，避免误评或污染终末口径。
+              逐份沿用原定时任务的规则。无可用记录时使用默认范围。已出院、疑似离院或在院状态冲突的病历将跳过。
             </p>
           </div>
         </div>
@@ -1034,6 +1041,7 @@ import {
   type RunningQcRecordsPage,
   type RunningQcRecordsQuery,
   type RunningRecordActionContext,
+  type RunningRecheckRuleCounts,
   type RunningRecordItem,
   type RunningRecordTrackingResponse,
 } from '@/services/running-qc-service'
@@ -1220,6 +1228,17 @@ function validRecheckOf(row: RunningRecordItem) {
     if (st !== 'failed' && st !== 'error') return compat
   }
   return null
+}
+
+function recheckWarnings(counts: RunningRecheckRuleCounts | null, includeGaps = false) {
+  if (!counts) return ''
+  const warnings: string[] = []
+  if (!props.confirmedResultsOnly) {
+    if ((counts.technical_error_rule_count ?? 0) > 0) warnings.push(`技术异常 ${counts.technical_error_rule_count} 项`)
+    if (includeGaps && (counts.data_gap_rule_count ?? 0) > 0) warnings.push(`数据不足 ${counts.data_gap_rule_count} 项`)
+  }
+  if ((counts.uncovered_rule_count ?? 0) > 0) warnings.push(`未复查 ${counts.uncovered_rule_count} 项`)
+  return warnings.join('、')
 }
 
 function failedRecheckAttemptOf(
@@ -1579,10 +1598,24 @@ async function confirmManualRecheck() {
       recheckBanner.text = `部分完成${progress}，请在任务记录中核对未完成病历。`
     } else if (status === 'completed' && completed != null && completed === accepted) {
       recheckBanner.tone = rejected ? 'warning' : 'info'
-      recheckBanner.text = `复查成功${progress}，当日冻结统计保持不变。`
+      recheckBanner.text = `已完成 ${completed}/${accepted} 份。`
     } else {
       recheckBanner.tone = 'warning'
       recheckBanner.text = '尚未确认复查结果，请查看任务记录。'
+    }
+    if (completed != null && completed > 0) {
+      const count = res.data.evaluated_rule_count
+      const single = res.data.results?.length === 1 ? res.data.results[0] : undefined
+      const warnings = recheckWarnings(res.data, true)
+      if (count != null) {
+        const scope = single?.rule_scope_source === 'default' ? '按默认范围' : ''
+        recheckBanner.text += ` ${scope}共复查 ${count} 项。`
+      }
+      if (warnings) {
+        if (recheckBanner.tone === 'info') recheckBanner.tone = 'warning'
+        recheckBanner.text += ` ${warnings}。`
+      }
+      recheckBanner.text += ' 当日冻结统计保持不变。'
     }
     if (rejected > 0) recheckBanner.text += ` 未受理 ${rejected} 份。`
     clearSelection()

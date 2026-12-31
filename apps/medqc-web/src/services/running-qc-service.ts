@@ -116,7 +116,20 @@ export interface RunningLatestRecheckAttempt {
   status_label?: string | null
 }
 
-export interface RunningLatestValidRecheck {
+// 仅展示服务端逐规则汇总；旧批次或受限视图可缺失字段。
+export interface RunningRecheckRuleCounts {
+  evaluated_rule_count?: number | null
+  technical_error_rule_count?: number | null
+  data_gap_rule_count?: number | null
+  uncovered_rule_count?: number | null
+}
+
+export interface RunningRecheckCaseScope extends RunningRecheckRuleCounts {
+  rule_scope_source?: 'scheduled' | 'explicit' | 'default'
+  original_rule_count?: number | null
+}
+
+export interface RunningLatestValidRecheck extends RunningRecheckCaseScope {
   has_update: boolean
   status?: string | null
   qc_date?: string | null
@@ -131,7 +144,7 @@ export interface RunningLatestValidRecheck {
   status_label: string
 }
 
-export interface RunningLatestRecheckStatus {
+export interface RunningLatestRecheckStatus extends RunningRecheckCaseScope {
   has_update: boolean
   status?: string | null
   qc_date?: string | null
@@ -437,7 +450,7 @@ export interface RunningManualJobRejectedItem {
   reason: string
 }
 
-export interface RunningManualJobResult {
+export interface RunningManualJobResult extends RunningRecheckRuleCounts {
   job_id?: string
   root_job_id?: string
   request_id?: string
@@ -451,7 +464,7 @@ export interface RunningManualJobResult {
   completed_count?: number
   rejected_count?: number
   rejected?: RunningManualJobRejectedItem[]
-  results?: Array<Record<string, unknown>>
+  results?: Array<RunningRecheckCaseScope & Record<string, unknown>>
   message?: string
 }
 
