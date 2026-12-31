@@ -18,6 +18,7 @@ from datetime import date, timedelta
 from io import BytesIO
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
@@ -689,7 +690,8 @@ def test_manual_recheck_multigroup_replay_preserves_failure_counts(monkeypatch):
             engine.dispose()
 
 
-def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch):
+@pytest.mark.parametrize("retry_context", ["unchanged", "discharged", "without_id"])
+def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch, retry_context):
     """R2 永久回归：多组落账中途异常后使用同 request_id 重试，不重复执行已落账组、保留失败计数，并保护正式批次与既有问题。"""
     for restricted in (False, True):
         actor = {
@@ -786,6 +788,9 @@ def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch):
                 "evaluation_cutoff": cutoff,
             }
 
+            if retry_context == "without_id":
+                payload.pop("request_id")
+
             with TestClient(app) as client:
                 # 第 1 次调用：组 1（V0 失败）落账成功，组 2（V1 成功）落账异常 -> 503 且如实提示部分分组已落账
                 r1 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
@@ -797,6 +802,32 @@ def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch):
                 if restricted:
                     assert "synthetic rollback" not in detail1
                 assert calls == ["V0", "V1"]
+
+                if retry_context == "without_id":
+                    assert "安全重试" not in detail1 and "request_id" not in detail1
+                    continue
+                assert "当前分组" in detail1 and "其余分组落账失败" not in detail1
+                assert "request_id" in detail1
+
+                # 已落账病历出院后仍须核对权限和指纹，原失败不能被重新归类为拦截。
+                if retry_context == "discharged":
+                    cases[0].update(roster_status="OUT", verified_inpatient=False)
+
+                    # 即使列表仍可见，单例归属失去证明时也不得复用旧结果或执行后续组。
+                    reader = app.state.running_roster_reader
+
+                    def _without_current_owner(source_id, ref=None, **kwargs):
+                        snapshot = reader(source_id, ref, **kwargs)
+                        if ref is not None and ref.visit_id == "V0":
+                            snapshot["rows"] = []
+                        return snapshot
+
+                    with monkeypatch.context() as scope:
+                        scope.setattr(app.state, "running_roster_reader", _without_current_owner)
+                        denied = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                        assert denied.status_code == 403
+                        assert not denied.json().get("data")
+                        assert calls == ["V0", "V1"]
 
                 # 同 request_id 篡改载荷必须仍被 409 拒绝（已落账组指纹保护有效）
                 r_conflict = client.post(
@@ -836,6 +867,7 @@ def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch):
                 assert d3["completed_count"] == 1
                 assert d3["accepted_count"] == 2
                 assert d3["error_count"] == 1
+                assert d3["rejected_count"] == 0
                 assert d3["rejected_count"] == 0
                 assert d3["idempotent_replay"] is True
                 assert len(d3.get("errors") or []) == (0 if restricted else 1)

@@ -3446,7 +3446,11 @@ async def create_manual_running_qc_job(
     errors: list[dict[str, Any]] = []
 
     seen_refs: set[tuple[str, str, str]] = set()
-    prepared_eligible: list[tuple[CaseRef, dict[str, Any], str, Optional[Mapping[str, Any]]]] = []
+    # 重放按原请求核验全部病例，不能因当前已出院而丢掉已落账组。
+    prepared_cases: list[
+        tuple[tuple[str, str], CaseRef, dict[str, Any], str, Optional[Mapping[str, Any]]]
+    ] = []
+    replay_scope_verified = True
     for ref_in in payload.record_refs:
         ref = CaseRef(ref_in.institute_id.strip(), ref_in.patient_id.strip(), ref_in.visit_id.strip())
         tri = tuple(ref)
@@ -3483,31 +3487,6 @@ async def create_manual_running_qc_job(
                 raise HTTPException(status_code=403, detail=f"无权对病历 {ref.visit_id} 执行运行质控")
 
         roster_status = _safe_str(rec.get("roster_status"), default="HIGH").upper()
-        if roster_status in _BLOCKED_ROSTER_STATUSES:
-            reason_map = {
-                "OUT": "该患者已出院，已停止运行病历质控，请转终末病历质控",
-                "CONFLICT": "该患者在院/出院状态存在冲突，已拦截运行质控",
-                "LEAVING": "该患者疑似离院，已拦截运行质控，待状态确认后处理",
-            }
-            blocked_cases.append(
-                {
-                    "record_ref": ref.as_dict(),
-                    "roster_status": roster_status,
-                    "reason": reason_map.get(roster_status, "在院状态不可执行运行质控"),
-                }
-            )
-            continue
-
-        if roster_status not in _ELIGIBLE_ROSTER_STATUSES:
-            blocked_cases.append(
-                {
-                    "record_ref": ref.as_dict(),
-                    "roster_status": roster_status,
-                    "reason": f"当前在院核验状态为 {roster_status}，尚未满足运行质控条件",
-                }
-            )
-            continue
-
         # 评价与写入前整批预检：校验单例快照来源、显式截面及最终实时归属权限（防转科后原科室越权执行）
         pre_snap = await run_in_threadpool(
             _read_roster_snapshot,
@@ -3518,7 +3497,9 @@ async def create_manual_running_qc_job(
         )
         effective_rec = rec
         effective_roster_status = roster_status
+        snapshot_cutoff = default_cutoff
         if isinstance(pre_snap, Mapping):
+            snapshot_cutoff = _safe_str(pre_snap.get("as_of"), default=default_cutoff)
             snap_source = _safe_str(pre_snap.get("source_id"))
             if snap_source and snap_source != resolved_source:
                 raise HTTPException(
@@ -3547,6 +3528,8 @@ async def create_manual_running_qc_job(
                 and _safe_str(r.get("patient_id")) == ref.patient_id
                 and _safe_str(r.get("visit_id")) == ref.visit_id
             ]
+            if not snap_source or _parse_datetime(pre_snap.get("as_of")) is None:
+                replay_scope_verified = False
             if len(single_matches) == 1:
                 live_rec = _normalize_roster_row(
                     single_matches[0],
@@ -3560,15 +3543,6 @@ async def create_manual_running_qc_job(
                         detail=f"病历 {ref.visit_id} 当前归属与授权范围不一致（可能已转科或权限变更），已拒绝执行",
                     )
                 live_status = _safe_str(live_rec.get("roster_status"), default=roster_status).upper()
-                if live_status in _BLOCKED_ROSTER_STATUSES or live_status not in _ELIGIBLE_ROSTER_STATUSES:
-                    blocked_cases.append(
-                        {
-                            "record_ref": ref.as_dict(),
-                            "roster_status": live_status,
-                            "reason": f"病历最新在院状态为 {live_status}，已拦截运行质控",
-                        }
-                    )
-                    continue
                 merged_rec = dict(rec)
                 for attr_field in (
                     "bed_no",
@@ -3592,8 +3566,15 @@ async def create_manual_running_qc_job(
                 merged_rec["verified_inpatient"] = live_rec["verified_inpatient"]
                 merged_rec["is_trial"] = live_rec["is_trial"]
                 effective_rec = merged_rec
-                effective_roster_status = live_status
-        prepared_eligible.append((ref, effective_rec, effective_roster_status, pre_snap))
+                # 名单与单例快照有任一方不准入时，不得新执行。
+                if roster_status in _ELIGIBLE_ROSTER_STATUSES:
+                    effective_roster_status = live_status
+            else:
+                replay_scope_verified = False
+        else:
+            replay_scope_verified = False
+        group_key = (ref.institute_id, snapshot_cutoff[:10])
+        prepared_cases.append((group_key, ref, effective_rec, effective_roster_status, pre_snap))
 
     actor_id_for_key = _safe_str(actor.get("actor_id"), default="anonymous")
     canonical_request_fingerprint = hashlib.sha256(
@@ -3643,6 +3624,17 @@ async def create_manual_running_qc_job(
                 status_code=409,
                 detail="相同 request_id 对应的病例、规则或评价截止时间与原请求不一致，已拒绝幂等重放",
             )
+
+    def _check_existing_run(existing_run: Mapping[str, Any], group: tuple[str, str]) -> None:
+        # 预检找到的旧组和事务内并发命中的旧组必须使用同一套授权检查。
+        _assert_replay_owner_and_fingerprint(existing_run)
+        if not replay_scope_verified:
+            raise HTTPException(status_code=403, detail="无法核实全部病历的当前归属，已拒绝复用历史结果")
+        if (
+            existing_run.get("source_id") != resolved_source
+            or (existing_run.get("institute_id"), existing_run.get("qc_date")) != group
+        ):
+            raise HTTPException(status_code=409, detail="原复查记录与当前数据源、机构或业务日不一致")
 
     def _extract_single_replay_payload(
         existing_run: Mapping[str, Any],
@@ -3880,17 +3872,8 @@ async def create_manual_running_qc_job(
         }
 
     # A2：request_id 幂等去重预检（校验主体与负载指纹；全组已落账直接合并重放，部分分组已落账时保留原组并仅补跑未落账分组）
-    candidate_groups: list[tuple[str, str]] = []
+    candidate_groups = list(dict.fromkeys(case[0] for case in prepared_cases))
     pre_existing_runs_by_group: dict[tuple[str, str], dict[str, Any]] = {}
-    if prepared_eligible:
-        for ref, _rec, _rs, pre_snap in prepared_eligible:
-            cand_as_of = _safe_str(
-                (pre_snap or {}).get("as_of") if isinstance(pre_snap, Mapping) else "",
-                default=default_cutoff,
-            )
-            cand_key = (ref.institute_id, cand_as_of[:10])
-            if cand_key not in candidate_groups:
-                candidate_groups.append(cand_key)
     if norm_request_id and candidate_groups:
         for c_inst, c_date in candidate_groups:
             ex_run = await run_in_threadpool(
@@ -3898,7 +3881,7 @@ async def create_manual_running_qc_job(
                 _build_manual_run_key(c_inst, c_date),
             )
             if ex_run is not None:
-                _assert_replay_owner_and_fingerprint(ex_run)
+                _check_existing_run(ex_run, (c_inst, c_date))
                 pre_existing_runs_by_group[(c_inst, c_date)] = ex_run
         if pre_existing_runs_by_group and len(pre_existing_runs_by_group) == len(candidate_groups):
             replay_payload = _merge_replay_responses(
@@ -3914,14 +3897,23 @@ async def create_manual_running_qc_job(
     # A2 Phase 1（事务外执行）：严格禁止将 LLM / 规则执行包入数据库长事务；
     # 部分分组已落账后以同 request_id 重试时，跳过已落账分组避免重复执行与结果漂移。
     group_eval_outcomes: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for ref, rec, roster_status, pre_snap in prepared_eligible:
-        if norm_request_id and pre_existing_runs_by_group:
-            cand_as_of = _safe_str(
-                (pre_snap or {}).get("as_of") if isinstance(pre_snap, Mapping) else "",
-                default=default_cutoff,
+    for group_key, ref, rec, roster_status, pre_snap in prepared_cases:
+        if group_key in pre_existing_runs_by_group:
+            continue
+        if roster_status not in _ELIGIBLE_ROSTER_STATUSES:
+            reason_map = {
+                "OUT": "该患者已出院，已停止运行病历质控，请转终末病历质控",
+                "CONFLICT": "该患者在院/出院状态存在冲突，已拦截运行质控",
+                "LEAVING": "该患者疑似离院，已拦截运行质控，待状态确认后处理",
+            }
+            blocked_cases.append(
+                {
+                    "record_ref": ref.as_dict(),
+                    "roster_status": roster_status,
+                    "reason": reason_map.get(roster_status, f"当前在院核验状态为 {roster_status}，尚未满足运行质控条件"),
+                }
             )
-            if (ref.institute_id, cand_as_of[:10]) in pre_existing_runs_by_group:
-                continue
+            continue
         is_trial = not bool(rec.get("verified_inpatient"))
         try:
             from ..services.running_qc import load_running_case
@@ -4498,9 +4490,14 @@ async def create_manual_running_qc_job(
             logger.error("手动运行质控原子落账事务失败并已回滚当前分组", exc_info=True)
             already_persisted_count = len(final_runs_by_group)
             if already_persisted_count > 0:
+                retry_hint = (
+                    "可使用相同 request_id 继续提交未落账分组"
+                    if norm_request_id
+                    else "请先核对任务记录，避免重复提交已落账分组"
+                )
                 partial_hint = (
                     f"手动运行质控部分分组已落账（已落账 {already_persisted_count} 组，"
-                    "其余分组落账失败并已回滚，可使用相同 request_id 安全重试补齐未落账分组）"
+                    f"当前分组落账失败并已回滚，{retry_hint}）"
                 )
                 detail_msg = (
                     partial_hint
@@ -4520,7 +4517,7 @@ async def create_manual_running_qc_job(
 
         if tx_res.get("replayed"):
             replayed_run = tx_res["existing_run"]
-            _assert_replay_owner_and_fingerprint(replayed_run)
+            _check_existing_run(replayed_run, (inst_id, group_qc_date))
             final_runs_by_group[(inst_id, group_qc_date)] = replayed_run
             continue
         newly_persisted_groups += 1
