@@ -16,6 +16,7 @@ from medqc_ingest.domain import denormalize
 import inpatient as v
 import midnight
 import admission as adm
+import ward_identity as guard
 
 DB = "medqc_inpatient_cdm"
 REG = "inpat_registration"
@@ -87,7 +88,8 @@ def install(cfg):
         CREATE INDEX IF NOT EXISTS inpatient_cycles_observed ON ward.cycles(observed);
         CREATE TABLE IF NOT EXISTS ward.frames(batch uuid PRIMARY KEY,observed timestamptz,confirmed timestamptz,cutoff timestamptz,snapshot jsonb,sha256 text);
         CREATE TABLE IF NOT EXISTS ward.frozen(batch_id uuid UNIQUE,cutoff timestamptz PRIMARY KEY,observed_at timestamptz,sha256 text,snapshot jsonb);
-        CREATE OR REPLACE VIEW ward.clinical_roster_v1 AS SELECT * FROM ward.frozen;""")
+        """)
+        guard.install(q)
         for t in v.TABLES:
             pk, fields = v.layout(t)
             q.execute(
@@ -225,8 +227,12 @@ def preflight(cfg):
         marker, ward, cdm = q.fetchone()
         if not marker and (ward or cdm):
             raise ValueError("occupied_target")
+        approved, _ = guard.verify(cfg, links(cfg), session, clock(q))
     return dict(
-        interfaces=len(tables), verified_pairs=len(links(cfg)), installed=bool(marker)
+        rejected_pairs=len(links(cfg)) - len(approved),
+        interfaces=len(tables),
+        verified_pairs=len(approved),
+        installed=bool(marker),
     )
 
 
@@ -279,7 +285,8 @@ def clinical_pins(q, tables, prior, records, pins):
 
 def capture(cfg, now, previous, known):
     result = defaultdict(list)
-    mapping = links(cfg)
+    mapping, proofs = guard.verify(cfg, links(cfg), session, now)
+    evidence = {}
     with session(cfg["clinical"], "clinical") as c, session(cfg["cache"], "cache") as r:
         tables = validate(cfg)
         documents = document_tables(c, tables)
@@ -332,6 +339,8 @@ def capture(cfg, now, previous, known):
                 host = triple([data[k] for k in v.ID])
                 pk = v.layout(t)[0][-1]
                 spec = v.SPECS[interface].publish
+                event, owner, fp = proofs.get((interface, origin), (None, None, None))
+                trusted = event if owner == host and fp == digest(data) else None
                 data = {col: denormalize(val) for col, val in data.items()}
                 if spec.derived_document_id:
                     derived = spec.derived_document_id
@@ -343,10 +352,11 @@ def capture(cfg, now, previous, known):
                     doc = data[next(m.source for m in spec.mappings if m.target == pk)]
                 if not isinstance(doc, str) or not doc.strip() or not origin:
                     raise ValueError("cache_key")
+                evidence[t, host + (doc,)] = trusted
                 result[t, host + (doc,)].append(
                     (mapping[host], str(origin), data, None)
                 )
-    return result, mapping, scope, documents, children
+    return result, mapping, scope, documents, children, evidence, proofs
 
 
 def convert(t, k, n, data, old, now):
@@ -472,12 +482,20 @@ def cycle(cfg):
         for (t, _), (_, _, fp, _, reason) in prior.items():
             if fp.startswith("clinical:") and reason not in retry:
                 known[t].append(fp[9:])
-        records, mapping, scope, documents, children = capture(
+        records, mapping, scope, documents, children, evidence, proofs = capture(
             cfg, now, previous, known
         )
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
         sources = clinical_pins(q, documents, prior, records, pins)
+        # 历史归属依据与当轮材料质量分离。重复行不撤销独立证据仍有效的旧批次。
+        active = {guard.token([h, n]) for h, n in mapping.items()}
+        active.update(
+            guard.token([interface, origin, host, mapping[host], event])
+            for (interface, origin), (event, host, _) in proofs.items()
+            if host in mapping
+        )
+        used = {}
         updates = []
         changes = []
         items = []
@@ -485,7 +503,7 @@ def cycle(cfg):
             found = records.get((t, k), [])
             before = prior.get((t, k))
             oldn, oldsrc, oldfp, old, prev = before or (None,) * 5
-            if not found and oldn not in scope:
+            if not found and oldn not in scope and t not in v.CACHE:
                 continue
             n, src, data, rawfp = found[0] if found else (oldn, oldsrc, {}, None)
             reason = None
@@ -507,12 +525,21 @@ def cycle(cfg):
                         )
                     if pins[t, origin] != k:
                         reason = "source_owner_drift"
-                if before and mapping.get(k[:3]) != oldn:
+                if before and k[:3] not in mapping:
+                    reason = "mapping_revoked"
+                elif before and mapping.get(k[:3]) != oldn:
                     n = oldn
                     reason = "binding_drift"
                 elif oldsrc and src != oldsrc:
                     reason = "source_owner_drift"
-            if prev == "binding_drift" and (not found or reason):
+                if not reason:
+                    stable = evidence.get((t, k))
+                    reason = guard.check_report(q, t, k, n, stable)
+                    if not reason:
+                        used[t, n, k[-1]] = guard.token(
+                            ["web." + t, src, k[:3], n, stable]
+                        )
+            if t not in v.CACHE and prev == "binding_drift" and (not found or reason):
                 reason = "binding_drift"
             fp = rawfp if rawfp and not reason else digest([found, reason])
             event = old
@@ -532,7 +559,7 @@ def cycle(cfg):
                             )
                     if not reason:
                         event = candidate
-                if reason and prev == "binding_drift":
+                if t not in v.CACHE and reason and prev == "binding_drift":
                     reason = "binding_drift"
                 updates.append(
                     (
@@ -558,6 +585,8 @@ def cycle(cfg):
                 event["projection"].update(
                     sections={}, content_origin="original", review_verified=False
                 )
+            if t in v.CACHE and reason == "binding_drift":
+                reason = "cache_binding_drift"
             items.append((list(n), reason, event, t))
         if updates:
             execute_values(
@@ -598,6 +627,7 @@ def cycle(cfg):
         observed = clock(q)
         if observed < now:
             raise ValueError("clock_regression")
+        guard.invalidate(q, active)
         seal(q, observed)
         day = observed.replace(hour=0, minute=0, second=0, microsecond=0)
         cutoff = day + timedelta(days=1)
@@ -616,16 +646,33 @@ def cycle(cfg):
                 batch_id=batch,
                 official_eligible=False,
             )
+            required = set()
             for row in snap["rows"]:
+                if row["formal_host"]:
+                    required.add(guard.token([row["formal_host"], row["native"]]))
+                for m in row["materials"] + row["content_only_materials"]:
+                    if m["kind"] in v.CACHE:
+                        required.add(
+                            used[
+                                m["kind"],
+                                tuple(row["native"]),
+                                m["key"].split("/", 1)[-1],
+                            ]
+                        )
                 row["official_eligible"] = False
                 row["coverage"]["cache"] = dict(
                     completeness="partial", through=None, complete_sources=[]
                 )
             q.execute(
+                "INSERT INTO ward.frame_evidence VALUES(%s,%s,%s)",
+                (batch, digest(snap), sorted(required)),
+            )
+            q.execute(
                 "insert into ward.frames values(%s,%s,NULL,%s,%s,%s)",
                 (batch, observed, cutoff, Json(snap), digest(snap)),
             )
         stats = dict(
+            rejected_pairs=len(links(cfg)) - len(mapping),
             diagnosis_held=dx_held,
             diagnosis_changed=dx_changes,
             cases=len(cases),

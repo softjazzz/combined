@@ -45,6 +45,13 @@ def setup():
                     ip="127.0.0.1",
                     port=63483,
                 )
+    with f.open("a") as out:
+        out.write(
+            "[ward_evidence]\nhost=127.0.0.1\nport=63483\ndbname=lab_analytics\nuser=ward_evidence_ro\n"
+        )
+    cfg["evidence"] = dict(
+        cfg["analytics"], service="ward_evidence", user="ward_evidence_ro"
+    )
     return cfg
 
 
@@ -103,6 +110,7 @@ def seed(cfg, base):
         q.execute(
             "CREATE SCHEMA cache_raw;CREATE TABLE cache_raw.source_record(interface_name text,source_key_hash text,payload jsonb)"
         )
+        owners = []
         for t in sorted(v.CACHE):
             data = dict(
                 institute_id="H",
@@ -121,6 +129,26 @@ def seed(cfg, base):
                 "insert into cache_raw.source_record values(%s,%s,%s)",
                 ("web." + t, t, Json(data)),
             )
+            owners.append(
+                ("web." + t, "synthetic-event-" + t, t, "H", "3", "V", s.digest(data))
+            )
+    from synthetic_identity import prepare
+
+    with closing(s.psycopg2.connect(service="analytics")) as db, db, db.cursor() as q:
+        q.execute(
+            "CREATE ROLE ward_evidence_ro LOGIN PASSWORD %s",
+            (os.environ["PGPASSWORD"],),
+        )
+        q.execute("""CREATE SCHEMA cache;CREATE SCHEMA sync_material;
+          CREATE TABLE cache.clinical_patient_visit_cache_data(institute_id text,patient_id text,visit_id text);
+          INSERT INTO cache.clinical_patient_visit_cache_data VALUES('I','3','V');
+          CREATE TABLE sync_material.daily_dual_binding(institute_id text,patient_id text,visit_id text,
+            native_institute_id text,native_patient_id text,native_visit_id text);
+          INSERT INTO sync_material.daily_dual_binding VALUES('H','3','V','I','3','V')""")
+        prepare(q, "H", "I", [("H", "3", "V")])
+        q.executemany(
+            "insert into proof.report_owner values(%s,%s,%s,%s,%s,%s,%s)", owners
+        )
 
 
 def run():
