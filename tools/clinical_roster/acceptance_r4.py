@@ -234,6 +234,9 @@ def acceptance(folder):
             q.execute(
                 "grant select on all tables in schema public to ward295_clinical_ro"
             )
+        from acceptance_reader import check_readers
+
+        check_readers(cfg, db, services)
         with closing(db("syncache")) as c, c, c.cursor() as q:
             q.execute(
                 "create schema cache_raw;create table cache_raw.source_record(interface_name text,source_key_hash text,payload jsonb);grant usage on schema cache_raw to ward295_cache_ro;grant select on cache_raw.source_record to ward295_cache_ro"

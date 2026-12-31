@@ -31,9 +31,25 @@ def run(action, cfg):
     require(cfg["target"]["database"] == w.DB, "target")
     require(action in ("check", "status") or cfg.get("enabled") is True, "disabled")
     cfg = {"cache_enabled": False, **cfg}
+    # 预期登录名来自受保护的配置，不从连接结果反填。
+    reader = cfg["clinical"].get("user")
+    require(
+        isinstance(reader, str)
+        and bool(reader.strip())
+        and reader == reader.strip()
+        and reader
+        not in {
+            "REPLACE_ME",
+            "REPLACE_CLINICAL_READER",
+            "ward295_owner",
+            "ward295_cache_ro",
+            "ward_evidence_ro",
+        },
+        "account_clinical",
+    )
     for role, user in [
         ("target", "ward295_owner"),
-        ("clinical", "ward295_clinical_ro"),
+        ("clinical", reader),
         ("cache", "ward295_cache_ro"),
     ]:
         if role == "cache" and not w.links(cfg):

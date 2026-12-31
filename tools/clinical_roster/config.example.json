@@ -34,7 +34,7 @@
     "ip": "127.0.0.1",
     "port": 5432,
     "oid": 0,
-    "user": "REPLACE_ME"
+    "user": "REPLACE_CLINICAL_READER"
   },
   "cache": {
     "service": "ward_cache",
