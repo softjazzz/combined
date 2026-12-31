@@ -44,7 +44,7 @@ RUNNING_QC_EXCEL_SHEET_NAMES: tuple[str, ...] = (
 
 def _fmt_pct(value: Any) -> str:
     if value is None:
-        return "—"
+        return "不可计算"
     return f"{round(float(value) * 100, 2):.2f}%"
 
 
@@ -129,6 +129,7 @@ def render_running_qc_analytics_workbook(
         ("已完成病历数", int(overview.get("completed_cases") or 0), "—", "全部适用规则完成评价的病历数"),
         ("部分完成病历数", "受限视角隐藏" if restricted_viewer else int(overview.get("partial_completed_cases") or 0), "—", "部分规则完成评价的病历数（不计入覆盖率分子）"),
         ("失败病历数", "受限视角隐藏" if restricted_viewer else int(overview.get("failed_cases") or 0), "—", "整例执行失败病历数（不纳入问题率分母）"),
+        ("已有效质控病历数", int(overview.get("effective_evaluated_cases") or 0), "—", "已完成 + 部分完成病历数（确定问题病历占比分母）"),
         ("质控覆盖率", _fmt_pct(overview.get("qc_coverage_rate")), _fmt_delta(yc.get("qc_coverage_rate_delta"), is_pct=True), (metric_defs.get("qc_coverage_rate") or {}).get("formula", "")),
         ("存在确定问题病历数", int(overview.get("confirmed_issue_cases") or 0), _fmt_delta(yc.get("confirmed_issue_cases_delta")), "仅计 S02 确定问题"),
         ("确定问题病历占比", _fmt_pct(overview.get("confirmed_issue_case_rate")), _fmt_delta(yc.get("confirmed_issue_case_rate_delta"), is_pct=True), (metric_defs.get("confirmed_issue_case_rate") or {}).get("formula", "")),
@@ -410,7 +411,8 @@ def render_running_qc_analytics_workbook(
         "质控点",
         "文书类型",
         "首次发现日期",
-        "持续天数",
+        "连续检出质控日数",
+        "距首次发现天数",
         "整改时长分桶",
         "结论摘要",
         "原文证据",
@@ -432,7 +434,8 @@ def render_running_qc_analytics_workbook(
                 item.get("rule_name") or "",
                 item.get("source_document") or "",
                 item.get("first_seen_date") or "",
-                int(item.get("age_days") or 0),
+                max(1, int(item.get("consecutive_days") or 1)),
+                max(0, int(item.get("age_days") or 0)),
                 item.get("aging_bucket_label") or AGING_BUCKET_LABELS.get(str(item.get("aging_bucket") or ""), ""),
                 item.get("summary_text") or "",
                 item.get("evidence_excerpt") or "",
