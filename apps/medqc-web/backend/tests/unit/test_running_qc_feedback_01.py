@@ -574,3 +574,287 @@ def test_analytics_16_formal_rates_zero_denom_trial_manual_isolation_and_duratio
             assert ws1_zero["可复核整改率"] == "不可计算"
     finally:
         engine.dispose()
+
+
+def test_manual_recheck_multigroup_replay_preserves_failure_counts(monkeypatch):
+    """R2 永久回归：多组手动复查在受限与非受限视角下，重放必须保持权威失败计数与状态，最后再做 errors 脱敏。"""
+    scenarios = [
+        # (restricted, both_fail, expected_status, expected_completed, expected_error_count, expected_err_details)
+        (False, False, "partial_failed", 1, 1, 1),
+        (True, False, "partial_failed", 1, 1, 0),
+        (True, True, "failed", 0, 2, 0),
+    ]
+    for restricted, both_fail, exp_status, exp_completed, exp_error_count, exp_err_details in scenarios:
+        actor = {
+            "id": "u-r2-review",
+            "username": "syn_r2_review",
+            "is_demo_account": restricted,
+            "roles": ["admin"],
+            "role": "admin",
+            "demo_capabilities": {"full_business_access": True},
+        }
+        engine, _factory, _tracking, _store, app, _box = _setup_isolated_app(monkeypatch, user=actor)
+        try:
+            assert workspace_router.is_restricted_result_viewer(actor) is restricted
+            qc_date = "2026-12-30"
+            cutoff = f"{qc_date}T00:00:00+08:00"
+            cases = [
+                {
+                    **_make_case_meta(pid=f"P{idx}", vid=f"V{idx}", name=f"R2模拟患者{idx}", qc_date=qc_date),
+                    "institute_id": inst_id,
+                }
+                for idx, inst_id in enumerate([INST, "SYN_HOSP_02"])
+            ]
+            _bind_roster(app, {qc_date: cases})
+
+            calls: list[str] = []
+
+            async def _eval_case(case, *args, **kwargs):
+                ref = case.ref
+                calls.append(ref.visit_id)
+                if both_fail or ref.visit_id == "V1":
+                    raise TimeoutError(f"synthetic timeout on {ref.visit_id}")
+                return [
+                    _make_item(
+                        inst=ref.institute_id,
+                        pid=ref.patient_id,
+                        vid=ref.visit_id,
+                        rule_id=RULES_3[2][0],
+                        rule_name=RULES_3[2][1],
+                        source_doc=RULES_3[2][2],
+                        state="S01",
+                        conclusion="synthetic ok",
+                    )
+                ]
+
+            monkeypatch.setattr(workspace_router, "_evaluate_single_running_case", _eval_case)
+
+            payload = {
+                "source_id": SRC,
+                "request_id": f"r2-multigroup-{restricted}-{both_fail}",
+                "record_refs": [
+                    {k: c[k] for k in ("institute_id", "patient_id", "visit_id")}
+                    for c in cases
+                ],
+                "rule_ids": [RULES_3[2][0]],
+                "evaluation_cutoff": cutoff,
+            }
+
+            with TestClient(app) as client:
+                # 首次执行
+                r1 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                assert r1.status_code == 200
+                b1 = r1.json()
+                d1 = b1["data"]
+                assert d1["status"] == exp_status
+                assert d1["completed_count"] == exp_completed
+                assert d1["accepted_count"] == 2
+                assert d1["error_count"] == exp_error_count
+                assert d1["rejected_count"] == 0
+                assert d1["idempotent_replay"] is False
+                assert len(d1.get("errors") or []) == exp_err_details
+                assert calls == ["V0", "V1"]
+                assert b1["message"] == d1["message"]
+                assert f"{exp_completed}/2" in d1["message"]
+                assert "执行完成" not in d1["message"]
+                if exp_status == "failed":
+                    assert "执行失败" in d1["message"]
+                    assert "成功" not in d1["message"]
+                else:
+                    assert "部分完成" in d1["message"]
+
+                # 同 request_id 幂等重放：严禁丢失失败计数、严禁重复执行
+                r2 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                assert r2.status_code == 200
+                b2 = r2.json()
+                d2 = b2["data"]
+                assert d2["status"] == exp_status
+                assert d2["completed_count"] == exp_completed
+                assert d2["accepted_count"] == 2
+                assert d2["error_count"] == exp_error_count
+                assert d2["rejected_count"] == 0
+                assert d2["idempotent_replay"] is True
+                assert len(d2.get("errors") or []) == exp_err_details
+                assert calls == ["V0", "V1"]
+                assert b2["message"] == d2["message"]
+                assert "幂等重放" in d2["message"]
+                assert f"{exp_completed}/2" in d2["message"]
+                assert "执行完成" not in d2["message"]
+                if exp_status == "failed":
+                    assert "执行失败" in d2["message"]
+                    assert "成功" not in d2["message"]
+                else:
+                    assert "部分完成" in d2["message"]
+        finally:
+            engine.dispose()
+
+
+def test_manual_recheck_partial_group_persistence_fault_and_retry(monkeypatch):
+    """R2 永久回归：多组落账中途异常后使用同 request_id 重试，不重复执行已落账组、保留失败计数，并保护正式批次与既有问题。"""
+    for restricted in (False, True):
+        actor = {
+            "id": "u-r2-fault",
+            "username": "syn_r2_fault",
+            "is_demo_account": restricted,
+            "roles": ["admin"],
+            "role": "admin",
+            "demo_capabilities": {"full_business_access": True},
+        }
+        engine, factory, tracking, store, app, _box = _setup_isolated_app(monkeypatch, user=actor)
+        try:
+            qc_date = "2026-12-30"
+            cutoff = f"{qc_date}T00:00:00+08:00"
+            cases = [
+                {
+                    **_make_case_meta(pid=f"P{idx}", vid=f"V{idx}", name=f"R2故障患者{idx}", qc_date=qc_date),
+                    "institute_id": inst_id,
+                }
+                for idx, inst_id in enumerate([INST, "SYN_HOSP_02"])
+            ]
+            _bind_roster(app, {qc_date: cases})
+
+            # 预置 INST 当日正式定时批次：P0/V0 存在 1 项确定缺陷，验证部分落账及重试均不破坏正式批次与既有问题
+            pipe.sync_running_batch_to_tracking_and_analytics(
+                factory,
+                run_key=f"r2-official-{qc_date}-{restricted}",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date=qc_date,
+                evaluation_cutoff=cutoff,
+                data_cutoff_time=cutoff,
+                trigger_mode="scheduled",
+                batch_job_id=f"r2-official-batch-{restricted}",
+                evaluated_rule_ids=[RULES_3[2][0]],
+                frozen_cases=[cases[0]],
+                items=[
+                    _make_item(
+                        inst=INST,
+                        pid="P0",
+                        vid="V0",
+                        rule_id=RULES_3[2][0],
+                        rule_name=RULES_3[2][1],
+                        source_doc=RULES_3[2][2],
+                        state="S02",
+                        conclusion="既有会诊缺陷",
+                    )
+                ],
+                failed_records=[],
+                tracking_service=tracking,
+                snapshot_store=store,
+            )
+
+            calls: list[str] = []
+
+            async def _eval_case(case, *args, **kwargs):
+                ref = case.ref
+                calls.append(ref.visit_id)
+                # 首次评估（V0）超时失败；后续评估（V1）成功
+                if len(calls) == 1:
+                    raise TimeoutError("synthetic timeout on V0")
+                return [
+                    _make_item(
+                        inst=ref.institute_id,
+                        pid=ref.patient_id,
+                        vid=ref.visit_id,
+                        rule_id=RULES_3[2][0],
+                        rule_name=RULES_3[2][1],
+                        source_doc=RULES_3[2][2],
+                        state="S01",
+                        conclusion="synthetic ok",
+                    )
+                ]
+
+            monkeypatch.setattr(workspace_router, "_evaluate_single_running_case", _eval_case)
+
+            orig_save = store.save_run_snapshots
+
+            def _faulty_save(*args, **kwargs):
+                if kwargs.get("institute_id") == "SYN_HOSP_02" and len(calls) == 2:
+                    raise RuntimeError("synthetic rollback")
+                return orig_save(*args, **kwargs)
+
+            monkeypatch.setattr(store, "save_run_snapshots", _faulty_save)
+
+            payload = {
+                "source_id": SRC,
+                "request_id": f"r2-partial-fault-{restricted}",
+                "record_refs": [
+                    {k: c[k] for k in ("institute_id", "patient_id", "visit_id")}
+                    for c in cases
+                ],
+                "rule_ids": [RULES_3[2][0]],
+                "evaluation_cutoff": cutoff,
+            }
+
+            with TestClient(app) as client:
+                # 第 1 次调用：组 1（V0 失败）落账成功，组 2（V1 成功）落账异常 -> 503 且如实提示部分分组已落账
+                r1 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                assert r1.status_code == 503
+                detail1 = str(r1.json().get("detail") or "")
+                assert "部分分组已落账" in detail1
+                assert "已落账 1 组" in detail1
+                assert "已整体回滚" not in detail1
+                if restricted:
+                    assert "synthetic rollback" not in detail1
+                assert calls == ["V0", "V1"]
+
+                # 同 request_id 篡改载荷必须仍被 409 拒绝（已落账组指纹保护有效）
+                r_conflict = client.post(
+                    "/api/v1/qc/running/jobs/manual",
+                    json={
+                        **payload,
+                        "record_refs": [payload["record_refs"][0]],
+                    },
+                )
+                assert r_conflict.status_code == 409
+
+                # 第 2 次调用（同 request_id 重试）：只补执行未落账的 V1，绝不重跑已落账的 V0，保留 1/2 partial_failed
+                r2 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                assert r2.status_code == 200
+                b2 = r2.json()
+                d2 = b2["data"]
+                assert calls == ["V0", "V1", "V1"]
+                assert d2["status"] == "partial_failed"
+                assert d2["completed_count"] == 1
+                assert d2["accepted_count"] == 2
+                assert d2["error_count"] == 1
+                assert d2["rejected_count"] == 0
+                assert d2["idempotent_replay"] is False
+                assert len(d2.get("errors") or []) == (0 if restricted else 1)
+                assert b2["message"] == d2["message"]
+                assert "部分完成" in d2["message"]
+                assert "1/2" in d2["message"]
+                assert "执行完成" not in d2["message"]
+
+                # 第 3 次调用（同 request_id 完整幂等重放）：零新执行，与第 2 次口径完全一致
+                r3 = client.post("/api/v1/qc/running/jobs/manual", json=payload)
+                assert r3.status_code == 200
+                b3 = r3.json()
+                d3 = b3["data"]
+                assert calls == ["V0", "V1", "V1"]
+                assert d3["status"] == "partial_failed"
+                assert d3["completed_count"] == 1
+                assert d3["accepted_count"] == 2
+                assert d3["error_count"] == 1
+                assert d3["rejected_count"] == 0
+                assert d3["idempotent_replay"] is True
+                assert len(d3.get("errors") or []) == (0 if restricted else 1)
+                assert b3["message"] == d3["message"]
+                assert "幂等重放" in d3["message"]
+                assert "部分完成" in d3["message"]
+                assert "1/2" in d3["message"]
+
+                # 核实正式批次与 P0/V0 既有缺陷未被破坏或覆盖
+                tr = client.get(
+                    "/api/v1/qc/running/records/V0/tracking",
+                    params={"source_id": SRC, "institute_id": INST, "patient_id": "P0", "qc_date": qc_date},
+                ).json()["data"]
+                assert tr["summary"]["current_open"] == 1
+                dash = client.get(
+                    "/api/v1/qc/running/analytics/dashboard",
+                    params={"source_id": SRC, "qc_date": qc_date},
+                ).json()["data"]
+                assert dash["overview"]["confirmed_issue_cases"] == 1
+                assert dash["overview"]["today_rectified_issues"] == 0
+        finally:
+            engine.dispose()

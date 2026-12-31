@@ -3644,28 +3644,60 @@ async def create_manual_running_qc_job(
                 detail="相同 request_id 对应的病例、规则或评价截止时间与原请求不一致，已拒绝幂等重放",
             )
 
-    def _extract_single_replay_payload(existing_run: Mapping[str, Any]) -> dict[str, Any]:
+    def _extract_single_replay_payload(
+        existing_run: Mapping[str, Any],
+        *,
+        apply_redaction: bool = True,
+    ) -> dict[str, Any]:
         _assert_replay_owner_and_fingerprint(existing_run)
         ex_summary = existing_run.get("summary") if isinstance(existing_run.get("summary"), Mapping) else {}
         stored_resp = ex_summary.get("manual_response")
+        ex_snaps = [c for c in (ex_summary.get("case_snapshots") or []) if isinstance(c, Mapping)]
         if isinstance(stored_resp, Mapping):
             replayed = dict(stored_resp)
             replayed["idempotent_replay"] = True
-            if restricted_viewer:
-                replayed["errors"] = []
+            raw_executed = list(replayed.get("executed_cases") or [])
+            raw_errors = list(replayed.get("errors") or [])
+            raw_blocked = list(replayed.get("blocked_cases") or [])
+            raw_rejected = list(replayed.get("rejected") or [])
             replayed_status = _safe_str(
                 replayed.get("status") or existing_run.get("task_status"),
                 default="completed",
             )
-            replayed_completed = int(replayed.get("completed_count") or 0)
-            replayed_errors = int(replayed.get("error_count") or 0)
-            replayed_accepted = int(
-                replayed.get("accepted_count")
+            replayed_completed = (
+                int(replayed["completed_count"])
+                if replayed.get("completed_count") is not None
+                else len(raw_executed)
+            )
+            replayed_errors = (
+                int(replayed["error_count"])
+                if replayed.get("error_count") is not None
+                else len(raw_errors)
+            )
+            replayed_accepted = (
+                int(replayed["accepted_count"])
                 if replayed.get("accepted_count") is not None
                 else (replayed_completed + replayed_errors)
             )
-            replayed_rejected = int(replayed.get("rejected_count") or 0)
+            replayed_rejected = (
+                int(replayed["rejected_count"])
+                if replayed.get("rejected_count") is not None
+                else len(raw_blocked)
+            )
+            replayed["run_id"] = _safe_str(replayed.get("run_id") or existing_run.get("id"))
+            replayed["run_key"] = _safe_str(replayed.get("run_key") or existing_run.get("run_key"))
             replayed["status"] = replayed_status
+            replayed["accepted_count"] = replayed_accepted
+            replayed["completed_count"] = replayed_completed
+            replayed["executed_count"] = replayed_completed
+            replayed["error_count"] = replayed_errors
+            replayed["rejected_count"] = replayed_rejected
+            replayed["blocked_count"] = replayed_rejected
+            replayed["executed_cases"] = raw_executed
+            replayed["results"] = raw_executed
+            replayed["blocked_cases"] = raw_blocked
+            replayed["rejected"] = raw_rejected
+            replayed["errors"] = [] if (apply_redaction and restricted_viewer) else raw_errors
             replayed["message"] = _build_manual_recheck_message(
                 status=replayed_status,
                 accepted_count=replayed_accepted,
@@ -3675,7 +3707,6 @@ async def create_manual_running_qc_job(
                 idempotent_replay=True,
             )
             return replayed
-        ex_snaps = [c for c in (ex_summary.get("case_snapshots") or []) if isinstance(c, Mapping)]
         ex_completed = [c for c in ex_snaps if _safe_str(c.get("qc_status")).lower() == "completed"]
         ex_failed = [c for c in ex_snaps if _safe_str(c.get("qc_status")).lower() != "completed"]
         ex_job_id = _safe_str(existing_run.get("batch_job_id")) or f"manual-running-{_safe_str(existing_run.get('id'))[:12]}"
@@ -3712,18 +3743,85 @@ async def create_manual_running_qc_job(
             ),
         }
 
-    def _merge_replay_responses(existing_runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        parts = [_extract_single_replay_payload(r) for r in existing_runs]
-        if len(parts) == 1:
-            return parts[0]
+    def _merge_replay_responses(
+        existing_runs: Sequence[Mapping[str, Any]],
+        *,
+        idempotent_replay: bool = True,
+    ) -> dict[str, Any]:
+        # 严格先按已落账分组去重并以权威落账状态与计数汇总，最后再按权限脱敏 errors 明细
+        raw_parts = [_extract_single_replay_payload(r, apply_redaction=False) for r in existing_runs]
+        dedup_parts: list[dict[str, Any]] = []
+        seen_group_keys: set[str] = set()
+        for part in raw_parts:
+            gkey = _safe_str(part.get("run_id")) or _safe_str(part.get("run_key")) or f"idx:{len(dedup_parts)}"
+            if gkey in seen_group_keys:
+                continue
+            seen_group_keys.add(gkey)
+            dedup_parts.append(part)
+
+        if len(dedup_parts) == 1:
+            single = dict(dedup_parts[0])
+            single["idempotent_replay"] = idempotent_replay
+            single["errors"] = [] if restricted_viewer else list(single.get("errors") or [])
+            single["message"] = _build_manual_recheck_message(
+                status=_safe_str(single.get("status"), default="completed"),
+                accepted_count=int(single.get("accepted_count") or 0),
+                completed_count=int(single.get("completed_count") or 0),
+                error_count=int(single.get("error_count") or 0),
+                rejected_count=int(single.get("rejected_count") or 0),
+                idempotent_replay=idempotent_replay,
+            )
+            return single
+
         merged_executed: list[dict[str, Any]] = []
         merged_errors: list[dict[str, Any]] = []
         merged_blocked: list[dict[str, Any]] = []
         merged_rejected: list[dict[str, Any]] = []
+        seen_exec_keys: set[tuple[str, str, str]] = set()
+        seen_err_keys: set[tuple[str, str, str, str]] = set()
         seen_blocked_keys: set[tuple[str, str, str]] = set()
-        for part in parts:
-            merged_executed.extend(part.get("executed_cases") or [])
-            merged_errors.extend(part.get("errors") or [])
+
+        merged_completed = 0
+        merged_error_count = 0
+        merged_accepted = 0
+        part_statuses: list[str] = []
+
+        for part in dedup_parts:
+            p_completed = int(part.get("completed_count") or 0)
+            p_errors = int(part.get("error_count") or 0)
+            p_accepted = int(
+                part["accepted_count"]
+                if part.get("accepted_count") is not None
+                else (p_completed + p_errors)
+            )
+            merged_completed += p_completed
+            merged_error_count += p_errors
+            merged_accepted += max(p_accepted, p_completed + p_errors)
+            part_statuses.append(_safe_str(part.get("status"), default="completed").lower())
+
+            for ex_item in part.get("executed_cases") or []:
+                ref_d = ex_item.get("record_ref") if isinstance(ex_item, Mapping) else {}
+                ek = (
+                    _safe_str((ref_d or {}).get("institute_id")),
+                    _safe_str((ref_d or {}).get("patient_id")),
+                    _safe_str((ref_d or {}).get("visit_id")),
+                )
+                if not any(ek) or ek not in seen_exec_keys:
+                    if any(ek):
+                        seen_exec_keys.add(ek)
+                    merged_executed.append(ex_item)
+            for err_item in part.get("errors") or []:
+                ref_d = err_item.get("record_ref") if isinstance(err_item, Mapping) else {}
+                rk = (
+                    _safe_str((ref_d or {}).get("institute_id")),
+                    _safe_str((ref_d or {}).get("patient_id")),
+                    _safe_str((ref_d or {}).get("visit_id")),
+                    _safe_str(err_item.get("error")) if isinstance(err_item, Mapping) else "",
+                )
+                if not any(rk) or rk not in seen_err_keys:
+                    if any(rk):
+                        seen_err_keys.add(rk)
+                    merged_errors.append(err_item)
             for b in part.get("blocked_cases") or []:
                 ref_d = b.get("record_ref") if isinstance(b, Mapping) else {}
                 bk = (
@@ -3737,28 +3835,36 @@ async def create_manual_running_qc_job(
             for rj in part.get("rejected") or []:
                 if rj not in merged_rejected:
                     merged_rejected.append(rj)
-        merged_status = (
-            "completed"
-            if not merged_errors
-            else ("partial_failed" if merged_executed else "failed")
+
+        merged_accepted = max(merged_accepted, merged_completed + merged_error_count)
+        merged_rejected_count = max(
+            len(merged_blocked),
+            max((int(p.get("rejected_count") or 0) for p in dedup_parts), default=0),
         )
-        merged_accepted = len(merged_executed) + len(merged_errors)
-        merged_completed = len(merged_executed)
-        merged_rejected_count = len(merged_blocked)
+        if merged_error_count > 0 or any(st in {"failed", "partial_failed"} for st in part_statuses):
+            merged_status = "partial_failed" if merged_completed > 0 else "failed"
+        else:
+            merged_status = "completed"
+
         merged_message = _build_manual_recheck_message(
             status=merged_status,
             accepted_count=merged_accepted,
             completed_count=merged_completed,
-            error_count=len(merged_errors),
+            error_count=merged_error_count,
             rejected_count=merged_rejected_count,
-            idempotent_replay=True,
+            idempotent_replay=idempotent_replay,
         )
-        head = parts[0]
+        head = dedup_parts[0]
         return {
             **head,
-            "idempotent_replay": True,
+            "idempotent_replay": idempotent_replay,
             "status": merged_status,
-            "is_trial": any(bool(p.get("is_trial")) for p in parts),
+            "is_trial": any(bool(p.get("is_trial")) for p in dedup_parts),
+            "evaluation_cutoff": (
+                merged_executed[0]["evaluation_cutoff"]
+                if merged_executed and isinstance(merged_executed[0], Mapping) and merged_executed[0].get("evaluation_cutoff")
+                else _safe_str(head.get("evaluation_cutoff"), default=default_cutoff)
+            ),
             "accepted_count": merged_accepted,
             "completed_count": merged_completed,
             "rejected_count": merged_rejected_count,
@@ -3766,16 +3872,17 @@ async def create_manual_running_qc_job(
             "results": merged_executed,
             "executed_count": merged_completed,
             "blocked_count": merged_rejected_count,
-            "error_count": len(merged_errors),
+            "error_count": merged_error_count,
             "executed_cases": merged_executed,
             "blocked_cases": merged_blocked,
             "errors": [] if restricted_viewer else merged_errors,
             "message": merged_message,
         }
 
-    # A2：request_id 幂等去重预检（校验主体与负载指纹；同主体同负载合并重放，负载冲突返回 409）
-    if norm_request_id and prepared_eligible:
-        candidate_groups: list[tuple[str, str]] = []
+    # A2：request_id 幂等去重预检（校验主体与负载指纹；全组已落账直接合并重放，部分分组已落账时保留原组并仅补跑未落账分组）
+    candidate_groups: list[tuple[str, str]] = []
+    pre_existing_runs_by_group: dict[tuple[str, str], dict[str, Any]] = {}
+    if prepared_eligible:
         for ref, _rec, _rs, pre_snap in prepared_eligible:
             cand_as_of = _safe_str(
                 (pre_snap or {}).get("as_of") if isinstance(pre_snap, Mapping) else "",
@@ -3784,7 +3891,7 @@ async def create_manual_running_qc_job(
             cand_key = (ref.institute_id, cand_as_of[:10])
             if cand_key not in candidate_groups:
                 candidate_groups.append(cand_key)
-        existing_runs_for_req: list[dict[str, Any]] = []
+    if norm_request_id and candidate_groups:
         for c_inst, c_date in candidate_groups:
             ex_run = await run_in_threadpool(
                 tracking.get_daily_run_by_run_key,
@@ -3792,18 +3899,29 @@ async def create_manual_running_qc_job(
             )
             if ex_run is not None:
                 _assert_replay_owner_and_fingerprint(ex_run)
-                existing_runs_for_req.append(ex_run)
-        if existing_runs_for_req and len(existing_runs_for_req) == len(candidate_groups):
-            replay_payload = _merge_replay_responses(existing_runs_for_req)
+                pre_existing_runs_by_group[(c_inst, c_date)] = ex_run
+        if pre_existing_runs_by_group and len(pre_existing_runs_by_group) == len(candidate_groups):
+            replay_payload = _merge_replay_responses(
+                [pre_existing_runs_by_group[gk] for gk in candidate_groups],
+                idempotent_replay=True,
+            )
             return success_response(
                 data=replay_payload,
                 message=_safe_str(replay_payload.get("message")),
                 trace_id=get_trace_id(request),
             )
 
-    # A2 Phase 1（事务外执行）：严格禁止将 LLM / 规则执行包入数据库长事务
+    # A2 Phase 1（事务外执行）：严格禁止将 LLM / 规则执行包入数据库长事务；
+    # 部分分组已落账后以同 request_id 重试时，跳过已落账分组避免重复执行与结果漂移。
     group_eval_outcomes: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for ref, rec, roster_status, pre_snap in prepared_eligible:
+        if norm_request_id and pre_existing_runs_by_group:
+            cand_as_of = _safe_str(
+                (pre_snap or {}).get("as_of") if isinstance(pre_snap, Mapping) else "",
+                default=default_cutoff,
+            )
+            if (ref.institute_id, cand_as_of[:10]) in pre_existing_runs_by_group:
+                continue
         is_trial = not bool(rec.get("verified_inpatient"))
         try:
             from ..services.running_qc import load_running_case
@@ -3912,7 +4030,7 @@ async def create_manual_running_qc_job(
                 }
             )
 
-    if not group_eval_outcomes and blocked_cases:
+    if not group_eval_outcomes and not pre_existing_runs_by_group and blocked_cases:
         raise HTTPException(
             status_code=422,
             detail={
@@ -3946,7 +4064,8 @@ async def create_manual_running_qc_job(
     primary_run_id: Optional[str] = None
     primary_run_key: Optional[str] = None
     primary_job_id: Optional[str] = None
-    replayed_runs: list[dict[str, Any]] = []
+    final_runs_by_group: dict[tuple[str, str], dict[str, Any]] = dict(pre_existing_runs_by_group)
+    newly_persisted_groups = 0
 
     for (inst_id, group_qc_date), outcomes in group_eval_outcomes.items():
         group_run_key = _build_manual_run_key(inst_id, group_qc_date)
@@ -4376,34 +4495,58 @@ async def create_manual_running_qc_job(
         try:
             tx_res = await run_in_threadpool(_persist_manual_group_atomic)
         except Exception as persist_exc:
-            logger.error("手动运行质控原子落账事务失败并已整体回滚", exc_info=True)
-            raise HTTPException(
-                status_code=503,
-                detail=(
+            logger.error("手动运行质控原子落账事务失败并已回滚当前分组", exc_info=True)
+            already_persisted_count = len(final_runs_by_group)
+            if already_persisted_count > 0:
+                partial_hint = (
+                    f"手动运行质控部分分组已落账（已落账 {already_persisted_count} 组，"
+                    "其余分组落账失败并已回滚，可使用相同 request_id 安全重试补齐未落账分组）"
+                )
+                detail_msg = (
+                    partial_hint
+                    if restricted_viewer
+                    else f"{partial_hint}: {str(persist_exc)[:160]}"
+                )
+            else:
+                detail_msg = (
                     "手动运行质控落账事务失败，已整体回滚"
                     if restricted_viewer
                     else f"手动运行质控落账事务失败，已整体回滚: {str(persist_exc)[:160]}"
-                ),
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=detail_msg,
             ) from persist_exc
 
         if tx_res.get("replayed"):
             replayed_run = tx_res["existing_run"]
             _assert_replay_owner_and_fingerprint(replayed_run)
-            replayed_runs.append(replayed_run)
+            final_runs_by_group[(inst_id, group_qc_date)] = replayed_run
             continue
+        newly_persisted_groups += 1
+        final_runs_by_group[(inst_id, group_qc_date)] = tx_res["saved_run"]
         executed_cases.extend(tx_res.get("executed_cases") or [])
 
-    if replayed_runs and len(replayed_runs) == len(group_eval_outcomes):
-        replay_payload = _merge_replay_responses(replayed_runs)
+    ordered_group_keys: list[tuple[str, str]] = []
+    for gk in candidate_groups:
+        if gk in final_runs_by_group and gk not in ordered_group_keys:
+            ordered_group_keys.append(gk)
+    for gk in final_runs_by_group.keys():
+        if gk not in ordered_group_keys:
+            ordered_group_keys.append(gk)
+
+    if ordered_group_keys:
+        ordered_final_runs = [final_runs_by_group[gk] for gk in ordered_group_keys]
+        is_full_replay = newly_persisted_groups == 0
+        final_payload = _merge_replay_responses(
+            ordered_final_runs,
+            idempotent_replay=is_full_replay,
+        )
         return success_response(
-            data=replay_payload,
-            message=_safe_str(replay_payload.get("message")),
+            data=final_payload,
+            message=_safe_str(final_payload.get("message")),
             trace_id=get_trace_id(request),
         )
-    if replayed_runs:
-        for r_run in replayed_runs:
-            r_part = _extract_single_replay_payload(r_run)
-            executed_cases.extend(r_part.get("executed_cases") or [])
 
     final_run_id = primary_run_id or run_uuid
     final_job_id = primary_job_id or f"manual-running-{final_run_id[:12]}"
