@@ -88,7 +88,7 @@
               <span v-if="patient.attending_doctor"> · {{ patient.attending_doctor }}</span>
             </div>
             <div class="rqa-patient-card__meta">
-              最长持续 {{ patient.max_age_days }} 天 · 涉及 {{ patient.rule_ids.length }} 条规则
+              距最早发现 {{ patient.max_age_days }} 天 · 涉及 {{ patient.rule_ids.length }} 条规则
             </div>
           </button>
         </div>
@@ -128,7 +128,7 @@
                   class="rqa-pill"
                   :class="issue.aging_bucket === 'over_7d' ? 'rqa-pill--danger' : 'rqa-pill--warning'"
                 >
-                  {{ issue.aging_bucket_label }}（{{ issue.age_days }}天）
+                  {{ issue.aging_bucket_label }}（距首次发现 {{ issue.age_days }} 天）
                 </span>
                 <span
                   v-if="issue.historical_timeliness_defect && (issue.issue_state === 'rectified' || issue.missing_doc_resolved)"
@@ -256,7 +256,7 @@ const displayedIssues = computed(() => {
 
 function stateLabel(state: string): string {
   const map: Record<string, string> = {
-    new: '今日新增',
+    new: '当日新增',
     recurred: '复发新增',
     persisting: '持续未整改',
     rectified: '已整改',

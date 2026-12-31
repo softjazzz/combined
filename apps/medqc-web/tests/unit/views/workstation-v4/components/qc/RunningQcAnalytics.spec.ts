@@ -527,6 +527,8 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('66.7%')
+    expect(wrapper.get('[data-testid="rqa-overview-kpis"]').text()).toContain('4/6')
+    expect(wrapper.get('[data-testid="rqa-kpi-issue-cases"]').text()).toContain('3/5')
     expect(wrapper.text()).toContain('未核实科室归属（不参与排名）')
     expect(wrapper.find('[data-testid="rqa-aging-over_7d"]').text()).toContain('超过7天')
     expect(wrapper.find('[data-testid="rqa-drill-evidence"]').text()).toContain('术前小结仅记录拟行手术名称')
@@ -553,6 +555,12 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     expect(wrapper.text()).toContain('每日正式批次')
     expect(wrapper.text()).toContain('手动补充复查')
     expect(wrapper.text()).toContain('不重复计入')
+    const only = wrapper.get('[data-testid="running-qc-official-only"]')
+    await only.setValue(true)
+    expect(wrapper.get('tbody').text()).toContain('每日正式批次')
+    expect(wrapper.get('tbody').text()).not.toContain('手动补充复查')
+    await only.setValue(false)
+    expect(wrapper.get('tbody').text()).toContain('手动补充复查')
 
     await wrapper.find('[data-testid="running-qc-task-inspect-2026-04-08"]').trigger('click')
     expect(wrapper.emitted('inspect-date')?.[0]).toEqual(['2026-04-08'])

@@ -1,9 +1,15 @@
 <template>
-  <div class="qc-record-result-list-view running-qc-refined running-qc-apple">
+  <div
+    class="qc-record-result-list-view running-qc-refined running-qc-apple"
+    :class="{ 'is-running-workspace': runningWorkspaceActive }"
+  >
     <!-- 页头：眉标 + 大标题；右侧视图切换与“质控所选” -->
-    <section class="qc-record-result-list-view__header mq-page-head">
+    <section
+      ref="pageHeader"
+      class="qc-record-result-list-view__header mq-page-head"
+    >
       <div class="mq-page-head__copy">
-        <span class="mq-page-eyebrow">质控作业 · 泸县0609质控点</span>
+        <span class="mq-page-eyebrow">{{ runningWorkspaceActive ? runningScopeLabel : '质控作业 · 泸县0609质控点' }}</span>
         <h1 class="mq-page-title">
           {{ pageTitle
           }}<span
@@ -86,6 +92,7 @@
         >
           <button
             v-if="runningWorkspaceActive"
+            v-show="selectedCount > 0"
             type="button"
             class="qc-run-selected-control__trigger mq-btn mq-btn--primary"
             data-testid="run-selected-qc-trigger"
@@ -118,7 +125,7 @@
       :loading="runningOverviewLoading"
       :confirmed-results-only="confirmedResultsOnly"
       :can-manage-schedule="canManageRunningSchedule"
-      :can-view-schedule="canViewRunningSchedule"
+      :can-view-schedule="canViewRunningSchedule && !isDoctorOnlyRole"
       @schedule-updated="handleRunningScheduleUpdated"
     />
 
@@ -190,6 +197,7 @@
       class="qc-record-result-list-view__running-workbench"
     >
       <RunningQcTaskRecordsTab
+        :can-view-schedule="canViewRunningSchedule && !isDoctorOnlyRole"
         :source-id="sourceId"
         :confirmed-results-only="confirmedResultsOnly"
         :refresh-token="runningWorkbenchRefreshToken"
@@ -567,7 +575,7 @@
 <script setup lang="ts">
 import { Alert, Button, Empty, Input, Pagination, RangePicker, Select, Spin } from 'ant-design-vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
-import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ChevronDown, Download } from 'lucide-vue-next'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
@@ -680,6 +688,11 @@ const isDoctorOnlyRole = computed(() => {
       ),
     )
   )
+})
+const runningScopeLabel = computed(() => {
+  if (isDoctorOnlyRole.value) return '临床医生 · 我的病历'
+  if (readonlyDepartmentMode.value) return (lockedDepartment.value || '本科室') + ' · 科室质控'
+  return '质控作业 · 运行质控'
 })
 const canViewRunningSchedule = computed(() => {
   const roles = normalizedEffectiveRoles.value
@@ -1453,19 +1466,24 @@ function setActiveView(nextView: 'records' | 'analysis') {
   activeView.value = nextView
 }
 
+const pageHeader = ref<HTMLElement | null>(null)
+function revealRunningHeader() {
+  void nextTick(() => pageHeader.value?.scrollIntoView?.({ block: 'start' }))
+}
+
 function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
   if (activeRunningTab.value === nextTab) return
   clearSelection()
   activeRunningTab.value = nextTab
+  revealRunningHeader()
   if (nextTab === 'results') {
     activeView.value = 'records'
   }
 }
 
 function handleInspectRunningTaskDate(qcDate: string) {
-  clearSelection()
   runningAnalyticsTargetDate.value = qcDate
-  activeRunningTab.value = 'analytics'
+  setActiveRunningTab('analytics')
 }
 
 watch(sourceId, (nextSourceId) => {
@@ -2146,4 +2164,16 @@ function closeResultDrawer() {
 
 <style scoped>
 @import './styles/running-qc-refined.css';
+
+.running-qc-refined.is-running-workspace {
+  gap: var(--mq-space-3);
+}
+
+.is-running-workspace .review-workbench-task-status:empty {
+  display: none;
+}
+
+.is-running-workspace .mq-page-head {
+  scroll-margin-top: var(--mq-space-3);
+}
 </style>

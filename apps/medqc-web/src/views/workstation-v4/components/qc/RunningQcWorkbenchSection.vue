@@ -75,6 +75,43 @@
           />
         </div>
 
+        <div class="running-qc-filter-actions">
+          <button
+            type="button"
+            class="mq-btn"
+            data-testid="running-qc-advanced-toggle"
+            :aria-expanded="showAdvancedFilters"
+            @click="showAdvancedFilters = !showAdvancedFilters"
+          >
+            {{ showAdvancedFilters ? '收起筛选' : '更多筛选' }}{{ extraFilterCount ? ' (' + extraFilterCount + ')' : '' }}
+          </button>
+          <button
+            type="button"
+            class="mq-btn mq-btn--primary"
+            :disabled="loading"
+            data-testid="running-qc-filter-query"
+            @click="applyFilters"
+          >
+            查询
+          </button>
+          <button
+            type="button"
+            class="mq-btn"
+            :disabled="loading"
+            data-testid="running-qc-filter-reset"
+            @click="resetFilters"
+          >
+            重置
+          </button>
+        </div>
+      </div>
+
+      <!-- 低频筛选仅折叠展示，已选条件继续生效。 -->
+      <div
+        v-if="showAdvancedFilters"
+        class="running-qc-advanced-filters"
+        data-testid="running-qc-advanced-filters"
+      >
         <div class="running-qc-filter-item running-qc-filter-item--rule">
           <span class="running-qc-filter-label">质控规则</span>
           <Select
@@ -98,52 +135,6 @@
           />
         </div>
 
-        <div class="running-qc-filter-actions">
-          <button
-            type="button"
-            class="mq-btn"
-            data-testid="running-qc-advanced-toggle"
-            :aria-expanded="showAdvancedFilters"
-            @click="showAdvancedFilters = !showAdvancedFilters"
-          >
-            {{ showAdvancedFilters ? '收起更多' : '入院/住院天数' }}
-          </button>
-          <button
-            type="button"
-            class="mq-btn mq-btn--primary"
-            :disabled="loading"
-            data-testid="running-qc-filter-query"
-            @click="applyFilters"
-          >
-            查询
-          </button>
-          <button
-            type="button"
-            class="mq-btn"
-            :disabled="loading"
-            data-testid="running-qc-filter-reset"
-            @click="resetFilters"
-          >
-            重置
-          </button>
-          <button
-            type="button"
-            class="mq-btn"
-            :disabled="loading"
-            data-testid="running-qc-filter-refresh"
-            @click="refreshRecords"
-          >
-            刷新
-          </button>
-        </div>
-      </div>
-
-      <!-- 可选展开：入院日期与住院天数（绝不默认截断长期住院患者） -->
-      <div
-        v-if="showAdvancedFilters"
-        class="running-qc-advanced-filters"
-        data-testid="running-qc-advanced-filters"
-      >
         <div
           class="running-qc-filter-item"
           style="flex: 0 1 260px"
@@ -185,7 +176,7 @@
         </div>
 
         <span class="running-qc-advanced-filters__note">
-          默认不限制入院日期，确保长期住院患者（含超过40天静默在院病历）全部纳入视图。
+          留空可查看全部住院天数的病历。
         </span>
       </div>
     </div>
@@ -193,13 +184,22 @@
     <!-- 手动复查反馈提示条 -->
     <div
       v-if="recheckBanner.text"
+      ref="recheckNotice"
       class="running-qc-banner"
       :class="recheckBanner.tone === 'error' ? 'running-qc-banner--danger' : recheckBanner.tone === 'warning' ? 'running-qc-banner--warning' : 'running-qc-banner--info'"
-      role="status"
+      :role="recheckBanner.tone === 'error' ? 'alert' : 'status'"
       data-testid="running-qc-recheck-banner"
     >
       <span class="running-qc-banner__badge">手动复查</span>
       <span class="running-qc-banner__body">{{ recheckBanner.text }}</span>
+      <button
+        class="running-qc-link-btn"
+        type="button"
+        aria-label="关闭复查提示"
+        @click="recheckBanner.text = ''"
+      >
+        关闭
+      </button>
     </div>
 
     <!-- 高可读性病历结果列表 -->
@@ -207,7 +207,7 @@
       <div class="running-qc-list-head">
         <div class="running-qc-list-head__left">
           <h2 class="running-qc-list-head__title">
-            在院病历运行质控结果
+            {{ isDoctorOnly ? '我的病历' : readonlyDepartmentMode ? '科室病历' : '病历列表' }}
           </h2>
           <span
             class="running-qc-list-head__count"
@@ -233,6 +233,27 @@
         </div>
 
         <div class="running-qc-list-head__right">
+          <label
+            v-if="isDoctorOnly || readonlyDepartmentMode"
+            class="running-qc-issues-only"
+          >
+            <input
+              type="checkbox"
+              :checked="filters.issueStatus === 'has_issues'"
+              data-testid="running-qc-issues-only"
+              @change="toggleIssuesOnly"
+            >
+            只看有问题病历
+          </label>
+          <button
+            type="button"
+            class="mq-btn"
+            :disabled="loading"
+            data-testid="running-qc-filter-refresh"
+            @click="refreshRecords"
+          >
+            刷新
+          </button>
           <button
             v-if="!readonlyDepartmentMode"
             type="button"
@@ -741,7 +762,7 @@
                   <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.current_open }}</strong>
                 </div>
                 <div class="running-qc-tracking__stat">
-                  <span class="running-qc-tracking__stat-label">{{ trackingData.is_historical_view ? '当日新增' : '今日新增' }}</span>
+                  <span class="running-qc-tracking__stat-label">当日新增</span>
                   <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.new_count }}</strong>
                 </div>
                 <div class="running-qc-tracking__stat">
@@ -808,7 +829,10 @@
                         v-if="track.status === 'persisting'"
                         class="running-qc-pill running-qc-pill--warning"
                       >
-                        连续 {{ Math.max(1, track.consecutive_days || 1) }} 天 · 不重复扣分
+                        <template v-if="track.consecutive_days > 0">
+                          连续检出 {{ track.consecutive_days }} 个质控日 ·
+                        </template>
+                        不重复扣分
                       </span>
                       <span
                         v-if="
@@ -838,7 +862,6 @@
 
                   <div class="running-qc-track-card__meta">
                     <span v-if="track.source_document">来源文书：{{ track.source_document }}</span>
-                    <span v-if="track.issue_object_key">缺陷对象：{{ track.issue_object_key }}</span>
                     <span>首次发现：{{ formatRunningQcTimestamp(track.first_seen_at) || track.first_seen_date || '—' }}</span>
                     <span>最近复核：{{ formatRunningQcTimestamp(track.last_checked_at) || track.last_checked_date || '—' }}</span>
                     <span v-if="track.rectified_at">整改确认：{{ formatRunningQcTimestamp(track.rectified_at) }}</span>
@@ -1050,7 +1073,7 @@ const ROSTER_STATUS_FILTER_OPTIONS = [
 const issueStatusOptions = computed(() => [
   { value: '', label: '全部状态' },
   { value: 'has_issues', label: '存在确定问题' },
-  { value: 'new', label: '今日新增' },
+  { value: 'new', label: '当日新增' },
   { value: 'persisting', label: '持续存在' },
   { value: 'rectified', label: '当日已整改' },
   { value: 'incomplete', label: '未完成/部分完成' },
@@ -1084,6 +1107,12 @@ const filters = reactive<{
 })
 
 const showAdvancedFilters = ref(false)
+const extraFilterCount = computed(() => [
+  filters.ruleId,
+  filters.rosterStatus,
+  filters.admissionRange?.some(Boolean),
+  filters.minLosDays != null || filters.maxLosDays != null,
+].filter(Boolean).length)
 const loading = ref(false)
 const loadError = ref('')
 const currentPage = ref(1)
@@ -1341,10 +1370,16 @@ function emitFilterScope() {
 }
 
 function applyFilters() {
+  recheckBanner.text = ''
   clearSelection()
   currentPage.value = 1
   emitFilterScope()
   void loadRecords(1, pageSize.value)
+}
+
+function toggleIssuesOnly() {
+  filters.issueStatus = filters.issueStatus === 'has_issues' ? '' : 'has_issues'
+  applyFilters()
 }
 
 function handleKeywordInputChange(event: Event) {
@@ -1444,10 +1479,15 @@ function clearSelection() {
 const recheckModalOpen = ref(false)
 const recheckSubmitting = ref(false)
 const recheckTargetItems = ref<RunningRecordItem[]>([])
+const recheckNotice = ref<HTMLElement | null>(null)
 const recheckBanner = reactive<{ tone: 'info' | 'warning' | 'error'; text: string }>({
   tone: 'info',
   text: '',
 })
+
+watch(() => recheckBanner.text, (text) => {
+  if (text) recheckNotice.value?.scrollIntoView?.({ block: 'nearest' })
+}, { flush: 'post' })
 
 const recheckEligibility = computed(() =>
   evaluateManualRecheckEligibility(recheckTargetItems.value),
@@ -1455,6 +1495,7 @@ const recheckEligibility = computed(() =>
 
 function openRecheckModal(items: RunningRecordItem[]) {
   if (props.readonlyDepartmentMode || items.length === 0) return
+  recheckBanner.text = ''
   recheckTargetItems.value = items.slice()
   recheckModalOpen.value = true
 }
@@ -1488,28 +1529,28 @@ async function confirmManualRecheck() {
       recheckBanner.text = res.message || '发起手动复查失败，请稍后重试。'
       return
     }
-    const accepted = res.data.accepted_count ?? eligible.length
-    const completed = res.data.completed_count ?? accepted
-    const serverRejected = res.data.rejected_count ?? res.data.rejected?.length ?? 0
-    const totalRejected = blocked.length + serverRejected
-    const status = String(res.data.status || '').trim().toLowerCase()
-    if (status === 'failed' || (accepted > 0 && completed === 0)) {
+    // 旧接口在执行失败时也会返回“执行完成”，展示仅使用结构化回执。
+    const { accepted_count: accepted, completed_count: completed } = res.data
+    const rejected = blocked.length + (res.data.rejected_count ?? res.data.rejected?.length ?? 0)
+    const status = res.data.status
+    const progress = completed != null && accepted != null ? `，完成 ${completed}/${accepted} 份` : ''
+    if (status === 'rejected' || accepted === 0) {
       recheckBanner.tone = 'error'
-      recheckBanner.text =
-        res.data.message ||
-        `手动复查执行失败（0/${accepted} 份完成，未计入已完成复查），当日冻结结果与前次有效复查保持不变。`
-    } else if (status === 'partial_failed' || completed < accepted) {
-      const failedCount = Math.max(0, accepted - completed)
+      recheckBanner.text = '未受理，请核对所选病历。'
+    } else if (status === 'failed' || (accepted != null && completed === 0)) {
+      recheckBanner.tone = 'error'
+      recheckBanner.text = `执行失败${progress}，请查看任务记录后重试。`
+    } else if (status === 'partial_failed' || (accepted != null && completed != null && completed < accepted)) {
       recheckBanner.tone = 'warning'
-      recheckBanner.text =
-        res.data.message ||
-        `手动复查部分完成：已完成 ${completed} 份，失败 ${failedCount} 份（失败病例未计入已完成复查）${totalRejected > 0 ? `，已自动拦截 ${totalRejected} 份` : ''}。`
+      recheckBanner.text = `部分完成${progress}，请在任务记录中核对未完成病历。`
+    } else if (status === 'completed' && completed != null && completed === accepted) {
+      recheckBanner.tone = rejected ? 'warning' : 'info'
+      recheckBanner.text = `复查成功${progress}，当日冻结统计保持不变。`
     } else {
-      recheckBanner.tone = totalRejected > 0 ? 'warning' : 'info'
-      recheckBanner.text =
-        res.data.message ||
-        `已提交 ${accepted} 份在院病历手动复查${totalRejected > 0 ? `（已自动拦截 ${totalRejected} 份非可运行病历）` : ''}，结果已同步刷新。`
+      recheckBanner.tone = 'warning'
+      recheckBanner.text = '尚未确认复查结果，请查看任务记录。'
     }
+    if (rejected > 0) recheckBanner.text += ` 未受理 ${rejected} 份。`
     clearSelection()
     emit('recheck-completed')
     void loadRecords(currentPage.value, pageSize.value)
@@ -1529,7 +1570,7 @@ let trackingAbortController: AbortController | undefined
 
 const trackingTabs = computed(() => [
   { value: 'all' as const, label: '全部' },
-  { value: 'new' as const, label: '今日新增' },
+  { value: 'new' as const, label: '当日新增' },
   { value: 'persisting' as const, label: '历史持续' },
   { value: 'rectified' as const, label: '已整改' },
   ...(!props.confirmedResultsOnly ? [{ value: 'unverifiable' as const, label: '暂无法复核' }] : []),
@@ -1554,7 +1595,7 @@ const visibleSubsequentTracks = computed<RunningIssueTrackItem[]>(() => {
 function trackStatusLabel(status: string): string {
   switch (status) {
     case 'new':
-      return '今日新增'
+      return '当日新增'
     case 'persisting':
       return '历史持续'
     case 'rectified':
@@ -1622,7 +1663,8 @@ function closeTrackingDrawer() {
 
 watch(
   () => [props.sourceId, props.refreshToken] as const,
-  () => {
+  ([sourceId], previous) => {
+    if (sourceId !== previous?.[0]) recheckBanner.text = ''
     clearSelection()
     void loadRecords(1, pageSize.value)
   },
