@@ -616,6 +616,38 @@ describe('Running QC V7.1 Workbench', () => {
     expect(wrapper.text()).not.toContain('HIGH')
   })
 
+  it('提交遇到 503 时沿用原请求继续，收到明确结果后新复查另取编号', async () => {
+    const wrapper = mount(RunningQcWorkbenchSection, {
+      props: { sourceId: 'independent_cdm', confirmedResultsOnly: false, readonlyDepartmentMode: false },
+      global: { stubs: { AModal: ModalStub, Modal: ModalStub } },
+    })
+    mountedWrappers.push(wrapper)
+    await flushPromises()
+    const open = async () => {
+      await wrapper.get('input[aria-label="选择运行病历 陈长住"]').setValue(true)
+      await wrapper.get('[data-testid="running-qc-batch-recheck"]').trigger('click')
+      await flushPromises()
+    }
+    const submit = async () => {
+      await wrapper.get('[data-testid="running-qc-recheck-confirm"]').trigger('click')
+      await flushPromises()
+    }
+    await open()
+    apiMocks.request.mockRejectedValueOnce({ response: { status: 503 } })
+    await submit()
+    expect(wrapper.get('[data-testid="running-qc-recheck-retry"]').text()).toContain('提交结果尚未确认')
+    await submit()
+    await open()
+    await submit()
+    const payloads = apiMocks.request.mock.calls
+      .filter(([config]) => config.url === '/api/v1/qc/running/jobs/manual')
+      .map(([config]) => config.data)
+    expect(payloads).toHaveLength(3)
+    expect(payloads[0].request_id).toBeTruthy()
+    expect(payloads[1]).toEqual(payloads[0])
+    expect(payloads[2].request_id).not.toBe(payloads[0].request_id)
+  })
+
   it.each([
     ['failed', 1, 0, '执行失败，完成 0/1'],
     ['partial_failed', 2, 1, '部分完成，完成 1/2'],

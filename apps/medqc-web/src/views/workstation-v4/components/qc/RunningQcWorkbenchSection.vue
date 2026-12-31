@@ -575,6 +575,9 @@
     <!-- 手动复查确认与状态拦截弹窗（统一使用 mq-modal） -->
     <Modal
       v-model:open="recheckModalOpen"
+      :closable="!recheckSubmitting"
+      :mask-closable="!recheckSubmitting"
+      :keyboard="!recheckSubmitting"
       :footer="null"
       :width="560"
       wrap-class-name="mq-modal"
@@ -645,6 +648,14 @@
           </div>
         </div>
 
+        <div
+          v-if="recheckRetry"
+          class="running-qc-banner running-qc-banner--warning"
+          role="alert"
+          data-testid="running-qc-recheck-retry"
+        >
+          提交结果尚未确认。请在此继续上次提交，系统会核对已保存的结果。若关闭窗口，请先查看任务记录。
+        </div>
         <div class="running-qc-modal-footer">
           <button
             type="button"
@@ -664,7 +675,7 @@
             {{
               recheckSubmitting
                 ? '正在提交复查…'
-                : `确认复查 ${recheckEligibility.eligible.length} 份`
+                : recheckRetry ? '继续上次提交' : `确认复查 ${recheckEligibility.eligible.length} 份`
             }}
           </button>
         </div>
@@ -1004,6 +1015,7 @@ import {
   Spin,
 } from 'ant-design-vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { createTraceId } from '@/utils/trace'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
 import {
   evaluateManualRecheckEligibility,
@@ -1478,6 +1490,10 @@ function clearSelection() {
 /* ---------- 手动单份/批量复查 ---------- */
 const recheckModalOpen = ref(false)
 const recheckSubmitting = ref(false)
+const recheckRetry = ref(false)
+let recheckRequestId = ''
+let submittedDay = ''
+const hospitalDay = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai' })
 const recheckTargetItems = ref<RunningRecordItem[]>([])
 const recheckNotice = ref<HTMLElement | null>(null)
 const recheckBanner = reactive<{ tone: 'info' | 'warning' | 'error'; text: string }>({
@@ -1496,6 +1512,8 @@ const recheckEligibility = computed(() =>
 function openRecheckModal(items: RunningRecordItem[]) {
   if (props.readonlyDepartmentMode || items.length === 0) return
   recheckBanner.text = ''
+  recheckRetry.value = false
+  recheckRequestId = createTraceId('running_recheck')
   recheckTargetItems.value = items.slice()
   recheckModalOpen.value = true
 }
@@ -1513,9 +1531,20 @@ defineExpose({
 async function confirmManualRecheck() {
   const { eligible, blocked } = recheckEligibility.value
   if (eligible.length === 0 || recheckSubmitting.value) return
+  // 服务端按业务日识别重复提交，跨日须先核对原任务。
+  const today = hospitalDay.format(new Date())
+  if (recheckRetry.value && submittedDay !== today) {
+    recheckModalOpen.value = false
+    recheckBanner.tone = 'warning'
+    recheckBanner.text = '已跨日，请先查看上次任务记录，再决定是否重新复查。'
+    return
+  }
+  const requestId = recheckRequestId
+  submittedDay = today
   recheckSubmitting.value = true
   try {
     const res = await submitRunningManualJob({
+      request_id: requestId,
       source_id: props.sourceId || undefined,
       record_refs: eligible.map((item) => ({
         institute_id: item.institute_id,
@@ -1523,6 +1552,11 @@ async function confirmManualRecheck() {
         visit_id: item.visit_id,
       })),
     })
+    if (requestId !== recheckRequestId) return
+    if (!res.success && res.status === 503) {
+      recheckRetry.value = true
+      return
+    }
     recheckModalOpen.value = false
     if (!res.success || !res.data) {
       recheckBanner.tone = 'error'
@@ -1664,7 +1698,12 @@ function closeTrackingDrawer() {
 watch(
   () => [props.sourceId, props.refreshToken] as const,
   ([sourceId], previous) => {
-    if (sourceId !== previous?.[0]) recheckBanner.text = ''
+    if (sourceId !== previous?.[0]) {
+      recheckRequestId = ''
+      recheckModalOpen.value = false
+      recheckTargetItems.value = []
+      recheckBanner.text = ''
+    }
     clearSelection()
     void loadRecords(1, pageSize.value)
   },
