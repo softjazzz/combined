@@ -107,6 +107,9 @@ const sampleDashboard = {
     not_run_cases: 0,
     effective_evaluated_cases: 5,
     qc_coverage_rate: 0.6667,
+    rule_decided_count: 8,
+    rule_returned_count: 20,
+    rule_decided_rate: 0.4,
     confirmed_issue_cases: 3,
     confirmed_issue_case_rate: 0.6,
     confirmed_issue_total: 5,
@@ -117,7 +120,7 @@ const sampleDashboard = {
     reviewable_issues: 4,
     rectification_rate: 0.25,
     unverifiable_by_cause: {},
-    seven_state_totals: {},
+    seven_state_totals: { S01_compliant: 5, S02_confirmed_defect: 3, S04_data_gap: 10, S07_technical_error: 2 },
     range_summary: {
       daily_stock_open_issues: 5,
       avg_daily_open_issues: 5,
@@ -372,6 +375,7 @@ const sampleDrilldown = {
 const sampleTasks = {
   total: 2,
   official_date_count: 1,
+  trial_date_count: 1,
   items: [
     {
       id: 'run-official-08',
@@ -383,9 +387,11 @@ const sampleTasks = {
       trigger_mode: 'scheduled',
       task_status: 'completed',
       batch_role: 'official',
-      batch_role_label: '每日正式批次',
+      batch_role_label: '每日混合批次',
+      cohort_mode: 'formal',
+      included_in_trial_stats: true,
       included_in_official_stats: true,
-      version_relation: '当日唯一正式统计口径批次',
+      version_relation: '正式与试评按病例分别统计',
       official_run_id: 'run-official-08',
       is_trial: false,
       formal_cases: 6,
@@ -444,6 +450,21 @@ const sampleTasks = {
   },
 }
 
+const trialTask = {
+  ...sampleTasks.items[0],
+  id: 'trial-07',
+  qc_date: '2026-04-07',
+  cohort_mode: 'trial',
+  is_trial: true,
+  batch_role: 'trial',
+  batch_role_label: '每日试评批次',
+  version_relation: '仅计入试评统计，不纳入正式统计',
+  included_in_official_stats: false,
+  formal_cases: 0,
+  trial_cases: 7,
+  official_run_id: null,
+}
+
 describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
   it('区分零分母、真实零值与缺少字段', () => {
     expect(formatAnalyticsPercent(null)).toBe('不可计算')
@@ -462,7 +483,8 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
         return { status: 200, data: { success: true, data: sampleDrilldown } }
       }
       if (cfg.url === '/api/v1/qc/running/tasks') {
-        return { status: 200, data: { success: true, data: sampleTasks } }
+        const tasks = { ...sampleTasks, total: 3, trial_date_count: 2, items: [...sampleTasks.items, trialTask] }
+        return { status: 200, data: { success: true, data: tasks } }
       }
       if (cfg.url === '/api/v1/qc/running/overview') {
         return {
@@ -533,7 +555,13 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     })
     await flushPromises()
 
+    expect(wrapper.text()).toContain('任务执行覆盖率')
     expect(wrapper.text()).toContain('66.7%')
+    const ruleResults = wrapper.get('[data-testid="rqa-rule-results"]').text()
+    expect(ruleResults).toContain('40.0%')
+    expect(ruleResults).toContain('8/20')
+    expect(ruleResults).toMatch(/数据不足（项）\s*10/)
+    expect(ruleResults).toMatch(/技术异常（项）\s*2/)
     expect(wrapper.text()).toContain('连续检出 11 个质控日')
     expect(wrapper.text()).toContain('距首次发现 10 天')
     expect(wrapper.get('[data-testid="rqa-overview-kpis"]').text()).toContain('4/6')
@@ -552,7 +580,36 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     expect(wrapper.find('[data-testid="rqa-drill-breadcrumb"]').exists()).toBe(false)
   })
 
-  it('RunningQcTaskRecordsTab 展示每日正式批次与手动补充复查版本关系并支持跳转当日统计', async () => {
+  it.each([0, null])('七态返回数 %s 时不显示伪造比例，受限视角隐藏规则统计', async (returned) => {
+    const overview = {
+      ...sampleDashboard.overview,
+      rule_decided_count: returned,
+      rule_returned_count: returned,
+      rule_decided_rate: null,
+      seven_state_totals: { S04_data_gap: 0, S07_technical_error: 0 },
+    }
+    apiMocks.request.mockResolvedValueOnce({
+      status: 200, data: { success: true, data: { ...sampleDashboard, overview } },
+    })
+    const wrapper = mount(RunningQcAnalyticsTab, {
+      props: {
+        sourceId: 'independent_cdm',
+        confirmedResultsOnly: false,
+        readonlyDepartmentMode: false,
+        lockedDepartment: '',
+        isDoctorOnly: false,
+      },
+    })
+    await flushPromises()
+    const values = wrapper.get('[data-testid="rqa-rule-results"]').findAll('.rqa-range-strip__value')
+    expect(values.map(node => node.text())).toEqual(returned === null
+      ? ['不可计算', '—', '—', '—']
+      : ['不可计算', '0/0', '0', '0'])
+    await wrapper.setProps({ confirmedResultsOnly: true })
+    expect(wrapper.find('[data-testid="rqa-rule-results"]').exists()).toBe(false)
+  })
+
+  it('RunningQcTaskRecordsTab 分离混合、试评和手动批次，并按默认队列跳转', async () => {
     const wrapper = mount(RunningQcTaskRecordsTab, {
       props: {
         sourceId: 'independent_cdm',
@@ -561,18 +618,25 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('每日正式批次')
+    expect(wrapper.text()).toContain('每日混合批次')
+    expect(wrapper.text()).toContain('正式与试评分列')
+    expect(wrapper.text()).toContain('2 个试评日')
+    const trial = wrapper.get('[data-testid="running-qc-task-row-trial-07"]')
+    expect(trial.text()).toContain('每日试评批次')
+    expect(trial.text()).toContain('计入试评统计')
+    expect(trial.text()).not.toContain('每日正式批次')
     expect(wrapper.text()).toContain('手动补充复查')
     expect(wrapper.text()).toContain('不重复计入')
     const only = wrapper.get('[data-testid="running-qc-official-only"]')
     await only.setValue(true)
-    expect(wrapper.get('tbody').text()).toContain('每日正式批次')
+    expect(wrapper.get('tbody').text()).toContain('每日混合批次')
+    expect(wrapper.get('tbody').text()).not.toContain('每日试评批次')
     expect(wrapper.get('tbody').text()).not.toContain('手动补充复查')
     await only.setValue(false)
     expect(wrapper.get('tbody').text()).toContain('手动补充复查')
 
     await wrapper.find('[data-testid="running-qc-task-inspect-2026-04-08"]').trigger('click')
-    expect(wrapper.emitted('inspect-date')?.[0]).toEqual(['2026-04-08'])
+    expect(wrapper.emitted('inspect-date')?.[0]).toEqual(['2026-04-08', 'formal'])
   })
 
   it('RunningQcTaskRecordsTab 在受限角色缺逐例明细（scope_unverifiable）时展示无法核实且不输出 null', async () => {
@@ -648,6 +712,21 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     await wrapper.find('[data-testid="running-qc-tab-tasks"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="running-qc-tasks-tab"]').exists()).toBe(true)
+    apiMocks.request.mockClear()
+    await wrapper.get('[data-testid="running-qc-task-inspect-2026-04-07"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="rqa-cohort-trial"]').classes()).toContain('is-active')
+    for (const endpoint of ['dashboard', 'drilldown']) {
+      const calls = apiMocks.request.mock.calls.filter(([cfg]) => cfg.url.endsWith('/analytics/' + endpoint))
+      expect(calls).toHaveLength(1)
+      expect(calls[0][0].params).toMatchObject({ qc_date: '2026-04-07', preset: 'date', cohort_mode: 'trial' })
+    }
+    await wrapper.get('[data-testid="rqa-cohort-formal"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="rqa-cohort-formal"]').classes()).toContain('is-active')
+    expect(apiMocks.request.mock.lastCall?.[0].params).toMatchObject({
+      qc_date: '2026-04-07', preset: 'date', cohort_mode: 'formal',
+    })
   })
 
   it('running-qc-analytics.css 严格遵循 V7.1 规范：零硬编码十六进制色值', () => {

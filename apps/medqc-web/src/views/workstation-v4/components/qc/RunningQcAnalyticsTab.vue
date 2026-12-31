@@ -85,7 +85,7 @@
               data-testid="rqa-cohort-formal"
               @click="switchCohort('formal')"
             >
-              正式统计 ({{ dashboard?.trial_isolation.formal_case_count ?? 0 }})
+              正式统计 ({{ dashboard?.trial_isolation.formal_case_count ?? '—' }})
             </button>
             <button
               type="button"
@@ -94,7 +94,7 @@
               data-testid="rqa-cohort-trial"
               @click="switchCohort('trial')"
             >
-              试评隔离 ({{ dashboard?.trial_isolation.trial_case_count ?? 0 }})
+              试评隔离 ({{ dashboard?.trial_isolation.trial_case_count ?? '—' }})
             </button>
           </div>
 
@@ -281,7 +281,7 @@
 
           <article class="rqa-kpi-card rqa-kpi-card--info">
             <div class="rqa-kpi-card__top">
-              <span class="rqa-kpi-card__label">质控覆盖率</span>
+              <span class="rqa-kpi-card__label">任务执行覆盖率</span>
               <MqIconTile
                 name="fp_qc"
                 tone="success"
@@ -417,6 +417,32 @@
               </template>
             </div>
           </button>
+        </section>
+
+        <section
+          v-if="!confirmedResultsOnly"
+          class="mq-card rqa-range-strip"
+          aria-label="规则项判定情况"
+          data-testid="rqa-rule-results"
+        >
+          <div class="rqa-range-strip__item">
+            <span class="rqa-range-strip__label">合规或确认缺陷的规则项占比</span>
+            <strong class="rqa-range-strip__value">{{ formatAnalyticsPercent(overview.rule_decided_rate ?? null) }}</strong>
+          </div>
+          <div class="rqa-range-strip__item">
+            <span class="rqa-range-strip__label">（合规＋确认缺陷）/ 已返回七态项</span>
+            <span class="rqa-range-strip__value">
+              {{ overview.rule_returned_count == null ? '—' : `${overview.rule_decided_count ?? '—'}/${overview.rule_returned_count}` }}
+            </span>
+          </div>
+          <div class="rqa-range-strip__item">
+            <span class="rqa-range-strip__label">数据不足（项）</span>
+            <span class="rqa-range-strip__value">{{ ruleTotals?.S04_data_gap ?? '—' }}</span>
+          </div>
+          <div class="rqa-range-strip__item">
+            <span class="rqa-range-strip__label">技术异常（项）</span>
+            <span class="rqa-range-strip__value">{{ ruleTotals?.S07_technical_error ?? '—' }}</span>
+          </div>
         </section>
 
         <!-- 区间四维口径条（多日视图下明确区分存量、新增、去重、整改） -->
@@ -975,6 +1001,7 @@ const props = defineProps<{
   lockedDepartment: string
   isDoctorOnly: boolean
   initialQcDate?: string
+  initialCohort?: RunningCohortMode
   refreshToken?: number
 }>()
 
@@ -1006,7 +1033,7 @@ type DeptSortKey = 'qc_cases' | 'issue_cases' | 'issue_rate' | 'confirmed_issue_
 const preset = ref<RunningAnalyticsPreset>(props.initialQcDate ? 'date' : 'latest')
 const selectedDate = ref<string>(props.initialQcDate || '')
 const customRange = ref<[string, string] | null>(null)
-const cohortMode = ref<RunningCohortMode>('formal')
+const cohortMode = ref<RunningCohortMode>(props.initialCohort ?? 'formal')
 const activeDepartment = ref<string>(props.readonlyDepartmentMode ? props.lockedDepartment : '')
 const activeDoctor = ref<string>('')
 const activeRuleId = ref<string>('')
@@ -1039,6 +1066,8 @@ let dashAbort: AbortController | undefined
 let drillAbort: AbortController | undefined
 
 const overview = computed(() => dashboard.value!.overview)
+// 七态明细不全时汇总表可能含占位零值，只有后端确认分母后才展示。
+const ruleTotals = computed(() => overview.value.rule_returned_count == null ? null : overview.value.seven_state_totals)
 const yc = computed(() => dashboard.value!.overview.yesterday_comparison)
 const trendSeries = computed(() => dashboard.value?.trends.daily_series ?? [])
 
@@ -1567,9 +1596,10 @@ const chartYTicks = computed(() => chartGeometry.value.yTicks)
 const chartXLabels = computed(() => chartGeometry.value.xLabels)
 
 watch(
-  () => props.initialQcDate,
-  (nextDate) => {
+  [() => props.initialQcDate, () => props.initialCohort],
+  ([nextDate, nextCohort]) => {
     if (nextDate) {
+      cohortMode.value = nextCohort ?? 'formal'
       preset.value = 'date'
       selectedDate.value = nextDate
       loadAll()
