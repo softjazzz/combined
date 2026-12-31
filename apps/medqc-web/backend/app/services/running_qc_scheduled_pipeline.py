@@ -295,13 +295,12 @@ def _build_case_and_issue_snapshots_for_eval(
     seven_counts = Counter(
         _safe_str(it.get("business_status_code")).upper() for it in items
     )
-    # 每日新增整改仅计本业务日实际发生状态转换的缺陷（rectified_at[:10] == qc_date）；
-    # 历史日已闭环的整改缺陷在后续持续合规日不得重复计入当日新增整改或整改率分子
+    # 定时批次计入当天实际整改，或当天首次经定时 S01 确认的既往手动整改。
     def _is_rectified_on_qc_date(track_row: Mapping[str, Any]) -> bool:
         if track_row.get("track_status") != "rectified":
             return False
         rect_at = _safe_str(track_row.get("rectified_at"))
-        return bool(rect_at and rect_at[:10] == qc_date[:10])
+        return bool(rect_at and (rect_at[:10] == qc_date[:10] or track_row.get("confirmed_manual_closure")))
 
     active_day_tracks = [
         t
@@ -665,6 +664,9 @@ def sync_running_batch_to_tracking_and_analytics(
                     roster_status=roster_status,
                     is_trial=is_trial,
                     run_id=stable_run_id,
+                    confirm_scheduled_closures=(
+                        eff_trigger == "scheduled" and eff_is_official and pending_shards <= 0 and not case_fails
+                    ),
                     job_id=batch_job_id,
                     department=_safe_str(meta.get("department")),
                     attending_doctor=_safe_str(meta.get("attending_doctor") or meta.get("doctor")),
