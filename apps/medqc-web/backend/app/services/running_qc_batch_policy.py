@@ -201,7 +201,18 @@ def resolve_daily_batch_selection(
 
         for (r_inst, r_date), sched_list in scheduled_by_inst_date.items():
             if r_date == target_date and sched_list:
-                sorted_sched = sorted(sched_list, key=_run_sort_key, reverse=True)
+                official = official_runs_by_inst.get(r_inst)
+                # 仅在同正式/试评口径内比较最近定时尝试，禁止试评失败污染正式批次重试提示
+                if official is not None:
+                    same_cohort_sched = [
+                        r
+                        for r in sched_list
+                        if bool(r.get("is_trial")) == bool(official.get("is_trial"))
+                    ]
+                    candidate_sched = same_cohort_sched or sched_list
+                else:
+                    candidate_sched = sched_list
+                sorted_sched = sorted(candidate_sched, key=_run_sort_key, reverse=True)
                 latest_sched_by_inst[r_inst] = sorted_sched[0]
 
         for (r_inst, r_date), man_list in manual_by_inst_date.items():
@@ -229,6 +240,7 @@ def resolve_daily_batch_selection(
         official_status = _safe_str((official or {}).get("task_status")).lower()
         if (
             official is not None
+            and bool(attempt.get("is_trial")) == bool(official.get("is_trial"))
             and _safe_str(attempt.get("id")) != _safe_str(official.get("id"))
             and official_status in {"completed", "partial_failed"}
             and attempt_status == "failed"

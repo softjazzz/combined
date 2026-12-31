@@ -221,6 +221,205 @@ def _collect_run_candidate_job_ids(
     return root_job_id, candidates
 
 
+def _job_record_ref_identities(job: Mapping[str, Any]) -> set[tuple[str, str, str]]:
+    filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+    raw_refs = filters.get("record_refs")
+    if not isinstance(raw_refs, list):
+        raw_refs = job.get("record_refs")
+    identities: set[tuple[str, str, str]] = set()
+    if not isinstance(raw_refs, list):
+        return identities
+    for raw in raw_refs:
+        if not isinstance(raw, Mapping):
+            continue
+        tri = (
+            _safe_str(raw.get("institute_id")),
+            _safe_str(raw.get("patient_id")),
+            _safe_str(raw.get("visit_id") or raw.get("record_id")),
+        )
+        if all(tri):
+            identities.add(tri)
+    return identities
+
+
+def _official_shard_job_ids(official_run: Optional[Mapping[str, Any]]) -> list[str]:
+    if not isinstance(official_run, Mapping):
+        return []
+    summary = official_run.get("summary") if isinstance(official_run.get("summary"), Mapping) else {}
+    shards = summary.get("shards") if isinstance(summary.get("shards"), Mapping) else {}
+    result: list[str] = []
+    for sid in shards.get("shard_job_ids") or []:
+        text = _safe_str(sid)
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _is_verified_scheduled_leaf_shard_root(
+    job: Mapping[str, Any],
+    official_run: Optional[Mapping[str, Any]],
+) -> bool:
+    """判断任务是否为真实全院定时分片产生的首片根任务（job_kind=leaf 且挂载 child_job_ids）。"""
+    job_id = _safe_str(job.get("id"))
+    if not job_id:
+        return False
+    if _safe_str(job.get("job_kind"), default="leaf").lower() != "leaf":
+        return False
+    if _safe_str(job.get("parent_job_id")):
+        return False
+    filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+    if filters.get("retry_lineage") is not None or _safe_str(filters.get("parent_job_id")):
+        return False
+    daily_sched = filters.get("daily_schedule")
+    if not isinstance(daily_sched, Mapping):
+        return False
+    if _safe_str(daily_sched.get("trigger_mode")).lower() != "scheduled":
+        return False
+    sched_root = _safe_str(daily_sched.get("root_job_id"))
+    if sched_root and sched_root != job_id:
+        return False
+    shard_index = daily_sched.get("shard_index")
+    if shard_index is not None:
+        try:
+            if int(shard_index) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    child_ids = [_safe_str(c) for c in (job.get("child_job_ids") or []) if _safe_str(c)]
+    declared_shards = _official_shard_job_ids(official_run)
+    if not child_ids and len(declared_shards) <= 1:
+        return False
+    if declared_shards and job_id not in declared_shards:
+        return False
+    return True
+
+
+def _verify_scheduled_leaf_shard_link(
+    *,
+    child_job: Mapping[str, Any],
+    root_job: Mapping[str, Any],
+    official_run: Optional[Mapping[str, Any]],
+    identity: tuple[str, str, str],
+    lookup_attempt: Callable[[str], Optional[dict[str, Any]]],
+) -> str:
+    """严格校验真实全院定时分片（leaf -> root leaf）同组血缘、临床源、权限及三键唯一归属。
+
+    验证通过后返回权威材料归属任务编号（root_job_id，与 batch_worker 写入规则一致）；
+    任一校验失败立即抛出 ``SnapshotReadError``，绝不跨任务借用材料。
+    """
+    from .clinical_sources import saved_snapshot
+    from ..database.clinical_connection import ClinicalSourceConfigurationError
+
+    child_id = _safe_str(child_job.get("id"))
+    root_id = _safe_str(root_job.get("id"))
+    if not child_id or not root_id or child_id == root_id:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_identity_invalid")
+    if _safe_str(child_job.get("job_kind"), default="leaf").lower() != "leaf":
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_kind_invalid")
+    if not _is_verified_scheduled_leaf_shard_root(root_job, official_run):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_root_invalid")
+
+    child_filters = child_job.get("filters") if isinstance(child_job.get("filters"), Mapping) else {}
+    root_filters = root_job.get("filters") if isinstance(root_job.get("filters"), Mapping) else {}
+    if child_filters.get("retry_lineage") is not None:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_retry_lineage_conflict")
+    row_parent = _safe_str(child_job.get("parent_job_id"))
+    filter_parent = _safe_str(child_filters.get("parent_job_id"))
+    if row_parent != root_id or (filter_parent and filter_parent != root_id):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_parent_mismatch")
+
+    root_children = [_safe_str(c) for c in (root_job.get("child_job_ids") or []) if _safe_str(c)]
+    if child_id not in root_children:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_not_registered_in_root")
+
+    declared_shards = _official_shard_job_ids(official_run)
+    if declared_shards and (root_id not in declared_shards or child_id not in declared_shards):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_not_in_official_group")
+
+    child_sched = child_filters.get("daily_schedule")
+    root_sched = root_filters.get("daily_schedule")
+    if not isinstance(child_sched, Mapping) or not isinstance(root_sched, Mapping):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_schedule_metadata_missing")
+    if _safe_str(child_sched.get("trigger_mode")).lower() != "scheduled":
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_trigger_mode_invalid")
+    if _safe_str(child_sched.get("root_job_id")) != root_id:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_root_job_id_mismatch")
+    try:
+        child_idx = int(child_sched.get("shard_index"))
+    except (TypeError, ValueError):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_index_invalid") from None
+    if child_idx < 1:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_index_invalid")
+    for field in ("shard_total", "source_id", "qc_date"):
+        c_val = _safe_str(child_sched.get(field))
+        r_val = _safe_str(root_sched.get(field))
+        if c_val and r_val and c_val != r_val:
+            raise SnapshotReadError(f"历史定时分片血缘校验失败: shard_{field}_mismatch")
+
+    # 保持与 material_job_lineage._same_scope 同等级别的创建者与临床源一致性校验
+    if not _safe_str(child_job.get("created_by")) or _safe_str(child_job.get("created_by")) != _safe_str(
+        root_job.get("created_by")
+    ):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_owner_mismatch")
+    try:
+        same_source = saved_snapshot(dict(child_filters)) == saved_snapshot(dict(root_filters))
+    except (ValueError, ClinicalSourceConfigurationError):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_clinical_source_invalid") from None
+    if not same_source:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_clinical_source_mismatch")
+
+    # 校验目标病例三键在同组分片中归属唯一，防止跨片重复或错配归属
+    child_refs = _job_record_ref_identities(child_job)
+    if not child_refs:
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_case_identity_missing")
+    if all(identity):
+        if identity not in child_refs:
+            raise SnapshotBatchMismatchError(
+                f"请求的批次分片（{child_id}）不包含目标病历，已拒绝错配读取"
+            )
+        group_ids: list[str] = [root_id, *root_children]
+        for sid in declared_shards:
+            if sid not in group_ids:
+                group_ids.append(sid)
+        owners: list[str] = []
+        for sid in group_ids:
+            doc = root_job if sid == root_id else (child_job if sid == child_id else lookup_attempt(sid))
+            if isinstance(doc, Mapping) and identity in _job_record_ref_identities(doc):
+                owners.append(sid)
+        if owners != [child_id]:
+            raise SnapshotReadError("历史定时分片血缘校验失败: shard_case_ownership_not_unique")
+
+    return root_id
+
+
+def _assert_unique_case_ownership_in_scheduled_group(
+    *,
+    root_job: Mapping[str, Any],
+    owner_job_id: str,
+    official_run: Optional[Mapping[str, Any]],
+    identity: tuple[str, str, str],
+    lookup_attempt: Callable[[str], Optional[dict[str, Any]]],
+) -> None:
+    if not all(identity):
+        return
+    root_id = _safe_str(root_job.get("id"))
+    group_ids: list[str] = [root_id]
+    for cid in root_job.get("child_job_ids") or []:
+        text = _safe_str(cid)
+        if text and text not in group_ids:
+            group_ids.append(text)
+    for sid in _official_shard_job_ids(official_run):
+        if sid not in group_ids:
+            group_ids.append(sid)
+    owners: list[str] = []
+    for sid in group_ids:
+        doc = root_job if sid == root_id else lookup_attempt(sid)
+        if isinstance(doc, Mapping) and identity in _job_record_ref_identities(doc):
+            owners.append(sid)
+    if len(owners) > 1 or (owners and owners[0] != owner_job_id):
+        raise SnapshotReadError("历史定时分片血缘校验失败: shard_case_ownership_not_unique")
+
+
 def resolve_historical_job_lineage(
     *,
     official_run: Optional[Mapping[str, Any]],
@@ -280,12 +479,48 @@ def resolve_historical_job_lineage(
         req_doc = _lookup_attempt(req_job_id)
         if isinstance(req_doc, Mapping):
             req_kind = _safe_str(req_doc.get("job_kind"), default="leaf").lower()
-            if req_kind != "parent":
+            is_scheduled_shard_root = _is_verified_scheduled_leaf_shard_root(req_doc, official_run)
+            if req_kind != "parent" and not is_scheduled_shard_root:
                 if all(identity) and _job_has_record_refs(req_doc) and not _job_contains_case(req_doc, identity):
                     raise SnapshotBatchMismatchError(
                         f"请求的批次分片（{req_job_id}）不包含目标病历，已拒绝错配读取"
                     )
                 target_job = req_doc
+            elif is_scheduled_shard_root:
+                # 真实全院定时分片：首片本身为 leaf 且承载首片病例，同时挂载后续分片 child_job_ids
+                if all(identity) and _job_contains_case(req_doc, identity):
+                    _assert_unique_case_ownership_in_scheduled_group(
+                        root_job=req_doc,
+                        owner_job_id=req_job_id,
+                        official_run=official_run,
+                        identity=identity,
+                        lookup_attempt=_lookup_attempt,
+                    )
+                    target_job = req_doc
+                else:
+                    matched_shards: list[dict[str, Any]] = []
+                    shard_scan_ids: list[str] = []
+                    for cid in req_doc.get("child_job_ids") or []:
+                        text = _safe_str(cid)
+                        if text and text not in shard_scan_ids:
+                            shard_scan_ids.append(text)
+                    for sid in _official_shard_job_ids(official_run):
+                        if sid != req_job_id and sid not in shard_scan_ids:
+                            shard_scan_ids.append(sid)
+                    for child_id in shard_scan_ids:
+                        child_doc = _lookup_attempt(child_id)
+                        if isinstance(child_doc, Mapping) and all(identity) and _job_contains_case(child_doc, identity):
+                            matched_shards.append(child_doc)
+                    if len(matched_shards) > 1:
+                        raise SnapshotReadError("历史定时分片血缘校验失败: shard_case_ownership_not_unique")
+                    if len(matched_shards) == 1:
+                        target_job = matched_shards[0]
+                    elif all(identity) and _job_has_record_refs(req_doc):
+                        raise SnapshotBatchMismatchError(
+                            f"请求的批次（{req_job_id}）及其已登记分片不包含目标病历，已拒绝错配读取"
+                        )
+                    else:
+                        target_job = req_doc
             else:
                 # 传入 parent 根任务时，扫描其全部子分片定位真实承载该病例的分片（T19）
                 for child_id in req_doc.get("child_job_ids") or []:
@@ -311,14 +546,18 @@ def resolve_historical_job_lineage(
                 ordered_search.append(aid)
 
         # 先寻找包含该病例三坐标的 child/leaf 分片（T19：非首片分片）
+        matched_leaf_shards: list[dict[str, Any]] = []
         for cid in ordered_search:
             doc = _lookup_attempt(cid)
             if not isinstance(doc, Mapping):
                 continue
             kind = _safe_str(doc.get("job_kind"), default="leaf").lower()
             if kind != "parent" and all(identity) and _job_contains_case(doc, identity):
-                target_job = doc
-                break
+                matched_leaf_shards.append(doc)
+        if len(matched_leaf_shards) > 1:
+            raise SnapshotReadError("历史定时分片血缘校验失败: shard_case_ownership_not_unique")
+        if len(matched_leaf_shards) == 1:
+            target_job = matched_leaf_shards[0]
         # 若未在子分片命中，回退到首个已存在的批任务尝试（如 parent 则再查其子分片）
         if target_job is None:
             for cid in ordered_search:
@@ -343,21 +582,50 @@ def resolve_historical_job_lineage(
     )
     resolved_root_job_id = root_job_id or target_shard_job_id
 
-    # 通过权威 material_job_lineage.resolve_material_job_id 解析真实材料归属任务编号（T19）
+    # 通过权威 material_job_lineage.resolve_material_job_id 解析真实材料归属任务编号（T19）；
+    # 若为真实全院定时分片（leaf -> root leaf），则严格按同组血缘与三键唯一归属校验并绑定根任务材料。
     material_job_id: Optional[str] = resolved_root_job_id or target_shard_job_id
     if isinstance(target_job, Mapping):
         try:
             material_job_id = resolve_material_job_id(target_job, _lookup_attempt)
+            if _is_verified_scheduled_leaf_shard_root(target_job, official_run):
+                _assert_unique_case_ownership_in_scheduled_group(
+                    root_job=target_job,
+                    owner_job_id=_safe_str(target_job.get("id")),
+                    official_run=official_run,
+                    identity=identity,
+                    lookup_attempt=_lookup_attempt,
+                )
         except MaterialLineageError as exc:
-            # 仅当尝试确实带 parent/retry_lineage 却血缘损坏时视为错误，禁止借用他任务材料
             filters = target_job.get("filters") if isinstance(target_job.get("filters"), Mapping) else {}
+            parent_id = _safe_str(target_job.get("parent_job_id") or filters.get("parent_job_id"))
             if (
+                parent_id
+                and filters.get("retry_lineage") is None
+                and _safe_str(target_job.get("job_kind"), default="leaf").lower() == "leaf"
+            ):
+                parent_doc = _lookup_attempt(parent_id)
+                if isinstance(parent_doc, Mapping) and _is_verified_scheduled_leaf_shard_root(
+                    parent_doc, official_run
+                ):
+                    material_job_id = _verify_scheduled_leaf_shard_link(
+                        child_job=target_job,
+                        root_job=parent_doc,
+                        official_run=official_run,
+                        identity=identity,
+                        lookup_attempt=_lookup_attempt,
+                    )
+                    resolved_root_job_id = parent_id
+                else:
+                    raise SnapshotReadError(f"历史批任务材料血缘校验失败: {exc}") from exc
+            elif (
                 target_job.get("parent_job_id")
                 or filters.get("parent_job_id")
                 or filters.get("retry_lineage") is not None
             ):
                 raise SnapshotReadError(f"历史批任务材料血缘校验失败: {exc}") from exc
-            material_job_id = _safe_str(target_job.get("id")) or resolved_root_job_id
+            else:
+                material_job_id = _safe_str(target_job.get("id")) or resolved_root_job_id
 
     # 始终标记真实承载结果的分片/批次编号（绝不将其他分片编号错标在结果上）
     authoritative_job_id = target_shard_job_id or resolved_root_job_id or req_job_id
@@ -417,7 +685,7 @@ def project_snapshot_items_for_viewer(
     return projected_items, visibility_notice
 
 
-def try_load_historical_batch_job_result(
+def load_historical_batch_job_result_with_meta(
     *,
     job_id: str,
     institute_id: str,
@@ -426,18 +694,22 @@ def try_load_historical_batch_job_result(
     current_user: Mapping[str, Any],
     workspace: Any = None,
     target_job: Optional[Mapping[str, Any]] = None,
-) -> Optional[dict[str, Any]]:
-    """仅按精确历史尝试（get_batch_job_attempt）读取该批次已保存结果，绝不回退最新重试或吞掉真实读取异常。"""
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """仅按精确历史尝试读取该批次已保存结果，并返回降级诊断元数据。
+
+    当底层完整结果返回 ``technical_error`` 等损坏/异常状态时，不静默吞掉，
+    而是显式返回 ``(None, degradation_info)``，供调用方在降级展示 071 冻结日报事实时附带明确提示。
+    """
     normalized_job_id = _safe_str(job_id)
     if not normalized_job_id:
-        return None
+        return None, None
     ws = workspace if workspace is not None else _default_workspace_service()
     job = dict(target_job) if isinstance(target_job, Mapping) else _load_attempt_with_raw_filters(ws, normalized_job_id)
     if not isinstance(job, Mapping):
-        return None
+        return None, None
     actual_job_id = _safe_str(job.get("id") or job.get("job_id"))
     if actual_job_id != normalized_job_id:
-        return None
+        return None, None
 
     ref = CaseRef(
         institute_id=_safe_str(institute_id),
@@ -457,14 +729,27 @@ def try_load_historical_batch_job_result(
         ) from exc
 
     if not isinstance(raw_result, Mapping):
-        return None
-    if _safe_str(raw_result.get("state")).lower() != "ready":
-        return None
+        return None, None
+    raw_state = _safe_str(raw_result.get("state")).lower()
+    if raw_state != "ready":
+        if raw_state and raw_state not in {"not_found", "missing", "pending", "queued", "empty"}:
+            return None, {
+                "degraded": True,
+                "state": raw_state,
+                "reason_code": _safe_str(
+                    raw_result.get("reason_code"), default="canonical_result_unavailable"
+                ),
+            }
+        return None, None
     if _safe_str(raw_result.get("job_id")) != normalized_job_id:
-        return None
+        return None, {
+            "degraded": True,
+            "state": "job_id_mismatch",
+            "reason_code": "canonical_result_job_id_mismatch",
+        }
     items = raw_result.get("items")
     if not isinstance(items, list) or not items:
-        return None
+        return None, None
 
     restricted = is_restricted_result_viewer(current_user)
     projected = project_saved_result(
@@ -473,6 +758,29 @@ def try_load_historical_batch_job_result(
         single_record=True,
     )
     projected["read_only"] = True
+    return projected, None
+
+
+def try_load_historical_batch_job_result(
+    *,
+    job_id: str,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+    current_user: Mapping[str, Any],
+    workspace: Any = None,
+    target_job: Optional[Mapping[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """仅按精确历史尝试（get_batch_job_attempt）读取该批次已保存结果，绝不回退最新重试或吞掉真实读取异常。"""
+    projected, _degradation = load_historical_batch_job_result_with_meta(
+        job_id=job_id,
+        institute_id=institute_id,
+        patient_id=patient_id,
+        visit_id=visit_id,
+        current_user=current_user,
+        workspace=workspace,
+        target_job=target_job,
+    )
     return projected
 
 

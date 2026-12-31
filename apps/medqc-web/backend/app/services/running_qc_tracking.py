@@ -314,7 +314,8 @@ def build_track_identity_id(
 
 
 def build_daily_run_id(run_key: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"medqc:running-qc-run:{run_key}"))
+    safe_key = normalize_run_key(run_key)
+    return str(uuid5(NAMESPACE_URL, f"medqc:running-qc-run:{safe_key}"))
 
 
 def _collect_item_sources(item: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -454,12 +455,15 @@ def _is_stale_evaluation(existing: Mapping[str, Any], ctx: "CaseEvaluationContex
     return False
 
 
-def _normalize_run_key(run_key: str) -> str:
+def normalize_run_key(run_key: str) -> str:
     cleaned = _safe_str(run_key)
     if len(cleaned) <= 128:
         return cleaned
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
     return f"{cleaned[:103]}:{digest}"
+
+
+_normalize_run_key = normalize_run_key
 
 
 def _classify_eval_item(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
@@ -1893,22 +1897,32 @@ class RunningQCTrackingService:
         summary_payload: Optional[Mapping[str, Any]] = None,
         created_by: Optional[str] = None,
         session: Optional[Session] = None,
+        insert_only: bool = False,
     ) -> dict[str, Any]:
-        """幂等写入或更新单日运行质控运行账本，保证同 run_key 绝不重复记账。"""
+        """幂等写入或更新单日运行质控运行账本，保证同 run_key 绝不重复记账。
+
+        当 ``insert_only=True`` 时跳过 ``SELECT -> UPDATE``，直接执行数据库 ``INSERT``，
+        由数据库唯一约束（``uq_running_qc_daily_runs_run_key``）原子裁决并发竞争并抛出
+        ``IntegrityError``，严禁并发请求覆盖既有 070/071 账本。
+        """
         owns_session = session is None
         active_session = session if session is not None else self._sessions()
         try:
             runs_tbl, _ = self._tables(active_session)
             now = _utc_naive_now()
-            safe_run_key = _normalize_run_key(run_key)
+            safe_run_key = normalize_run_key(run_key)
             run_id = build_daily_run_id(safe_run_key)
             c = dict(counts or {})
             existing = (
-                active_session.execute(
-                    select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+                None
+                if insert_only
+                else (
+                    active_session.execute(
+                        select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+                    )
+                    .mappings()
+                    .first()
                 )
-                .mappings()
-                .first()
             )
             values = {
                 "source_id": _safe_str(source_id, max_len=64),

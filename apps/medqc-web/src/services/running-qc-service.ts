@@ -266,6 +266,8 @@ export interface RunningRecordSnapshotResultResponse {
   snapshot_available: boolean
   snapshot_mode: 'batch_job_saved' | 'frozen_daily_snapshot' | 'unavailable' | 'read_error' | string
   snapshot_notice?: string | null
+  result_degraded?: boolean
+  degraded_reason?: string | null
   visibility_notice?: string | null
   has_document_snapshot: boolean
   document_snapshot_notice?: string | null

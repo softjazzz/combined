@@ -1779,3 +1779,594 @@ def test_three_role_ten_surface_cross_page_consistency(monkeypatch, tmp_path: Pa
                 assert ov_after["latest_recheck_summary"]["completed_cases"] == 1
     finally:
         engine.dispose()
+
+
+def test_r4_p0_concurrent_manual_recheck_atomic_idempotency_and_long_request_id(monkeypatch, tmp_path: Path):
+    """R4-P0：并发同 request_id 异负载绝不覆盖 070/071 并返回 409；长 request_id 响应与落库 run_id 一致。"""
+    import concurrent.futures
+    import threading
+    import sqlalchemy as sa
+    from sqlalchemy.orm import sessionmaker
+    from app.services.running_qc_tracking import build_running_qc_tracking_tables
+    from app.services.running_qc_analytics_store import build_running_qc_analytics_snapshot_tables
+
+    db_file = tmp_path / "r4_concurrency.sqlite"
+    engine = sa.create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    md_track, _, _ = build_running_qc_tracking_tables()
+    md_track.create_all(engine)
+    md_snap, _, _ = build_running_qc_analytics_snapshot_tables()
+    md_snap.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(connection, "SessionLocal", factory)
+    monkeypatch.setattr(doctor_case_scope, "SessionLocal", factory)
+    monkeypatch.setattr(clinical_connection, "configured", lambda: False)
+    monkeypatch.setattr(workspace_router, "resolve_request_clinical_source_id", lambda *a, **kw: SRC)
+    monkeypatch.setattr(analytics_router, "resolve_request_clinical_source_id", lambda *a, **kw: SRC)
+    monkeypatch.setattr(workspace_router, "_session_factory", lambda: factory)
+    monkeypatch.setattr(analytics_router, "_session_factory", lambda: factory)
+
+    tracking = RunningQCTrackingService(factory)
+    store = RunningQCAnalyticsSnapshotStore(factory)
+    actor_box: dict[str, Any] = {
+        "user": {
+            "id": "u-qcmgr",
+            "username": "syn_qcmgr",
+            "institute_id": INST,
+            "roles": ["qc_manager"],
+            "role": "qc_manager",
+        }
+    }
+    app = _make_app(factory, tracking, store, actor_box)
+    app.state.running_qc_analytics_snapshot_store = store
+    app.state.daily_qc_store = ScheduleStore(factory)
+    app.state.running_qc_llm_client = object()
+
+    try:
+        qc_date = "2026-12-30"
+        cutoff = f"{qc_date}T00:00:00+08:00"
+        m1 = _make_case_meta(pid="SIM001", vid="SIM-V001", name="并发患者1", qc_date=qc_date)
+        m7 = _make_case_meta(pid="SIM007", vid="SIM-V007", name="并发患者7", qc_date=qc_date)
+        m13 = _make_case_meta(pid="SIM013", vid="SIM-V013", name="长编号患者13", qc_date=qc_date)
+        _bind_roster(app, {qc_date: [m1, m7, m13]})
+
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key=f"r4-p0-base-{qc_date}",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=qc_date,
+            evaluation_cutoff=cutoff,
+            data_cutoff_time=cutoff,
+            trigger_mode="scheduled",
+            batch_job_id="sim-batch-2026-12-30",
+            evaluated_rule_ids=[RULES_3[0][0]],
+            frozen_cases=[m1, m7, m13],
+            items=[
+                _make_item(inst=INST, pid="SIM001", vid="SIM-V001", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="缺陷1"),
+                _make_item(inst=INST, pid="SIM007", vid="SIM-V007", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="缺陷7"),
+                _make_item(inst=INST, pid="SIM013", vid="SIM-V013", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="缺陷13"),
+            ],
+            failed_records=[],
+            tracking_service=tracking,
+            snapshot_store=store,
+        )
+
+        async def _eval_ok(case, *args, **kwargs):
+            ref = getattr(case, "ref", None)
+            pid = getattr(ref, "patient_id", "SIM001")
+            vid = getattr(ref, "visit_id", "SIM-V001")
+            return [
+                _make_item(
+                    inst=INST,
+                    pid=pid,
+                    vid=vid,
+                    rule_id=RULES_3[0][0],
+                    rule_name=RULES_3[0][1],
+                    source_doc=RULES_3[0][2],
+                    state="S01",
+                    conclusion="合规",
+                )
+            ]
+
+        monkeypatch.setattr(workspace_router, "_evaluate_single_running_case", _eval_ok)
+
+        seen, release = threading.Event(), threading.Event()
+        original_get = tracking.get_daily_run_by_run_key
+
+        def _barrier(*args, **kw):
+            val = original_get(*args, **kw)
+            if kw.get("session") is not None and val is None and not seen.is_set():
+                seen.set()
+                assert release.wait(timeout=15)
+            return val
+
+        monkeypatch.setattr(tracking, "get_daily_run_by_run_key", _barrier)
+
+        with TestClient(app) as client:
+            def _post(pid: str, vid: str, req_id: str):
+                return client.post(
+                    "/api/v1/qc/running/jobs/manual",
+                    json={
+                        "source_id": SRC,
+                        "request_id": req_id,
+                        "record_refs": [{"institute_id": INST, "patient_id": pid, "visit_id": vid}],
+                        "rule_ids": [RULES_3[0][0]],
+                        "evaluation_cutoff": cutoff,
+                    },
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut_b = pool.submit(_post, "SIM007", "SIM-V007", "race-01")
+                try:
+                    assert seen.wait(timeout=10)
+                    r_a = _post("SIM001", "SIM-V001", "race-01")
+                finally:
+                    release.set()
+                r_b = fut_b.result(timeout=15)
+
+            assert r_a.status_code == 200
+            run_a_id = r_a.json()["data"]["run_id"]
+            assert r_b.status_code == 409
+
+            # 校验 070 与 071 账本仍严格保留 SIM001，绝未被 SIM007 覆盖
+            manual_runs = tracking.list_daily_runs(source_id=SRC, trigger_mode="manual")
+            race_run = next(r for r in manual_runs if r["id"] == run_a_id)
+            assert [c["patient_id"] for c in race_run["summary"]["case_snapshots"]] == ["SIM001"]
+            assert [
+                c["patient_id"]
+                for c in store.list_case_snapshots(run_ids=[run_a_id], source_id=SRC, institute_id=INST)
+            ] == ["SIM001"]
+
+            # 同负载重放仍返回 200 idempotent_replay=True
+            r_replay = _post("SIM001", "SIM-V001", "race-01")
+            assert r_replay.status_code == 200
+            assert r_replay.json()["data"]["idempotent_replay"] is True
+            assert r_replay.json()["data"]["run_id"] == run_a_id
+
+            # 长 request_id（128 字符）：响应 run_id 与 070/071 run_id 完全一致
+            long_req_id = "a" * 128
+            r_long = _post("SIM013", "SIM-V013", long_req_id)
+            assert r_long.status_code == 200
+            long_run_id = r_long.json()["data"]["run_id"]
+            manual_runs_after = tracking.list_daily_runs(source_id=SRC, trigger_mode="manual")
+            long_run = next((r for r in manual_runs_after if r["id"] == long_run_id), None)
+            assert long_run is not None
+            assert [c["patient_id"] for c in long_run["summary"]["case_snapshots"]] == ["SIM013"]
+            assert [
+                c["patient_id"]
+                for c in store.list_case_snapshots(run_ids=[long_run_id], source_id=SRC, institute_id=INST)
+            ] == ["SIM013"]
+    finally:
+        engine.dispose()
+
+
+def test_r4_p1_historical_recheck_immutable_and_trial_failure_isolated(monkeypatch):
+    """R4-P1 + 非阻断1：历史复查结论不随同日后续重跑或次日变化而漂移；试评失败不触发正式重试失败提示。"""
+    engine, factory, tracking, store, app, _actor = _setup_isolated_app(monkeypatch)
+    try:
+        qc_date = "2026-12-30"
+        cutoff = f"{qc_date}T00:00:00+08:00"
+        m1 = _make_case_meta(pid="SIM001", vid="SIM-V001", name="复查冻结患者", qc_date=qc_date)
+        _bind_roster(app, {qc_date: [m1]})
+
+        base_item = _make_item(
+            inst=INST,
+            pid="SIM001",
+            vid="SIM-V001",
+            rule_id=RULES_3[0][0],
+            rule_name=RULES_3[0][1],
+            source_doc=RULES_3[0][2],
+            state="S02",
+            conclusion="原定时存在缺陷",
+        )
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key=f"r4-changes-first-{qc_date}",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=qc_date,
+            evaluation_cutoff=cutoff,
+            data_cutoff_time=cutoff,
+            trigger_mode="scheduled",
+            batch_job_id="sim-batch-2026-12-30",
+            evaluated_rule_ids=[RULES_3[0][0]],
+            frozen_cases=[m1],
+            items=[base_item],
+            failed_records=[],
+            tracking_service=tracking,
+            snapshot_store=store,
+        )
+
+        async def _eval_still_non_compliant(*args, **kwargs):
+            return [dict(base_item)]
+
+        monkeypatch.setattr(workspace_router, "_evaluate_single_running_case", _eval_still_non_compliant)
+
+        with TestClient(app) as client:
+            # 1. 手动复查仍判定未闭环 1 项
+            r_man = client.post(
+                "/api/v1/qc/running/jobs/manual",
+                json={
+                    "source_id": SRC,
+                    "record_refs": [{"institute_id": INST, "patient_id": "SIM001", "visit_id": "SIM-V001"}],
+                    "rule_ids": [RULES_3[0][0]],
+                    "evaluation_cutoff": cutoff,
+                },
+            )
+            assert r_man.status_code == 200
+            man_job_id = r_man.json()["data"]["job_id"]
+
+            # 2. 同日后续定时重跑将该患者判为合规（frozen issues 变为 0）
+            ok_item = _make_item(
+                inst=INST,
+                pid="SIM001",
+                vid="SIM-V001",
+                rule_id=RULES_3[0][0],
+                rule_name=RULES_3[0][1],
+                source_doc=RULES_3[0][2],
+                state="S01",
+                conclusion="后续重跑合规",
+            )
+            pipe.sync_running_batch_to_tracking_and_analytics(
+                factory,
+                run_key=f"r4-changes-second-{qc_date}",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date=qc_date,
+                evaluation_cutoff=cutoff,
+                data_cutoff_time=cutoff,
+                trigger_mode="scheduled",
+                batch_job_id="second",
+                evaluated_rule_ids=[RULES_3[0][0]],
+                frozen_cases=[m1],
+                items=[ok_item],
+                failed_records=[],
+                tracking_service=tracking,
+                snapshot_store=store,
+            )
+
+            # 3. 追加一条隔离试评定时失败（is_trial=True）
+            tracking.upsert_daily_run(
+                run_key="isolated-trial-fail",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date=qc_date,
+                evaluation_cutoff=cutoff,
+                trigger_mode="scheduled",
+                batch_job_id="trial-only",
+                task_status="failed",
+                is_trial=True,
+                counts={},
+                summary_payload={},
+            )
+
+            ov_same_day = client.get(
+                "/api/v1/qc/running/overview", params={"source_id": SRC, "qc_date": qc_date}
+            ).json()["data"]
+            assert ov_same_day["official_batch"]["batch_job_id"] == "second"
+            assert ov_same_day["has_failed_scheduled_retry"] is False
+
+            row_same_day = next(
+                r
+                for r in client.get(
+                    "/api/v1/qc/running/records", params={"source_id": SRC, "qc_date": qc_date, "page_size": 50}
+                ).json()["data"]["items"]
+                if r["patient_id"] == "SIM001"
+            )
+            assert row_same_day["current_issue_count"] == 0
+            assert row_same_day["latest_valid_recheck"]["job_id"] == man_job_id
+            assert row_same_day["latest_valid_recheck"]["current_issue_count"] == 1
+            assert row_same_day["latest_valid_recheck"]["rectified_issue_count"] == 0
+            assert row_same_day["current_tracking_status"]["current_issue_count"] == 0
+            assert row_same_day["current_tracking_status"]["rectified_issue_count"] == 1
+
+            # 4. 新增次日批次后历史回看 12-30，历史复查结论与当日查询 100% 一致
+            tracking.upsert_daily_run(
+                run_key="tomorrow-formal",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date="2026-12-31",
+                evaluation_cutoff="2026-12-31T00:00:00+08:00",
+                trigger_mode="scheduled",
+                batch_job_id="nextday",
+                task_status="completed",
+                is_trial=False,
+                counts={},
+                summary_payload={},
+            )
+            row_hist = next(
+                r
+                for r in client.get(
+                    "/api/v1/qc/running/records", params={"source_id": SRC, "qc_date": qc_date, "page_size": 50}
+                ).json()["data"]["items"]
+                if r["patient_id"] == "SIM001"
+            )
+            assert row_hist["latest_valid_recheck"]["current_issue_count"] == 1
+            assert row_hist["latest_valid_recheck"]["rectified_issue_count"] == 0
+    finally:
+        engine.dispose()
+
+
+def test_r4_p1_official_batch_selection_immune_to_65_manual_runs(monkeypatch):
+    """R4-P1：同日追加 65 次手动复查后，默认首页、显式日期、统计分析与任务记录仍一致选中正式日批。"""
+    engine, factory, tracking, store, app, _actor = _setup_isolated_app(monkeypatch)
+    try:
+        qc_date = "2026-12-30"
+        cutoff = f"{qc_date}T00:00:00+08:00"
+        m1 = _make_case_meta(pid="WIN01", vid="WIN-V01", name="窗口患者1", qc_date=qc_date)
+        m2 = _make_case_meta(pid="WIN02", vid="WIN-V02", name="窗口患者2", qc_date=qc_date)
+        _bind_roster(app, {qc_date: [m1, m2]})
+
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key=f"win-official-{qc_date}",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=qc_date,
+            evaluation_cutoff=cutoff,
+            data_cutoff_time=cutoff,
+            trigger_mode="scheduled",
+            batch_job_id="sim-batch-2026-12-30",
+            evaluated_rule_ids=[RULES_3[0][0]],
+            frozen_cases=[m1, m2],
+            items=[
+                _make_item(inst=INST, pid="WIN01", vid="WIN-V01", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="窗口缺陷"),
+                _make_item(inst=INST, pid="WIN02", vid="WIN-V02", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S01", conclusion="合规"),
+            ],
+            failed_records=[],
+            tracking_service=tracking,
+            snapshot_store=store,
+        )
+
+        # 追加 65 次同日手动复查（超过旧 60 条窗口）
+        for idx in range(65):
+            tracking.upsert_daily_run(
+                run_key=f"manual-flood-{idx}",
+                source_id=SRC,
+                institute_id=INST,
+                qc_date=qc_date,
+                evaluation_cutoff=cutoff,
+                trigger_mode="manual",
+                batch_job_id=f"later-{idx}",
+                task_status="completed",
+                is_trial=False,
+                counts={},
+                summary_payload={"batch_role": "supplemental"},
+            )
+
+        with TestClient(app) as client:
+            ov_default = client.get("/api/v1/qc/running/overview", params={"source_id": SRC}).json()["data"]
+            ov_explicit = client.get(
+                "/api/v1/qc/running/overview", params={"source_id": SRC, "qc_date": qc_date}
+            ).json()["data"]
+            dash = client.get(
+                "/api/v1/qc/running/analytics/dashboard", params={"source_id": SRC}
+            ).json()["data"]
+            tasks = client.get("/api/v1/qc/running/tasks", params={"source_id": SRC}).json()["data"]
+
+            assert ov_default["has_official_daily_batch"] is True
+            assert ov_explicit["has_official_daily_batch"] is True
+            assert ov_default["official_batch"]["batch_job_id"] == "sim-batch-2026-12-30"
+            assert ov_explicit["official_batch"]["batch_job_id"] == "sim-batch-2026-12-30"
+            assert ov_default["counts"]["confirmed_issue_cases"] == 1
+            assert ov_explicit["counts"]["confirmed_issue_cases"] == 1
+            assert dash["overview"]["confirmed_issue_cases"] == 1
+            assert any(
+                t["batch_job_id"] == "sim-batch-2026-12-30" and t["included_in_official_stats"] is True
+                for t in tasks["items"]
+            )
+    finally:
+        engine.dispose()
+
+
+def test_r4_p1_scheduled_leaf_shards_failed_doc_and_degraded_notice(monkeypatch, tmp_path: Path):
+    """R4-P1 + 非阻断2/3：真实全院定时 leaf 分片非首片可回看、错片与篡改分片拒绝、失败病例原文快照独立可用、损坏结果降级带明确提示。"""
+    engine, factory, tracking, store, app, actor_box = _setup_isolated_app(monkeypatch)
+    try:
+        monkeypatch.setattr(cms, "storage_root", lambda: tmp_path)
+        monkeypatch.setattr(cms, "source_binding", lambda identity: "isolated-r4-shard-binding")
+
+        qc_date = "2026-12-30"
+        cutoff = f"{qc_date}T00:00:00+08:00"
+        m1 = _make_case_meta(pid="SIM001", vid="SIM-V001", name="首片患者1", doctor="张明医生", qc_date=qc_date)
+        m2 = _make_case_meta(pid="SIM002", vid="SIM-V002", name="次片患者2", doctor="张明医生", qc_date=qc_date)
+        m16 = _make_case_meta(pid="SIM016", vid="SIM-V016", name="失败患者16", doctor="张明医生", qc_date=qc_date)
+        _bind_roster(app, {qc_date: [m1, m2, m16]})
+
+        root_id = "sim-batch-2026-12-30"
+        child_id = "sim-batch-2026-12-30-sub"
+
+        pipe.sync_running_batch_to_tracking_and_analytics(
+            factory,
+            run_key=f"r4-shard-official-{qc_date}",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=qc_date,
+            evaluation_cutoff=cutoff,
+            data_cutoff_time=cutoff,
+            trigger_mode="scheduled",
+            batch_job_id=root_id,
+            evaluated_rule_ids=[RULES_3[0][0]],
+            frozen_cases=[m1, m2, m16],
+            items=[
+                _make_item(inst=INST, pid="SIM001", vid="SIM-V001", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="首片缺陷"),
+                _make_item(inst=INST, pid="SIM002", vid="SIM-V002", rule_id=RULES_3[0][0], rule_name=RULES_3[0][1], source_doc=RULES_3[0][2], state="S02", conclusion="次片缺陷"),
+            ],
+            failed_records=[{"institute_id": INST, "patient_id": "SIM016", "visit_id": "SIM-V016", "error": "timeout"}],
+            tracking_service=tracking,
+            snapshot_store=store,
+        )
+
+        # 持久化原文快照（含首片、次片及执行失败的 SIM016）
+        for pid, vid, body in (
+            ("SIM001", "SIM-V001", "R4合成原文1"),
+            ("SIM002", "SIM-V002", "R4合成原文2"),
+            ("SIM016", "SIM-V016", "R4失败病例仍已保存的冻结原文16"),
+        ):
+            cms.persist(
+                root_id,
+                {
+                    "identity": [INST, pid, vid],
+                    "binding": "isolated-r4-shard-binding",
+                    "protocol": cms.PROTOCOL,
+                    "body": body,
+                },
+            )
+
+        official_run = {
+            "batch_job_id": root_id,
+            "summary": {
+                "shards": {
+                    "shard_group_id": "group1",
+                    "shard_total": 2,
+                    "shard_job_ids": [root_id, child_id],
+                }
+            },
+        }
+
+        def _make_leaf_shard(idx: int, jid: str, pid: str, vid: str, parent: Optional[str] = None, created_by: str = "u-qcmgr"):
+            return {
+                "id": jid,
+                "job_kind": "leaf",
+                "scope": "running",
+                "created_by": created_by,
+                "parent_job_id": parent,
+                "child_job_ids": [] if idx else [child_id],
+                "filters": {
+                    "record_refs": [{"institute_id": INST, "patient_id": pid, "visit_id": vid}],
+                    "daily_schedule": {
+                        "root_job_id": root_id,
+                        "shard_index": idx,
+                        "shard_total": 2,
+                        "trigger_mode": "scheduled",
+                        "source_id": SRC,
+                        "qc_date": qc_date,
+                    },
+                    "clinical_source": {"id": "legacy_pg", "binding": ""},
+                },
+            }
+
+        class _LeafShardWorkspace:
+            def __init__(self, *, broken_canonical: bool = False, tamper_owner: bool = False):
+                self._broken = broken_canonical
+                self._tamper = tamper_owner
+
+            def get_batch_job_attempt(self, job_id: str, **kwargs):
+                jobs = {
+                    root_id: _make_leaf_shard(0, root_id, "SIM001", "SIM-V001", None),
+                    child_id: _make_leaf_shard(
+                        1,
+                        child_id,
+                        "SIM002",
+                        "SIM-V002",
+                        root_id,
+                        created_by="evil-other" if self._tamper else "u-qcmgr",
+                    ),
+                }
+                return jobs.get(job_id)
+
+            def get_batch_job_luxian_0609_record_result(self, *, job, ref, projection_key=None):
+                if self._broken:
+                    return {
+                        "state": "technical_error",
+                        "job_id": job["id"],
+                        "reason_code": "canonical_result_envelope_invalid",
+                        "items": [],
+                    }
+                return None
+
+        ws = _LeafShardWorkspace()
+        # 1. 首片与次片全部按真实分片血缘解析，错片继续 422 拒绝
+        r1_none = snapshot_reader.resolve_historical_job_lineage(
+            official_run=official_run, case_row={"latest_job_id": root_id}, identity=(INST, "SIM001", "SIM-V001"), requested_job_id=None, workspace=ws
+        )
+        assert (r1_none.target_shard_job_id, r1_none.material_job_id) == (root_id, root_id)
+
+        with pytest.raises(snapshot_reader.SnapshotBatchMismatchError):
+            snapshot_reader.resolve_historical_job_lineage(
+                official_run=official_run, case_row={"latest_job_id": root_id}, identity=(INST, "SIM001", "SIM-V001"), requested_job_id=child_id, workspace=ws
+            )
+
+        for req_jid in (None, root_id, child_id):
+            r2 = snapshot_reader.resolve_historical_job_lineage(
+                official_run=official_run, case_row={"latest_job_id": root_id}, identity=(INST, "SIM002", "SIM-V002"), requested_job_id=req_jid, workspace=ws
+            )
+            assert (r2.target_shard_job_id, r2.material_job_id) == (child_id, root_id)
+
+        # 篡改次片 created_by -> 严格拒绝
+        with pytest.raises(snapshot_reader.SnapshotReadError):
+            snapshot_reader.resolve_historical_job_lineage(
+                official_run=official_run,
+                case_row={"latest_job_id": root_id},
+                identity=(INST, "SIM002", "SIM-V002"),
+                requested_job_id=child_id,
+                workspace=_LeafShardWorkspace(tamper_owner=True),
+            )
+
+        # 2. 失败病例 SIM016 独立核验原文快照（has_document_snapshot=True）且 /snapshot-documents 可读
+        monkeypatch.setattr(workspace_router, "_workspace_service", lambda *a, **k: _LeafShardWorkspace(broken_canonical=True))
+        with TestClient(app) as client:
+            r16_res = client.get(
+                "/api/v1/qc/running/records/SIM-V016/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM016", "qc_date": qc_date},
+            )
+            assert r16_res.status_code == 200
+            d16 = r16_res.json()["data"]
+            assert d16["snapshot_available"] is False
+            assert d16["qc_execution_status"] == "failed"
+            assert d16["has_document_snapshot"] is True
+            assert d16["document_snapshot_notice"] is None
+
+            r16_doc = client.get(
+                "/api/v1/qc/running/records/SIM-V016/snapshot-documents",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM016", "qc_date": qc_date},
+            )
+            assert r16_doc.status_code == 200
+            assert "R4失败病例仍已保存的冻结原文16" in r16_doc.json()["data"]["documents"][0]["content"]
+
+            # 3. 完整结果损坏降级至 071 冻结日报事实时带明确提示（质控主管见原因码，受限医生脱敏）
+            r1_mgr = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": qc_date},
+            ).json()["data"]
+            assert r1_mgr["snapshot_available"] is True
+            assert r1_mgr["snapshot_mode"] == "frozen_daily_snapshot"
+            assert r1_mgr["result_degraded"] is True
+            assert r1_mgr["degraded_reason"] == "canonical_result_envelope_invalid"
+            assert "已降级展示" in (r1_mgr["snapshot_notice"] or "")
+
+            with factory.begin() as ses:
+                ses.add(
+                    MedicalRecordFrontpage(
+                        institute_id=INST,
+                        patient_id="SIM001",
+                        visit_id="SIM-V001",
+                        discharge_dept_name="心血管内科",
+                        attending_physician_sign="张明医生",
+                    )
+                )
+            actor_box["user"] = {
+                "id": "u-doc-zm",
+                "username": "syn_doc_zm",
+                "email": "zhang@hospital.local",
+                "role": "doctor",
+                "roles": ["doctor"],
+                "department": "心血管内科",
+                "display_name": "张明医生",
+                "institute_id": INST,
+            }
+            r1_doc_resp = client.get(
+                "/api/v1/qc/running/records/SIM-V001/snapshot-result",
+                params={"source_id": SRC, "institute_id": INST, "patient_id": "SIM001", "qc_date": qc_date},
+            )
+            assert r1_doc_resp.status_code == 200
+            r1_doc_role = r1_doc_resp.json()["data"]
+            assert r1_doc_role["result_degraded"] is True
+            assert r1_doc_role["degraded_reason"] is None
+            assert "canonical_result_envelope_invalid" not in (r1_doc_role["snapshot_notice"] or "")
+            assert "已降级展示" in (r1_doc_role["snapshot_notice"] or "")
+    finally:
+        engine.dispose()

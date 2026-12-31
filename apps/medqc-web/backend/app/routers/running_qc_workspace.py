@@ -71,6 +71,7 @@ from ..services.running_qc_snapshot_reader import (
     SnapshotBatchMismatchError,
     SnapshotReadError,
     check_historical_document_snapshot,
+    load_historical_batch_job_result_with_meta,
     load_historical_document_snapshot,
     project_snapshot_items_for_viewer,
     resolve_historical_job_lineage,
@@ -80,6 +81,7 @@ from ..services.running_qc_tracking import (
     CaseEvaluationContext,
     RunningQCTrackingService,
     build_daily_run_id,
+    normalize_run_key,
     summarize_tracks_counts,
 )
 from ..services.ward_assistant.access import (
@@ -546,23 +548,60 @@ def _build_merged_records_dataset(
     tracking = _tracking_service(request)
     inst_filter = None if actor.get("is_global_institute") else (_safe_str(actor.get("institute_id")) or None)
 
-    recent_runs = tracking.list_daily_runs(
+    # R4-P1：先按机构、业务日期与正式任务类型（trigger_mode=scheduled）确定权威有效正式批次，
+    # 再按已确定的目标日期拉取同日手动补充复查，彻底杜绝大量手动复查把凌晨正式批次挤出窗口。
+    scheduled_runs = tracking.list_daily_runs(
         source_id=source_id,
         institute_id=inst_filter,
-        limit=60,
+        trigger_mode="scheduled",
+        limit=200,
     )
     runs_by_id: dict[str, dict[str, Any]] = {
-        _safe_str(r.get("id")): r for r in recent_runs if _safe_str(r.get("id"))
+        _safe_str(r.get("id")): r for r in scheduled_runs if _safe_str(r.get("id"))
     }
-    # A1/T24：显式历史日期查询按 qc_date 精确拉取并合并，不受最近 60 条窗口截断
     if qc_date:
-        exact_date_runs = tracking.list_daily_runs(
+        exact_sched_runs = tracking.list_daily_runs(
             source_id=source_id,
             institute_id=inst_filter,
             qc_date=qc_date,
+            trigger_mode="scheduled",
             limit=500,
         )
-        for r in exact_date_runs:
+        for r in exact_sched_runs:
+            rid = _safe_str(r.get("id"))
+            if rid and rid not in runs_by_id:
+                runs_by_id[rid] = r
+
+    # 仅在全库尚无任何凌晨定时记录时（如纯手动试跑场景 T15），回退读取手动批次以支持日期发现
+    if not runs_by_id:
+        fallback_manual_recent = tracking.list_daily_runs(
+            source_id=source_id,
+            institute_id=inst_filter,
+            qc_date=qc_date,
+            trigger_mode="manual",
+            limit=60,
+        )
+        for r in fallback_manual_recent:
+            rid = _safe_str(r.get("id"))
+            if rid and rid not in runs_by_id:
+                runs_by_id[rid] = r
+
+    prelim_selection = resolve_daily_batch_selection(
+        list(runs_by_id.values()),
+        source_id=source_id,
+        institute_id=inst_filter,
+        qc_date=qc_date,
+    )
+    resolved_target_date = qc_date or prelim_selection.qc_date
+    if resolved_target_date:
+        target_date_manual_runs = tracking.list_daily_runs(
+            source_id=source_id,
+            institute_id=inst_filter,
+            qc_date=resolved_target_date,
+            trigger_mode="manual",
+            limit=500,
+        )
+        for r in target_date_manual_runs:
             rid = _safe_str(r.get("id"))
             if rid and rid not in runs_by_id:
                 runs_by_id[rid] = r
@@ -1052,7 +1091,14 @@ def _build_merged_records_dataset(
         # 仅当本病例存在 qc_status == "completed" 的手动复查（或无失败尝试记录但追踪被有效更新）时，才写入 latest_valid_recheck
         if valid_pair is not None or (attempt_pair is None and newer_same_day_tracks):
             valid_snap, valid_run = valid_pair if valid_pair is not None else ({}, {})
-            if not is_historical_date_query and same_cohort_tracks:
+            if valid_pair is not None:
+                # R4-P1：历史手动复查结论严格取该复查批次冻结快照，绝不因后续定时重跑或跨日任务改写历史复查结果
+                r_new = int(valid_snap.get("new_issue_count") or 0)
+                r_pers = int(valid_snap.get("persisting_issue_count") or 0)
+                r_rect = int(valid_snap.get("rectified_issue_count") or 0)
+                r_unver = int(valid_snap.get("unverifiable_issue_count") or 0)
+                r_open = int(valid_snap.get("current_issue_count") or (r_new + r_pers))
+            else:
                 r_new = sum(1 for t in same_cohort_tracks if t["track_status"] == "new")
                 r_pers = sum(1 for t in same_cohort_tracks if t["track_status"] == "persisting")
                 r_rect = sum(
@@ -1060,12 +1106,6 @@ def _build_merged_records_dataset(
                 )
                 r_unver = sum(1 for t in same_cohort_tracks if t["track_status"] == "unverifiable")
                 r_open = r_new + r_pers
-            else:
-                r_new = int(valid_snap.get("new_issue_count") or 0)
-                r_pers = int(valid_snap.get("persisting_issue_count") or 0)
-                r_rect = int(valid_snap.get("rectified_issue_count") or 0)
-                r_unver = int(valid_snap.get("unverifiable_issue_count") or 0)
-                r_open = int(valid_snap.get("current_issue_count") or (r_new + r_pers))
             r_raw_abn = (
                 int(valid_snap.get("abnormal_count") or 0)
                 + int(valid_snap.get("data_gap_rule_count") or valid_snap.get("data_gap_count") or 0)
@@ -1136,9 +1176,44 @@ def _build_merged_records_dataset(
                 "status_label": latest_recheck_attempt["status_label"],
             }
 
+        # 独立展示当前实时整改追踪状态（不覆盖当日冻结批次结论，也不改写历史复查冻结结论）
+        current_tracking_status: Optional[dict[str, Any]] = None
+        if same_cohort_tracks:
+            live_new = sum(1 for t in same_cohort_tracks if t["track_status"] == "new")
+            live_pers = sum(1 for t in same_cohort_tracks if t["track_status"] == "persisting")
+            live_rect = sum(
+                1 for t in same_cohort_tracks if _is_track_rectified_on_date(t, effective_qc_date)
+            )
+            live_unver = sum(1 for t in same_cohort_tracks if t["track_status"] == "unverifiable")
+            live_open = live_new + live_pers
+            live_checked_at = max(
+                (_safe_str(t.get("last_checked_at")) for t in same_cohort_tracks),
+                default="",
+            ) or None
+            if live_open == 0 and live_rect > 0 and live_unver == 0:
+                live_label = "当前已整改（无未闭环问题）"
+            elif live_rect > 0:
+                live_label = f"当前已整改 {live_rect} 项 · 仍存 {live_open} 项"
+            elif live_open == 0 and live_unver > 0:
+                live_label = "当前存在待核/未证实项"
+            elif live_open == 0:
+                live_label = "当前无未闭环问题"
+            else:
+                live_label = f"当前未闭环 {live_open} 项"
+            current_tracking_status = {
+                "current_issue_count": live_open,
+                "new_issue_count": live_new,
+                "persisting_issue_count": live_pers,
+                "rectified_issue_count": live_rect,
+                "unverifiable_issue_count": 0 if restricted_viewer else live_unver,
+                "last_checked_at": live_checked_at,
+                "status_label": live_label,
+            }
+
         rec["latest_recheck_attempt"] = latest_recheck_attempt
         rec["latest_valid_recheck"] = latest_valid_recheck
         rec["latest_recheck_status"] = latest_recheck_status
+        rec["current_tracking_status"] = current_tracking_status
 
         # 执行状态、资料完整性与临床缺陷分离判定（必须在受限视角清零工程计数前计算）：
         # 仅完整执行、无确定问题且无资料待核/异常的病历才允许认定为正常无问题（is_clean_pass=True）
@@ -1701,12 +1776,27 @@ async def get_running_qc_record_tracking(
                 live_case["visit_id"],
             )
             tracking_m = _tracking_service(request)
-            all_runs_m = await run_in_threadpool(
+            sched_runs_m = await run_in_threadpool(
                 tracking_m.list_daily_runs,
                 source_id=resolved_source,
                 institute_id=iid_m,
+                trigger_mode="scheduled",
+                limit=60,
+            )
+            manual_runs_m = await run_in_threadpool(
+                tracking_m.list_daily_runs,
+                source_id=resolved_source,
+                institute_id=iid_m,
+                trigger_mode="manual",
                 limit=30,
             )
+            seen_m_ids: set[str] = set()
+            all_runs_m: list[dict[str, Any]] = []
+            for r in (*sched_runs_m, *manual_runs_m):
+                rid = _safe_str(r.get("id"))
+                if rid and rid not in seen_m_ids:
+                    seen_m_ids.add(rid)
+                    all_runs_m.append(r)
             hist_runs_m: list[dict[str, Any]] = []
             for run in all_runs_m:
                 case_snaps = (run.get("summary") or {}).get("case_snapshots") or []
@@ -1955,25 +2045,39 @@ async def get_running_qc_record_tracking(
             )
         tracks = sanitized_tracks
 
-    recent_case_runs = await run_in_threadpool(
+    recent_sched_case_runs = await run_in_threadpool(
         tracking.list_daily_runs,
         source_id=resolved_source,
         institute_id=iid,
+        trigger_mode="scheduled",
+        limit=120,
+    )
+    recent_manual_case_runs = await run_in_threadpool(
+        tracking.list_daily_runs,
+        source_id=resolved_source,
+        institute_id=iid,
+        trigger_mode="manual",
         limit=60,
     )
-    case_runs_by_id = {_safe_str(r.get("id")): r for r in recent_case_runs if _safe_str(r.get("id"))}
+    case_runs_by_id = {
+        _safe_str(r.get("id")): r
+        for r in (*recent_sched_case_runs, *recent_manual_case_runs)
+        if _safe_str(r.get("id"))
+    }
     if qc_date:
-        exact_case_runs = await run_in_threadpool(
-            tracking.list_daily_runs,
-            source_id=resolved_source,
-            institute_id=iid,
-            qc_date=qc_date,
-            limit=100,
-        )
-        for r in exact_case_runs:
-            rid = _safe_str(r.get("id"))
-            if rid and rid not in case_runs_by_id:
-                case_runs_by_id[rid] = r
+        for trig in ("scheduled", "manual"):
+            exact_case_runs = await run_in_threadpool(
+                tracking.list_daily_runs,
+                source_id=resolved_source,
+                institute_id=iid,
+                qc_date=qc_date,
+                trigger_mode=trig,
+                limit=100,
+            )
+            for r in exact_case_runs:
+                rid = _safe_str(r.get("id"))
+                if rid and rid not in case_runs_by_id:
+                    case_runs_by_id[rid] = r
     all_runs = list(case_runs_by_id.values())
     history_runs: list[dict[str, Any]] = []
     for run in all_runs:
@@ -2330,6 +2434,9 @@ def _try_load_historical_batch_job_result(
     )
 
 
+_default_try_load_historical_batch_job_result = _try_load_historical_batch_job_result
+
+
 def _check_historical_document_snapshot_exists(
     *,
     job_id: str,
@@ -2548,7 +2655,23 @@ async def get_running_qc_record_snapshot_result(
         ),
     }
 
+    async def _probe_doc_snapshot() -> tuple[bool, Optional[dict[str, Any]], Optional[str]]:
+        if not (lineage.material_job_id or target_job_id):
+            return False, None, None
+        try:
+            return await run_in_threadpool(
+                check_historical_document_snapshot,
+                job_id=lineage.material_job_id or target_job_id,
+                fallback_job_id=target_job_id,
+                institute_id=iid,
+                patient_id=pid,
+                visit_id=vid,
+            )
+        except SnapshotReadError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     if not has_frozen_case or selected_run is None:
+        has_doc_snap, doc_ref_meta, resolved_mat_job_id = await _probe_doc_snapshot()
         return success_response(
             data={
                 "case_ref": {"institute_id": iid, "patient_id": pid, "visit_id": vid},
@@ -2558,13 +2681,19 @@ async def get_running_qc_record_snapshot_result(
                 "snapshot_available": False,
                 "snapshot_mode": "unavailable",
                 "snapshot_notice": f"所选质控日（{qc_date}）缺少该病历的冻结快照，当日快照不可回看，已禁止展示其他日期或最新结果。",
-                "has_document_snapshot": False,
-                "document_snapshot_captured_at": None,
-                "document_snapshot_notice": f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。",
+                "result_degraded": False,
+                "degraded_reason": None,
+                "has_document_snapshot": has_doc_snap,
+                "document_snapshot_captured_at": (doc_ref_meta or {}).get("captured_at"),
+                "document_snapshot_notice": (
+                    None
+                    if has_doc_snap
+                    else f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。"
+                ),
                 "visibility_notice": None,
                 "job_id": lineage.authoritative_job_id,
                 "root_job_id": lineage.root_job_id,
-                "material_job_id": lineage.material_job_id,
+                "material_job_id": resolved_mat_job_id or lineage.material_job_id,
                 "record_ref": None,
                 "evaluation_cutoff": dataset.get("evaluation_cutoff"),
                 "completed_at": completed_at,
@@ -2579,32 +2708,35 @@ async def get_running_qc_record_snapshot_result(
         )
 
     # 1. 优先按精确历史尝试（get_batch_job_attempt + 分片定位）读取完整单病历结果快照（T18/T19）
+    batch_degradation: Optional[dict[str, Any]] = None
     try:
-        batch_saved_payload = await run_in_threadpool(
-            _try_load_historical_batch_job_result,
-            job_id=target_job_id,
-            institute_id=iid,
-            patient_id=pid,
-            visit_id=vid,
-            current_user=current_user,
-            workspace=workspace,
-            target_job=lineage.target_job,
-        )
+        if _try_load_historical_batch_job_result is _default_try_load_historical_batch_job_result:
+            batch_saved_payload, batch_degradation = await run_in_threadpool(
+                load_historical_batch_job_result_with_meta,
+                job_id=target_job_id,
+                institute_id=iid,
+                patient_id=pid,
+                visit_id=vid,
+                current_user=current_user,
+                workspace=workspace,
+                target_job=lineage.target_job,
+            )
+        else:
+            batch_saved_payload = await run_in_threadpool(
+                _try_load_historical_batch_job_result,
+                job_id=target_job_id,
+                institute_id=iid,
+                patient_id=pid,
+                visit_id=vid,
+                current_user=current_user,
+                workspace=workspace,
+                target_job=lineage.target_job,
+            )
     except SnapshotReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if batch_saved_payload is not None:
-        try:
-            has_doc_snap, doc_ref_meta, resolved_mat_job_id = await run_in_threadpool(
-                check_historical_document_snapshot,
-                job_id=lineage.material_job_id or target_job_id,
-                fallback_job_id=target_job_id,
-                institute_id=iid,
-                patient_id=pid,
-                visit_id=vid,
-            )
-        except SnapshotReadError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        has_doc_snap, doc_ref_meta, resolved_mat_job_id = await _probe_doc_snapshot()
 
         projected_items = list(batch_saved_payload.get("items") or [])
         visibility_notice = (
@@ -2621,6 +2753,8 @@ async def get_running_qc_record_snapshot_result(
                 "snapshot_available": True,
                 "snapshot_mode": "batch_job_saved",
                 "snapshot_notice": None,
+                "result_degraded": False,
+                "degraded_reason": None,
                 "has_document_snapshot": has_doc_snap,
                 "document_snapshot_captured_at": (doc_ref_meta or {}).get("captured_at"),
                 "document_snapshot_notice": (
@@ -2648,6 +2782,8 @@ async def get_running_qc_record_snapshot_result(
     # 2. 次选读取 071 每日冻结病例与问题快照（独立核验原文快照 T12/T20，统一走权威角色投影 T13）
     exec_status = _safe_str(case_row.get("qc_status"), default="not_run").lower()
     if exec_status in {"failed", "not_run", "blocked"}:
+        # 即使当日质控执行失败，仍须独立核验当日冻结病历原文快照是否已保存，禁止误报无历史原文
+        has_doc_snap, doc_ref_meta, resolved_mat_job_id = await _probe_doc_snapshot()
         return success_response(
             data={
                 "case_ref": {"institute_id": iid, "patient_id": pid, "visit_id": vid},
@@ -2656,14 +2792,20 @@ async def get_running_qc_record_snapshot_result(
                 "is_historical_view": is_historical_view,
                 "snapshot_available": False,
                 "snapshot_mode": "unavailable",
-                "snapshot_notice": f"该病历在所选质控日（{qc_date}）未完成质控执行，当日快照不可回看，已禁止展示其他日期或最新结果。",
-                "has_document_snapshot": False,
-                "document_snapshot_captured_at": None,
-                "document_snapshot_notice": f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。",
+                "snapshot_notice": f"该病历在所选质控日（{qc_date}）未完成质控执行，当日结果快照不可回看，已禁止展示其他日期或最新结果。",
+                "result_degraded": False,
+                "degraded_reason": None,
+                "has_document_snapshot": has_doc_snap,
+                "document_snapshot_captured_at": (doc_ref_meta or {}).get("captured_at"),
+                "document_snapshot_notice": (
+                    None
+                    if has_doc_snap
+                    else f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。"
+                ),
                 "visibility_notice": None,
                 "job_id": lineage.authoritative_job_id,
                 "root_job_id": lineage.root_job_id,
-                "material_job_id": lineage.material_job_id,
+                "material_job_id": resolved_mat_job_id or lineage.material_job_id,
                 "record_ref": None,
                 "evaluation_cutoff": selected_run.get("evaluation_cutoff") or dataset.get("evaluation_cutoff"),
                 "completed_at": completed_at,
@@ -2712,6 +2854,7 @@ async def get_running_qc_record_snapshot_result(
                 break
 
     if not raw_outcomes:
+        has_doc_snap, doc_ref_meta, resolved_mat_job_id = await _probe_doc_snapshot()
         return success_response(
             data={
                 "case_ref": {"institute_id": iid, "patient_id": pid, "visit_id": vid},
@@ -2721,13 +2864,23 @@ async def get_running_qc_record_snapshot_result(
                 "snapshot_available": False,
                 "snapshot_mode": "unavailable",
                 "snapshot_notice": f"所选质控日（{qc_date}）未保存逐条规则冻结快照，当日快照不可回看，已禁止展示其他日期或最新结果。",
-                "has_document_snapshot": False,
-                "document_snapshot_captured_at": None,
-                "document_snapshot_notice": f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。",
+                "result_degraded": bool(batch_degradation and batch_degradation.get("degraded")),
+                "degraded_reason": (
+                    None
+                    if restricted_viewer
+                    else (batch_degradation.get("reason_code") if batch_degradation else None)
+                ),
+                "has_document_snapshot": has_doc_snap,
+                "document_snapshot_captured_at": (doc_ref_meta or {}).get("captured_at"),
+                "document_snapshot_notice": (
+                    None
+                    if has_doc_snap
+                    else f"所选质控日（{qc_date}）未保存当日病历原文快照，当日快照不可回看，已禁止静默展示当前最新病历。"
+                ),
                 "visibility_notice": None,
                 "job_id": lineage.authoritative_job_id,
                 "root_job_id": lineage.root_job_id,
-                "material_job_id": lineage.material_job_id,
+                "material_job_id": resolved_mat_job_id or lineage.material_job_id,
                 "record_ref": None,
                 "evaluation_cutoff": selected_run.get("evaluation_cutoff") or dataset.get("evaluation_cutoff"),
                 "completed_at": completed_at,
@@ -2805,17 +2958,26 @@ async def get_running_qc_record_snapshot_result(
     )
 
     # A4/T12 & T20：071 冻结快照分支同样独立核验 case_material_snapshot 原文快照可用性
-    try:
-        has_doc_snap, doc_ref_meta, resolved_mat_job_id = await run_in_threadpool(
-            check_historical_document_snapshot,
-            job_id=lineage.material_job_id or target_job_id,
-            fallback_job_id=target_job_id,
-            institute_id=iid,
-            patient_id=pid,
-            visit_id=vid,
-        )
-    except SnapshotReadError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    has_doc_snap, doc_ref_meta, resolved_mat_job_id = await _probe_doc_snapshot()
+
+    is_degraded_fallback = bool(batch_degradation and batch_degradation.get("degraded"))
+    degraded_reason_code = (
+        _safe_str(batch_degradation.get("reason_code"))
+        if is_degraded_fallback and isinstance(batch_degradation, Mapping)
+        else ""
+    )
+    degraded_snapshot_notice: Optional[str] = None
+    if is_degraded_fallback:
+        if restricted_viewer:
+            degraded_snapshot_notice = (
+                f"所选质控日（{qc_date}）完整批次结果快照读取异常，已降级展示当日冻结日报事实，仅供参考。"
+            )
+        else:
+            reason_suffix = f"（{degraded_reason_code}）" if degraded_reason_code else ""
+            degraded_snapshot_notice = (
+                f"所选质控日（{qc_date} · 批次 {lineage.authoritative_job_id or target_job_id}）"
+                f"完整批次结果快照读取异常{reason_suffix}，已降级展示当日 071 冻结日报事实。"
+            )
 
     return success_response(
         data={
@@ -2825,7 +2987,11 @@ async def get_running_qc_record_snapshot_result(
             "is_historical_view": is_historical_view,
             "snapshot_available": True,
             "snapshot_mode": "frozen_daily_snapshot",
-            "snapshot_notice": None,
+            "snapshot_notice": degraded_snapshot_notice,
+            "result_degraded": is_degraded_fallback,
+            "degraded_reason": (
+                None if restricted_viewer else (degraded_reason_code or None)
+            ),
             "has_document_snapshot": has_doc_snap,
             "document_snapshot_captured_at": (doc_ref_meta or {}).get("captured_at"),
             "document_snapshot_notice": (
@@ -3420,12 +3586,13 @@ async def create_manual_running_qc_job(
 
     def _build_manual_run_key(inst_id: str, group_date: str) -> str:
         if norm_request_id:
-            # 绑定操作主体 actor_id + 来源 + 机构 + 业务日，杜绝跨用户/跨患者借用同 request_id 越权泄露（A2/T22）
-            return (
+            # 绑定操作主体 actor_id + 来源 + 机构 + 业务日，并统一规范化至 <=128 字符，
+            # 确保响应 run_id 与落库 070/071 run_id 在长 request_id 场景下完全一致（R4-P0）
+            return normalize_run_key(
                 f"manual:{resolved_source}:{inst_id}:{group_date}"
                 f":u:{actor_id_for_key}:req:{norm_request_id}"
             )
-        return f"manual:{resolved_source}:{inst_id}:{group_date}:{run_uuid}"
+        return normalize_run_key(f"manual:{resolved_source}:{inst_id}:{group_date}:{run_uuid}")
 
     def _assert_replay_owner_and_fingerprint(existing_run: Mapping[str, Any]) -> None:
         ex_owner = _safe_str(existing_run.get("created_by"))
@@ -3725,11 +3892,38 @@ async def create_manual_running_qc_job(
         ) -> dict[str, Any]:
             with tracking._sessions() as ses:
                 try:
-                    # 事务内二次幂等检查，防并发重复 request_id 产生重复追踪变更
+                    # 事务内二次幂等检查 + 原子占位插入 070 唯一键（insert_only=True），
+                    # 由数据库唯一约束 uq_running_qc_daily_runs_run_key 原子裁决并发竞争，
+                    # 彻底杜绝 PostgreSQL READ COMMITTED 下 SELECT->UPDATE 覆盖既有 070/071 与追踪记录（R4-P0）
                     if norm_request_id:
                         existing_in_tx = tracking.get_daily_run_by_run_key(_run_key, session=ses)
                         if existing_in_tx is not None:
                             return {"replayed": True, "existing_run": existing_in_tx}
+                        tracking.upsert_daily_run(
+                            run_key=_run_key,
+                            source_id=resolved_source,
+                            institute_id=_inst_id,
+                            qc_date=_group_date,
+                            evaluation_cutoff=default_cutoff,
+                            data_cutoff_time=default_cutoff,
+                            trigger_mode="manual",
+                            batch_job_id=_job_id,
+                            task_status="running",
+                            is_trial=False,
+                            rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
+                            rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                            counts={},
+                            data_warnings=[],
+                            summary_payload={
+                                "batch_role": "supplemental",
+                                "request_id": norm_request_id,
+                                "request_fingerprint": canonical_request_fingerprint,
+                                "root_job_id": _job_id,
+                            },
+                            created_by=actor.get("actor_id"),
+                            session=ses,
+                            insert_only=True,
+                        )
 
                     inst_snaps: list[dict[str, Any]] = []
                     group_issues: list[dict[str, Any]] = []

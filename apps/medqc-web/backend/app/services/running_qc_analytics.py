@@ -624,13 +624,16 @@ class RunningQCAnalyticsService:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
     ) -> dict[str, Any]:
-        recent_runs = self._tracking.list_daily_runs(
+        # R4-P1：优先按正式任务类型（trigger_mode=scheduled）拉取每日正式候选批次，
+        # 彻底防止大量同日手动复查把凌晨正式批次挤出查询窗口，再按需补充对应日期范围的手动批次。
+        scheduled_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
+            trigger_mode="scheduled",
             limit=200,
         )
         runs_by_id: dict[str, dict[str, Any]] = {
-            _safe_str(r.get("id")): r for r in recent_runs if _safe_str(r.get("id"))
+            _safe_str(r.get("id")): r for r in scheduled_runs if _safe_str(r.get("id"))
         }
         # 显式历史日期或日期区间查询不受最近 200 条限制（T24）
         if qc_date:
@@ -639,23 +642,37 @@ class RunningQCAnalyticsService:
                 prev_day = (date.fromisoformat(exact_date) - timedelta(days=1)).isoformat()
             except ValueError:
                 prev_day = exact_date
-            for r in self._tracking.list_daily_runs(
-                source_id=source_id,
-                institute_id=institute_id,
-                start_date=prev_day,
-                end_date=exact_date,
-                limit=500,
-            ):
-                rid = _safe_str(r.get("id"))
-                if rid and rid not in runs_by_id:
-                    runs_by_id[rid] = r
+            for trig in ("scheduled", "manual"):
+                for r in self._tracking.list_daily_runs(
+                    source_id=source_id,
+                    institute_id=institute_id,
+                    start_date=prev_day,
+                    end_date=exact_date,
+                    trigger_mode=trig,
+                    limit=500,
+                ):
+                    rid = _safe_str(r.get("id"))
+                    if rid and rid not in runs_by_id:
+                        runs_by_id[rid] = r
         elif start_date or end_date:
+            for trig in ("scheduled", "manual"):
+                for r in self._tracking.list_daily_runs(
+                    source_id=source_id,
+                    institute_id=institute_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    trigger_mode=trig,
+                    limit=500,
+                ):
+                    rid = _safe_str(r.get("id"))
+                    if rid and rid not in runs_by_id:
+                        runs_by_id[rid] = r
+        elif not runs_by_id:
             for r in self._tracking.list_daily_runs(
                 source_id=source_id,
                 institute_id=institute_id,
-                start_date=start_date,
-                end_date=end_date,
-                limit=500,
+                trigger_mode="manual",
+                limit=60,
             ):
                 rid = _safe_str(r.get("id"))
                 if rid and rid not in runs_by_id:
@@ -1990,13 +2007,29 @@ class RunningQCAnalyticsService:
         limit: int = 100,
     ) -> dict[str, Any]:
         """查询运行病历质控任务记录（明确区分每日正式统计批次、失败重试与手动补充复查）。"""
-        all_runs = self._tracking.list_daily_runs(
+        # 先按正式任务类型独立确定权威正式批次，再分页/合并手动补充复查，避免大量手动复查挤掉正式批次
+        scheduled_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
             start_date=start_date,
             end_date=end_date,
+            trigger_mode="scheduled",
+            limit=max(limit, 200),
+        )
+        manual_runs = self._tracking.list_daily_runs(
+            source_id=source_id,
+            institute_id=institute_id,
+            start_date=start_date,
+            end_date=end_date,
+            trigger_mode="manual",
             limit=max(limit, 120),
         )
+        runs_by_id: dict[str, dict[str, Any]] = {}
+        for r in (*scheduled_runs, *manual_runs):
+            rid = _safe_str(r.get("id"))
+            if rid and rid not in runs_by_id:
+                runs_by_id[rid] = r
+        all_runs = list(runs_by_id.values())
         official_by_date, annotated = select_official_daily_batches(all_runs)
         all_run_ids = [_safe_str(r.get("id")) for r in annotated if _safe_str(r.get("id"))]
         case_snaps = self._snapshots.list_case_snapshots(

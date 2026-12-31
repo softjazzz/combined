@@ -1722,4 +1722,170 @@ describe('Running QC V7.1 Workbench', () => {
     expect(drawerWrapper.text()).not.toContain('全部符合要求')
     expect(drawerWrapper.find('[data-testid="running-qc-switch-to-historical-record"]').exists()).toBe(true)
   })
+
+  it('R4 回归：完整结果损坏降级至 071 时展示明确降级提示；失败病例已保存原文时可直接回看历史原文快照', async () => {
+    apiMocks.request.mockImplementation(async (config: { url?: string }) => {
+      const url = String(config.url || '')
+      if (url.includes('/records/V-LONG-45/snapshot-result')) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              case_ref: { institute_id: 'H1', patient_id: 'P-LONG', visit_id: 'V-LONG-45' },
+              qc_date: '2026-12-30',
+              latest_qc_date: '2026-12-30',
+              is_historical_view: false,
+              snapshot_available: true,
+              snapshot_mode: 'frozen_daily_snapshot',
+              result_degraded: true,
+              degraded_reason: 'canonical_result_envelope_invalid',
+              snapshot_notice:
+                '所选质控日（2026-12-30 · 批次 sim-batch-2026-12-30）完整批次结果快照读取异常（canonical_result_envelope_invalid），已降级展示当日 071 冻结日报事实。',
+              has_document_snapshot: true,
+              job_id: 'sim-batch-2026-12-30',
+              evaluation_cutoff: '2026-12-30T00:00:00+08:00',
+              completed_at: '2026-12-30T02:00:00+08:00',
+              read_only: true,
+              summary: {
+                current_issue_count: 1,
+                new_issue_count: 1,
+                persisting_issue_count: 0,
+                rectified_issue_count: 0,
+                unverifiable_issue_count: 0,
+              },
+              items: [
+                {
+                  rule_id: 'LX0609-03-01-05',
+                  rule_name: '会诊意见的具体处置',
+                  status: 'non_compliant',
+                  business_status_code: 'S02',
+                  summary_text: '071 冻结日报缺陷事实',
+                },
+              ],
+              result_payload: null,
+            },
+          },
+        }
+      }
+      if (url.includes('/records/SIM-V016/snapshot-result')) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              case_ref: { institute_id: 'H1', patient_id: 'SIM016', visit_id: 'SIM-V016' },
+              qc_date: '2026-12-30',
+              latest_qc_date: '2026-12-30',
+              is_historical_view: false,
+              snapshot_available: false,
+              snapshot_mode: 'unavailable',
+              snapshot_notice:
+                '该病历在所选质控日（2026-12-30）未完成质控执行，当日结果快照不可回看，已禁止展示其他日期或最新结果。',
+              has_document_snapshot: true,
+              document_snapshot_notice: null,
+              job_id: 'sim-batch-2026-12-30',
+              evaluation_cutoff: '2026-12-30T00:00:00+08:00',
+              qc_execution_status: 'failed',
+              read_only: true,
+              summary: {
+                current_issue_count: 0,
+                new_issue_count: 0,
+                persisting_issue_count: 0,
+                rectified_issue_count: 0,
+                unverifiable_issue_count: 0,
+              },
+              items: [],
+              result_payload: null,
+            },
+          },
+        }
+      }
+      if (url.includes('/records/SIM-V016/snapshot-documents')) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: {
+              case_ref: { institute_id: 'H1', patient_id: 'SIM016', visit_id: 'SIM-V016' },
+              qc_date: '2026-12-30',
+              is_historical_view: false,
+              snapshot_available: true,
+              source_view: 'historical_snapshot',
+              read_only: true,
+              documents: [
+                {
+                  document_id: 'SIM-V016-snapshot-body',
+                  title: '当日冻结病历快照',
+                  document_type: 'frozen_material_snapshot',
+                  content: 'SIM016 失败病例已保存的冻结病历原文',
+                },
+              ],
+            },
+          },
+        }
+      }
+      return { status: 404, data: { success: false, message: 'Not Found' } }
+    })
+
+    // 1. 损坏结果降级至 071 时展示明确降级提示横幅
+    const degradedDrawer = mount(RunningQcHistoricalSnapshotDrawer, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        mode: 'result',
+        record: sampleRecords()[0]!,
+        qcDate: '2026-12-30',
+        sourceId: 'independent_cdm',
+      },
+      global: { stubs: { ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(degradedDrawer)
+    await flushPromises()
+
+    const degradedBanner = degradedDrawer.get('[data-testid="running-qc-historical-degraded-notice"]')
+    expect(degradedBanner.text()).toContain('已降级展示冻结日报事实')
+    expect(degradedBanner.text()).toContain('canonical_result_envelope_invalid')
+
+    // 2. 失败病例 SIM016 在结果视图中显式提供回看当日病历原文快照入口，在病历视图中直接渲染已保存原文
+    const failedRec = {
+      ...sampleRecords()[0]!,
+      patient_id: 'SIM016',
+      visit_id: 'SIM-V016',
+      patient_name: '模拟失败患者16',
+      qc_status: 'failed',
+    }
+    const failedResultDrawer = mount(RunningQcHistoricalSnapshotDrawer, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        mode: 'result',
+        record: failedRec,
+        qcDate: '2026-12-30',
+        sourceId: 'independent_cdm',
+      },
+      global: { stubs: { ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(failedResultDrawer)
+    await flushPromises()
+    expect(failedResultDrawer.find('[data-testid="running-qc-historical-result-unavailable"]').exists()).toBe(true)
+    expect(failedResultDrawer.find('[data-testid="running-qc-switch-to-historical-record"]').exists()).toBe(true)
+
+    const failedRecordDrawer = mount(RunningQcHistoricalSnapshotDrawer, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        mode: 'record',
+        record: failedRec,
+        qcDate: '2026-12-30',
+        sourceId: 'independent_cdm',
+      },
+      global: { stubs: { ADrawer: DrawerStub, Drawer: DrawerStub } },
+    })
+    mountedWrappers.push(failedRecordDrawer)
+    await flushPromises()
+    expect(failedRecordDrawer.get('[data-testid="running-qc-historical-document-content"]').text()).toContain(
+      'SIM016 失败病例已保存的冻结病历原文',
+    )
+  })
 })

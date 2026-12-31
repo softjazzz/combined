@@ -275,6 +275,18 @@
               </div>
 
               <div
+                v-if="snapshot.snapshot_notice"
+                class="running-qc-banner running-qc-banner--warning"
+                role="alert"
+                data-testid="running-qc-historical-degraded-notice"
+              >
+                <span class="running-qc-banner__badge">
+                  {{ snapshot.result_degraded ? '已降级展示冻结日报事实' : '快照说明' }}
+                </span>
+                <span class="running-qc-banner__body">{{ snapshot.snapshot_notice }}</span>
+              </div>
+
+              <div
                 v-if="effectiveVisibilityNotice"
                 class="running-qc-banner running-qc-banner--warning"
                 role="status"
