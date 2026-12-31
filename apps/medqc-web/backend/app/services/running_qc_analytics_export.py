@@ -108,9 +108,12 @@ def render_running_qc_analytics_workbook(
     metric_defs = dashboard.get("metric_definitions") or {}
     aging = dashboard.get("aging") or {}
 
+    trial_view = scope.get("cohort_mode") == "trial"
+    batch_name = "试评" if trial_view else "正式"
+    batch_id = scope.get("representative_run_id") if trial_view else scope.get("official_run_id")
     cohort_label = (
         "推定在院试评隔离视图（不纳入绩效考核及正式排名）"
-        if scope.get("cohort_mode") == "trial"
+        if trial_view
         else "正式在院运行质控统计（严格隔离试评与终末质控）"
     )
 
@@ -122,8 +125,8 @@ def render_running_qc_analytics_workbook(
 
     summary_rows = [
         ("统计场景与队列", cohort_label, "—", str(trial_iso.get("notice") or "")),
-        ("统计业务日期范围", f"{scope.get('start_date') or '—'} 至 {scope.get('end_date') or '—'}", f"锚点日 {scope.get('anchor_date') or '—'}", "严格按当日冻结名单、评价截止时刻与唯一正式批次统计"),
-        ("冻结评价截止时刻", str(scope.get("evaluation_cutoff") or "—"), "—", f"正式批次编号：{scope.get('official_run_id') or '—'}"),
+        ("统计业务日期范围", f"{scope.get('start_date') or '—'} 至 {scope.get('end_date') or '—'}", f"锚点日 {scope.get('anchor_date') or '—'}", f"按当日冻结名单与评价截止时刻，仅统计每日代表批次内的{batch_name}病例"),
+        ("冻结评价截止时刻", str(scope.get("evaluation_cutoff") or "—"), "—", f"{batch_name}批次编号：{batch_id or '—'}"),
         ("在院病历数", int(overview.get("inpatient_cases") or 0), _fmt_delta(yc.get("inpatient_cases_delta")), "冻结名单中所属队列在院病历总数"),
         ("应质控病历数", int(overview.get("should_qc_cases") or 0), _fmt_delta(yc.get("should_qc_cases_delta")), "排除已出院/冲突/疑似离院后的应评病历数"),
         ("已完成病历数", int(overview.get("completed_cases") or 0), "—", "全部适用规则完成评价的病历数"),
@@ -146,6 +149,16 @@ def render_running_qc_analytics_workbook(
         ("区间整改问题数", int(rs.get("range_rectified_issues") or 0), "—", "所选区间内明确复核整改的唯一问题期次数"),
         ("区间可复核整改率", _fmt_pct(rs.get("range_rectification_rate")), "—", f"区间可复核 {int(rs.get('range_reviewable_issues') or 0)} 项；暂无法复核 {int(rs.get('range_unverifiable_issues') or 0)} 项"),
     ]
+    if not restricted_viewer:
+        returned = overview.get("rule_returned_count")
+        decided = overview.get("rule_decided_count")
+        summary_rows.append((
+            "合规或确认缺陷占比",
+            _fmt_pct(overview.get("rule_decided_rate")),
+            "—",
+            f"{decided} / {returned} 项，S01 + S02 占已返回七态项，S03 不作失败处理"
+            if returned is not None and decided is not None else "未取得完整七态明细",
+        ))
     for r in summary_rows:
         ws1.append(sanitize_spreadsheet_row(r))
 
@@ -168,7 +181,7 @@ def render_running_qc_analytics_workbook(
     ws2 = wb.create_sheet(RUNNING_QC_EXCEL_SHEET_NAMES[1])
     ws2.append(
         [
-            "正式排名",
+            "试评序号" if trial_view else "正式排名",
             "科室名称",
             "归属核验状态",
             "质控病历数",
@@ -496,10 +509,16 @@ def render_running_qc_analytics_workbook(
         )
     else:
         seven = overview.get("seven_state_totals") or {}
-        ws8.append(sanitize_spreadsheet_row(["七态分布-S04 数据不足", scope.get("anchor_date") or "", "全范围汇总", "—", "—", int(seven.get("S04_data_gap") or 0), "不混计为合规，也不计入确定问题"]))
-        ws8.append(sanitize_spreadsheet_row(["七态分布-S05 人工复核", scope.get("anchor_date") or "", "全范围汇总", "—", "—", int(seven.get("S05_manual_review") or 0), "待人工确认，不计入确定问题"]))
-        ws8.append(sanitize_spreadsheet_row(["七态分布-S06 未到评价时点", scope.get("anchor_date") or "", "全范围汇总", "—", "—", int(seven.get("S06_not_due") or 0), "尚未到达时限截止点"]))
-        ws8.append(sanitize_spreadsheet_row(["七态分布-S07 技术异常", scope.get("anchor_date") or "", "全范围汇总", "—", "—", int(seven.get("S07_technical_error") or 0), "执行器或模型异常，不降级为合规"]))
+
+        def _state_count(key: str) -> int | str:
+            if not overview.get("seven_state_breakdown_available") or seven.get(key) is None:
+                return "不可计算"
+            return int(seven[key])
+
+        ws8.append(sanitize_spreadsheet_row(["七态分布-S04 数据不足", scope.get("anchor_date") or "", "全范围汇总", "—", "—", _state_count("S04_data_gap"), "不混计为合规，也不计入确定问题"]))
+        ws8.append(sanitize_spreadsheet_row(["七态分布-S05 人工复核", scope.get("anchor_date") or "", "全范围汇总", "—", "—", _state_count("S05_manual_review"), "待人工确认，不计入确定问题"]))
+        ws8.append(sanitize_spreadsheet_row(["七态分布-S06 未到评价时点", scope.get("anchor_date") or "", "全范围汇总", "—", "—", _state_count("S06_not_due"), "尚未到达时限截止点"]))
+        ws8.append(sanitize_spreadsheet_row(["七态分布-S07 技术异常", scope.get("anchor_date") or "", "全范围汇总", "—", "—", _state_count("S07_technical_error"), "执行器或模型异常，不降级为合规"]))
         ws8.append(sanitize_spreadsheet_row(["未执行规则数", scope.get("anchor_date") or "", "全范围汇总", "—", "—", int(seven.get("not_executed") or 0), "暂停规则或阻塞项"]))
 
         for c in abnormal_cases:
