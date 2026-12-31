@@ -115,6 +115,41 @@ def _safe_str(value: Any, default: str = "") -> str:
     return text if text else default
 
 
+def _build_manual_recheck_message(
+    *,
+    status: str,
+    accepted_count: int,
+    completed_count: int,
+    error_count: int,
+    rejected_count: int,
+    idempotent_replay: bool = False,
+) -> str:
+    """按权威执行状态生成手动运行质控反馈文案，失败绝不报成功，保留幂等重放语义。"""
+    norm_status = _safe_str(status).lower()
+    replay_prefix = "幂等重放（返回原执行结果）：" if idempotent_replay else ""
+    reject_suffix = f"，另有 {rejected_count} 例已拦截" if rejected_count > 0 else ""
+
+    if norm_status == "failed" or (completed_count <= 0 and error_count > 0):
+        return (
+            f"{replay_prefix}手动运行病历质控执行失败"
+            f"（{completed_count}/{accepted_count} 例完成，{error_count} 例失败{reject_suffix}），"
+            "未覆盖当日正式批次与既有问题"
+        )
+    if norm_status == "partial_failed" or (completed_count > 0 and error_count > 0):
+        return (
+            f"{replay_prefix}手动运行病历质控部分完成"
+            f"（{completed_count}/{accepted_count} 例完成，{error_count} 例失败{reject_suffix}）"
+        )
+    if norm_status == "rejected" or (accepted_count <= 0 and rejected_count > 0):
+        return f"{replay_prefix}手动运行病历质控已拒绝（{rejected_count} 例均被拦截，未执行质控）"
+    if rejected_count > 0:
+        return (
+            f"{replay_prefix}手动运行病历质控已完成可执行病历"
+            f"（{completed_count}/{accepted_count} 例完成，另有 {rejected_count} 例已拦截）"
+        )
+    return f"{replay_prefix}手动运行病历质控执行完成（{completed_count}/{accepted_count} 例完成）"
+
+
 def _normalize_dept(value: Any) -> str:
     return (
         _safe_str(value)
@@ -3618,11 +3653,33 @@ async def create_manual_running_qc_job(
             replayed["idempotent_replay"] = True
             if restricted_viewer:
                 replayed["errors"] = []
+            replayed_status = _safe_str(
+                replayed.get("status") or existing_run.get("task_status"),
+                default="completed",
+            )
+            replayed_completed = int(replayed.get("completed_count") or 0)
+            replayed_errors = int(replayed.get("error_count") or 0)
+            replayed_accepted = int(
+                replayed.get("accepted_count")
+                if replayed.get("accepted_count") is not None
+                else (replayed_completed + replayed_errors)
+            )
+            replayed_rejected = int(replayed.get("rejected_count") or 0)
+            replayed["status"] = replayed_status
+            replayed["message"] = _build_manual_recheck_message(
+                status=replayed_status,
+                accepted_count=replayed_accepted,
+                completed_count=replayed_completed,
+                error_count=replayed_errors,
+                rejected_count=replayed_rejected,
+                idempotent_replay=True,
+            )
             return replayed
         ex_snaps = [c for c in (ex_summary.get("case_snapshots") or []) if isinstance(c, Mapping)]
         ex_completed = [c for c in ex_snaps if _safe_str(c.get("qc_status")).lower() == "completed"]
         ex_failed = [c for c in ex_snaps if _safe_str(c.get("qc_status")).lower() != "completed"]
         ex_job_id = _safe_str(existing_run.get("batch_job_id")) or f"manual-running-{_safe_str(existing_run.get('id'))[:12]}"
+        ex_status = _safe_str(existing_run.get("task_status"), default="completed")
         return {
             "request_id": norm_request_id,
             "run_id": _safe_str(existing_run.get("id")),
@@ -3630,7 +3687,7 @@ async def create_manual_running_qc_job(
             "job_id": ex_job_id,
             "root_job_id": _safe_str(ex_summary.get("root_job_id")) or ex_job_id,
             "idempotent_replay": True,
-            "status": _safe_str(existing_run.get("task_status"), default="completed"),
+            "status": ex_status,
             "trigger_mode": "manual",
             "is_trial": bool(existing_run.get("is_trial")),
             "evaluation_cutoff": _safe_str(existing_run.get("evaluation_cutoff"), default=default_cutoff),
@@ -3645,7 +3702,14 @@ async def create_manual_running_qc_job(
             "executed_cases": [],
             "blocked_cases": [],
             "errors": [],
-            "message": "手动运行病历质控幂等重放（已返回原落账结果）",
+            "message": _build_manual_recheck_message(
+                status=ex_status,
+                accepted_count=len(ex_snaps),
+                completed_count=len(ex_completed),
+                error_count=len(ex_failed),
+                rejected_count=0,
+                idempotent_replay=True,
+            ),
         }
 
     def _merge_replay_responses(existing_runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -3678,24 +3742,35 @@ async def create_manual_running_qc_job(
             if not merged_errors
             else ("partial_failed" if merged_executed else "failed")
         )
+        merged_accepted = len(merged_executed) + len(merged_errors)
+        merged_completed = len(merged_executed)
+        merged_rejected_count = len(merged_blocked)
+        merged_message = _build_manual_recheck_message(
+            status=merged_status,
+            accepted_count=merged_accepted,
+            completed_count=merged_completed,
+            error_count=len(merged_errors),
+            rejected_count=merged_rejected_count,
+            idempotent_replay=True,
+        )
         head = parts[0]
         return {
             **head,
             "idempotent_replay": True,
             "status": merged_status,
             "is_trial": any(bool(p.get("is_trial")) for p in parts),
-            "accepted_count": len(merged_executed) + len(merged_errors),
-            "completed_count": len(merged_executed),
-            "rejected_count": len(merged_blocked),
+            "accepted_count": merged_accepted,
+            "completed_count": merged_completed,
+            "rejected_count": merged_rejected_count,
             "rejected": merged_rejected,
             "results": merged_executed,
-            "executed_count": len(merged_executed),
-            "blocked_count": len(merged_blocked),
+            "executed_count": merged_completed,
+            "blocked_count": merged_rejected_count,
             "error_count": len(merged_errors),
             "executed_cases": merged_executed,
             "blocked_cases": merged_blocked,
             "errors": [] if restricted_viewer else merged_errors,
-            "message": "手动运行病历质控幂等重放成功",
+            "message": merged_message,
         }
 
     # A2：request_id 幂等去重预检（校验主体与负载指纹；同主体同负载合并重放，负载冲突返回 409）
@@ -3722,7 +3797,7 @@ async def create_manual_running_qc_job(
             replay_payload = _merge_replay_responses(existing_runs_for_req)
             return success_response(
                 data=replay_payload,
-                message="手动运行病历质控幂等重放成功",
+                message=_safe_str(replay_payload.get("message")),
                 trace_id=get_trace_id(request),
             )
 
@@ -4195,6 +4270,17 @@ async def create_manual_running_qc_job(
                         for e in _outcomes
                         if not e["ok"]
                     ]
+                    group_accepted_count = len(group_executed_cases) + len(group_errors)
+                    group_completed_count = len(group_executed_cases)
+                    group_rejected_count = len(blocked_cases)
+                    group_message = _build_manual_recheck_message(
+                        status=task_status,
+                        accepted_count=group_accepted_count,
+                        completed_count=group_completed_count,
+                        error_count=len(group_errors),
+                        rejected_count=group_rejected_count,
+                        idempotent_replay=False,
+                    )
                     group_resp_snapshot = {
                         "request_id": norm_request_id,
                         "run_id": _run_id,
@@ -4210,18 +4296,18 @@ async def create_manual_running_qc_job(
                             if group_executed_cases
                             else inst_cutoff
                         ),
-                        "accepted_count": len(group_executed_cases) + len(group_errors),
-                        "completed_count": len(group_executed_cases),
-                        "rejected_count": len(blocked_cases),
+                        "accepted_count": group_accepted_count,
+                        "completed_count": group_completed_count,
+                        "rejected_count": group_rejected_count,
                         "rejected": rejected_flat,
                         "results": group_executed_cases,
-                        "executed_count": len(group_executed_cases),
-                        "blocked_count": len(blocked_cases),
+                        "executed_count": group_completed_count,
+                        "blocked_count": group_rejected_count,
                         "error_count": len(group_errors),
                         "executed_cases": group_executed_cases,
                         "blocked_cases": blocked_cases,
                         "errors": group_errors,
-                        "message": "手动运行病历质控执行完成",
+                        "message": group_message,
                     }
 
                     saved_run = tracking.upsert_daily_run(
@@ -4308,9 +4394,10 @@ async def create_manual_running_qc_job(
         executed_cases.extend(tx_res.get("executed_cases") or [])
 
     if replayed_runs and len(replayed_runs) == len(group_eval_outcomes):
+        replay_payload = _merge_replay_responses(replayed_runs)
         return success_response(
-            data=_merge_replay_responses(replayed_runs),
-            message="手动运行病历质控幂等重放成功",
+            data=replay_payload,
+            message=_safe_str(replay_payload.get("message")),
             trace_id=get_trace_id(request),
         )
     if replayed_runs:
@@ -4324,6 +4411,17 @@ async def create_manual_running_qc_job(
         "completed"
         if not errors
         else ("partial_failed" if executed_cases else "failed")
+    )
+    overall_accepted_count = len(executed_cases) + len(errors)
+    overall_completed_count = len(executed_cases)
+    overall_rejected_count = len(blocked_cases)
+    overall_message = _build_manual_recheck_message(
+        status=overall_status,
+        accepted_count=overall_accepted_count,
+        completed_count=overall_completed_count,
+        error_count=len(errors),
+        rejected_count=overall_rejected_count,
+        idempotent_replay=False,
     )
     return success_response(
         data={
@@ -4339,20 +4437,20 @@ async def create_manual_running_qc_job(
             "evaluation_cutoff": (
                 executed_cases[0]["evaluation_cutoff"] if executed_cases else default_cutoff
             ),
-            "accepted_count": len(executed_cases) + len(errors),
-            "completed_count": len(executed_cases),
-            "rejected_count": len(blocked_cases),
+            "accepted_count": overall_accepted_count,
+            "completed_count": overall_completed_count,
+            "rejected_count": overall_rejected_count,
             "rejected": rejected_flat,
             "results": executed_cases,
-            "executed_count": len(executed_cases),
-            "blocked_count": len(blocked_cases),
+            "executed_count": overall_completed_count,
+            "blocked_count": overall_rejected_count,
             "error_count": len(errors),
             "executed_cases": executed_cases,
             "blocked_cases": blocked_cases,
             "errors": [] if restricted_viewer else errors,
-            "message": "手动运行病历质控执行完成",
+            "message": overall_message,
         },
-        message="手动运行病历质控执行完成",
+        message=overall_message,
         trace_id=get_trace_id(request),
     )
 

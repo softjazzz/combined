@@ -62,28 +62,35 @@ METRIC_DEFINITIONS: dict[str, dict[str, str]] = {
         "numerator": "已完成质控病历数（不含部分完成及失败）",
         "denominator": "应质控在院病历数",
         "formula": "已完成病历数 / 应质控病历数",
-        "note": "部分完成与失败病历单独列示，不虚增覆盖率。",
+        "note": "部分完成与失败病历单独列示，不虚增覆盖率；分母为 0 时返回空值并显示不可计算。",
     },
     "confirmed_issue_case_rate": {
         "label": "确定问题病历占比",
         "numerator": "存在 S02 确定问题的病历数",
         "denominator": "已产出有效质控结果的病历数（已完成 + 部分完成）",
         "formula": "存在 S02 确定问题病历数 / 已有效质控病历数",
-        "note": "仅计 S02 确定问题；未执行及整例失败病历不纳入分母，避免虚降问题率。",
+        "note": "仅计 S02 确定问题；未执行及整例失败病历不纳入分母，避免虚降问题率；分母为 0 时显示不可计算。",
     },
     "rule_defect_rate": {
         "label": "规则问题发生率",
         "numerator": "规则判定为 S02 确定问题次数",
         "denominator": "规则实际适用且有效评价次数（S01 合规 + S02 确定问题）",
         "formula": "S02 确定问题次数 / (S01 合规次数 + S02 确定问题次数)",
-        "note": "S03 不适用、S04 数据不足、S05 人工复核、S06 未到时点、S07 技术异常与未执行均不计入分母，不混计为合规。",
+        "note": "S03 不适用、S04 数据不足、S05 人工复核、S06 未到时点、S07 技术异常与未执行均不计入分母，不混计为合规；分母为 0 时显示不可计算。",
     },
     "rectification_rate": {
         "label": "可复核整改率",
         "numerator": "明确复核确认已整改（S01）问题数",
         "denominator": "可复核待整改问题总数（明确已整改 + 持续未整改）",
         "formula": "已整改问题数 / (已整改问题数 + 持续未整改问题数)",
-        "note": "基于明确可复核集合计算，严禁使用“今日已整改 / 今日问题总数”；出院、转科、缺数据、规则暂停与技术失败计入暂无法复核并单独展示，绝不直接计为已整改。",
+        "note": "基于明确可复核集合计算，严禁使用“今日已整改 / 今日问题总数”；分母为 0 时显示不可计算；出院、转科、缺数据、规则暂停与技术失败计入暂无法复核并单独展示，绝不直接计为已整改。",
+    },
+    "duration_metrics": {
+        "label": "连续检出质控日数与距首次发现天数",
+        "numerator": "连续检出质控日数（consecutive_days，含首尾检出日） / 距首次发现天数（age_days）",
+        "denominator": "按稳定缺陷追踪键与锚点业务日计算",
+        "formula": "连续检出质控日数 = 累计连续检出质控日个数；距首次发现天数 = 锚点日 - 首次发现日",
+        "note": "例如 12/27 首次发现并连续检出至 12/30，连续检出质控日数为 4，距首次发现天数为 3，二者分开展示不混用。",
     },
     "range_metrics": {
         "label": "区间统计四维口径",
@@ -1895,6 +1902,7 @@ class RunningQCAnalyticsService:
                 continue
             projected = {
                 **item,
+                "consecutive_days": max(1, int(item.get("consecutive_days") or 1)),
                 "age_days": age_days,
                 "aging_bucket": bkey,
                 "aging_bucket_label": AGING_BUCKET_LABELS.get(bkey, ""),
