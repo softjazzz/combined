@@ -1,0 +1,64 @@
+name: Inpatient PG16
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [codex/business-agent-integration]
+    paths: ['tools/clinical_roster/**', '.github/workflows/inpatient-pg16.yml']
+  push:
+    branches: [codex/business-agent-integration]
+    paths: ['tools/clinical_roster/**', '.github/workflows/inpatient-pg16.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inpatient-pg16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      MEDQC_ALLOW_REAL_LLM: '0'
+      ROSTER_PG_TEST: '1'
+      DATABASE_URL: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify pinned reader and dependencies
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git cat-file -e 2379a37fece2fe1a8725e91c50cdd8a41bdaef10^{commit}
+          test -x /usr/lib/postgresql/16/bin/initdb
+          python -m pip install pytest==8.3.5 psycopg2-binary==2.9.11 'psycopg[binary]==3.2.13' SQLAlchemy==2.0.23 pydantic-settings python-dotenv jsonschema openpyxl numpy==1.26.4 httpx cryptography python-docx fastapi
+      - name: PG16 roster and patient ownership (no skips)
+        run: |
+          set -euo pipefail
+          umask 077
+          export PATH=/usr/lib/postgresql/16/bin:$PATH PYTHONPATH="$PWD/apps/medqc-data-integration/src:$PWD/tools/clinical_roster"
+          export LOCALAPPDATA="$(mktemp -d)"
+          lab="$LOCALAPPDATA/MedqcInpatientLab03"
+          mkdir "$lab"
+          openssl rand -hex 24 > "$lab/local.secret"
+          initdb -D "$lab/data" -U roster_lab -A scram-sha-256 --pwfile="$lab/local.secret" -E UTF8 --locale=C
+          pg_ctl -D "$lab/data" -l "$lab/server.log" -o "-k $lab -h 127.0.0.1 -p 63483 -c cluster_name=inpatient_synthetic_v3" -w start
+          trap 'pg_ctl -D "$lab/data" -m fast -w stop' EXIT
+          python -m pytest -v tools/clinical_roster/test_inpatient_pg.py --junitxml="$lab/results.xml"
+          python - "$lab/results.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          tests = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(tests) < 27 or any(list(t) for t in tests):
+              raise SystemExit("Incomplete PG16 run")
+          PY
+      - name: C1-C4 X1-X4 and cross-patient transfer
+        run: |
+          set -euo pipefail
+          for group in C X; do
+            python -B tools/clinical_roster/acceptance_r4.py . /usr/lib/postgresql/16/bin git "$group" | tee "$group.log"
+            for n in 1 2 3 4; do grep -q "^$group$n PASS" "$group.log"; done
+          done
+          grep -q '^PASS moved with unchanged or regenerated origin' C.log
+          grep -q '^X4 PASS day 18 OUT' X.log

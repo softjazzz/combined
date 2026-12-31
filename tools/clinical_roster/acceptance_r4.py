@@ -18,7 +18,11 @@ def acceptance(folder):
     if not __debug__:
         raise SystemExit("assertions required")
     repo, pg = map(lambda x: Path(x).resolve(), sys.argv[1:3])
-    docker = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
+    docker = (
+        Path(sys.argv[3]).resolve()
+        if len(sys.argv) > 3 and sys.argv[3] != "git"
+        else None
+    )
     here = Path(__file__).resolve().parent
     root = Path(folder)
     for k in list(os.environ):
@@ -451,7 +455,7 @@ def acceptance(folder):
         print(
             "PASS 12 reports; no mapping and unapproved institution withheld; repeated numbers across visits distinct"
         )
-        if docker and len(sys.argv) > 4 and sys.argv[4] == "X":
+        if len(sys.argv) > 4 and sys.argv[4] == "X":
             from acceptance_r5 import regression
 
             regression(w, cfg, db, tick, freeze, a, D, stored_before, attest, N)
@@ -568,7 +572,8 @@ def acceptance(folder):
             "-l",
             "lab.log",
             "-o",
-            f"-h 127.0.0.1 -p {port} -c cluster_name=cross295",
+            f"-h 127.0.0.1 -p {port} -c cluster_name=cross295"
+            + (f" -k {root}" if os.name == "posix" else ""),
             "-w",
             "start",
         )
