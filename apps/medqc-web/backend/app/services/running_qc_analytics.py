@@ -244,24 +244,28 @@ def resolve_date_range(
 def select_official_daily_batches(
     runs: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """按 (institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构覆盖。
+    """按 (source_id, institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构/跨来源覆盖。
 
     规则：
-    - 按 (institute_id, qc_date) 分组，保证同日多机构各自独立保留唯一正式统计批次；
+    - 按 (source_id, institute_id, qc_date) 分组，保证同日多机构、多来源各自独立保留唯一正式统计批次（T14）；
     - 仅凌晨定时/官方批次（trigger_mode == 'scheduled' 或 batch_role in {'official', 'retry'}）可入选正式统计批次，
-      优先选择最新的 completed / partial_failed 定时批次，若当日定时全部 failed 则保留最新失败定时批次；
-    - 当日仅有手动补充复查、无凌晨定时批次时，不纳入 official 正式统计字典，并在任务记录中明确标注“当日凌晨未执行”；
+      严格区分正式队列（is_trial=False）与试评队列（is_trial=True），优先选择最新的正式 completed / partial_failed
+      定时批次，严禁后续 failed 定时重试或试评批次覆盖已有有效正式批次（T09/T23）；
+    - 当日仅有手动补充复查、无凌晨定时批次时，不纳入 official 正式统计字典，并在任务记录中明确标注“当日凌晨未执行”（T15）；
     - 其余同日重试/手动补充复查标记为非正式统计批次，仅在任务记录页签展示，绝不重复叠加统计。
     """
-    by_scope_date: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    by_scope_date: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for run in runs:
         d = _safe_str(run.get("qc_date"))[:10]
         if not d:
             continue
+        src = _safe_str(run.get("source_id"))
         inst = _safe_str(run.get("institute_id"))
-        by_scope_date[(inst, d)].append(dict(run))
+        by_scope_date[(src, inst, d)].append(dict(run))
 
-    distinct_institutes = {inst for inst, _ in by_scope_date.keys()}
+    distinct_sources = {src for src, _, _ in by_scope_date.keys() if src}
+    distinct_institutes = {inst for _, inst, _ in by_scope_date.keys()}
+    multi_source = len(distinct_sources) > 1
     multi_inst = len(distinct_institutes) > 1
 
     official_by_scope: dict[str, dict[str, Any]] = {}
@@ -274,8 +278,10 @@ def select_official_daily_batches(
             _safe_str(r.get("id")),
         )
 
-    for inst, qc_date in sorted(by_scope_date.keys(), key=lambda item: (item[1], item[0]), reverse=True):
-        day_runs = sorted(by_scope_date[(inst, qc_date)], key=_sort_key, reverse=True)
+    for src, inst, qc_date in sorted(
+        by_scope_date.keys(), key=lambda item: (item[2], item[1], item[0]), reverse=True
+    ):
+        day_runs = sorted(by_scope_date[(src, inst, qc_date)], key=_sort_key, reverse=True)
         scheduled = [
             r
             for r in day_runs
@@ -285,15 +291,34 @@ def select_official_daily_batches(
 
         official: Optional[dict[str, Any]] = None
         if scheduled:
-            usable = [
+            formal_sched = [r for r in scheduled if not bool(r.get("is_trial"))]
+            trial_sched = [r for r in scheduled if bool(r.get("is_trial"))]
+            formal_usable = [
                 r
-                for r in scheduled
+                for r in formal_sched
                 if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
             ]
-            official = usable[0] if usable else scheduled[0]
+            trial_usable = [
+                r
+                for r in trial_sched
+                if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
+            ]
+            if formal_usable:
+                official = formal_usable[0]
+            elif formal_sched:
+                official = formal_sched[0]
+            elif trial_usable:
+                official = trial_usable[0]
+            else:
+                official = scheduled[0]
 
         if official is not None:
-            key = f"{inst}:{qc_date}" if multi_inst else qc_date
+            if multi_source:
+                key = f"{src}:{inst}:{qc_date}"
+            elif multi_inst:
+                key = f"{inst}:{qc_date}"
+            else:
+                key = qc_date
             official_by_scope[key] = official
 
         official_id = _safe_str(official.get("id")) if official else ""
@@ -595,12 +620,64 @@ class RunningQCAnalyticsService:
         source_id: str,
         institute_id: Optional[str],
         scope_filter: Callable[[Mapping[str, Any]], bool],
+        qc_date: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> dict[str, Any]:
-        all_runs = self._tracking.list_daily_runs(
+        # R4-P1：优先按正式任务类型（trigger_mode=scheduled）拉取每日正式候选批次，
+        # 彻底防止大量同日手动复查把凌晨正式批次挤出查询窗口，再按需补充对应日期范围的手动批次。
+        scheduled_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
+            trigger_mode="scheduled",
             limit=200,
         )
+        runs_by_id: dict[str, dict[str, Any]] = {
+            _safe_str(r.get("id")): r for r in scheduled_runs if _safe_str(r.get("id"))
+        }
+        # 显式历史日期或日期区间查询不受最近 200 条限制（T24）
+        if qc_date:
+            exact_date = _safe_str(qc_date)[:10]
+            try:
+                prev_day = (date.fromisoformat(exact_date) - timedelta(days=1)).isoformat()
+            except ValueError:
+                prev_day = exact_date
+            for trig in ("scheduled", "manual"):
+                for r in self._tracking.list_daily_runs(
+                    source_id=source_id,
+                    institute_id=institute_id,
+                    start_date=prev_day,
+                    end_date=exact_date,
+                    trigger_mode=trig,
+                    limit=500,
+                ):
+                    rid = _safe_str(r.get("id"))
+                    if rid and rid not in runs_by_id:
+                        runs_by_id[rid] = r
+        elif start_date or end_date:
+            for trig in ("scheduled", "manual"):
+                for r in self._tracking.list_daily_runs(
+                    source_id=source_id,
+                    institute_id=institute_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    trigger_mode=trig,
+                    limit=500,
+                ):
+                    rid = _safe_str(r.get("id"))
+                    if rid and rid not in runs_by_id:
+                        runs_by_id[rid] = r
+        elif not runs_by_id:
+            for r in self._tracking.list_daily_runs(
+                source_id=source_id,
+                institute_id=institute_id,
+                trigger_mode="manual",
+                limit=60,
+            ):
+                rid = _safe_str(r.get("id"))
+                if rid and rid not in runs_by_id:
+                    runs_by_id[rid] = r
+        all_runs = list(runs_by_id.values())
         official_by_scope, annotated_tasks = select_official_daily_batches(all_runs)
         official_runs = list(official_by_scope.values())
         official_run_ids = [_safe_str(r.get("id")) for r in official_runs if _safe_str(r.get("id"))]
@@ -618,10 +695,13 @@ class RunningQCAnalyticsService:
 
         cases_by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
         issues_by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        runs_with_stored_snapshots: set[str] = set()
         for row in stored_cases:
             cases_by_run[row["run_id"]].append(row)
+            runs_with_stored_snapshots.add(row["run_id"])
         for row in stored_issues:
             issues_by_run[row["run_id"]].append(row)
+            runs_with_stored_snapshots.add(row["run_id"])
 
         missing_runs = [r for r in official_runs if r["id"] not in cases_by_run]
         if missing_runs:
@@ -640,6 +720,7 @@ class RunningQCAnalyticsService:
         official_by_date: dict[str, dict[str, Any]] = {}
         scoped_cases_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
         scoped_issues_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        dates_with_expanded_issues: set[str] = set()
         for run in official_runs:
             d = _safe_str(run.get("qc_date"))[:10]
             if not d:
@@ -647,6 +728,8 @@ class RunningQCAnalyticsService:
             rid = run["id"]
             if d not in official_by_date:
                 official_by_date[d] = run
+            if rid in runs_with_stored_snapshots or bool(issues_by_run.get(rid)):
+                dates_with_expanded_issues.add(d)
             day_cases = [c for c in cases_by_run.get(rid, []) if scope_filter(c)]
             day_issues = [i for i in issues_by_run.get(rid, []) if scope_filter(i)]
             scoped_cases_by_date[d].extend(day_cases)
@@ -666,6 +749,7 @@ class RunningQCAnalyticsService:
             "annotated_tasks": annotated_tasks,
             "cases_by_date": dict(scoped_cases_by_date),
             "issues_by_date": dict(scoped_issues_by_date),
+            "dates_with_expanded_issues": dates_with_expanded_issues,
             "available_dates": sorted(official_by_date.keys(), reverse=True),
             "latest_scheduled_date": latest_scheduled_date,
         }
@@ -717,6 +801,8 @@ class RunningQCAnalyticsService:
         issues: Sequence[Mapping[str, Any]],
         *,
         restricted_viewer: bool,
+        rule_id: Optional[str] = None,
+        allow_case_count_fallback: bool = True,
     ) -> dict[str, Any]:
         inpatient_cases = len(cases)
         should_qc_list = [c for c in cases if bool(c.get("should_qc", True))]
@@ -739,13 +825,16 @@ class RunningQCAnalyticsService:
             if _safe_str(c.get("qc_execution_status")) in {"completed", "partial_failed"}
         }
         issue_case_keys = {_case_key(i) for i in confirmed_issues_list}
-        # 兜底兼容未展开 issue 行的旧快照（但仅计有效质控病例）
-        for c in should_qc_list:
-            if (
-                _case_key(c) in effective_case_keys
-                and int(c.get("confirmed_issue_count") or 0) > 0
-            ):
-                issue_case_keys.add(_case_key(c))
+        # 仅在未指定单规则筛选且确属未展开 issue 明细的旧快照时，才允许回退病例级全规则问题计数；
+        # 严禁在单规则下钻时用病例全规则 confirmed_issue_count 污染单规则问题病历数。
+        normalized_rule_id = _safe_str(rule_id).upper()
+        if allow_case_count_fallback and not normalized_rule_id:
+            for c in should_qc_list:
+                if (
+                    _case_key(c) in effective_case_keys
+                    and int(c.get("confirmed_issue_count") or 0) > 0
+                ):
+                    issue_case_keys.add(_case_key(c))
         confirmed_issue_cases = len(issue_case_keys & effective_case_keys)
 
         confirmed_issue_total = len(confirmed_issues_list)
@@ -765,17 +854,53 @@ class RunningQCAnalyticsService:
                     cause = "other"
                 unverifiable_by_cause[cause] += 1
 
-        # 汇总七态规则评价分布（绝不把 S04/S05/S06/S07 混入合规）
-        seven_state_totals = {
-            "S01_compliant": sum(int(c.get("compliant_rule_count") or 0) for c in should_qc_list),
-            "S02_confirmed_defect": sum(int(c.get("confirmed_issue_rule_count") or 0) for c in should_qc_list),
-            "S03_not_applicable": sum(int(c.get("not_applicable_rule_count") or 0) for c in should_qc_list),
-            "S04_data_gap": 0 if restricted_viewer else sum(int(c.get("data_gap_rule_count") or 0) for c in should_qc_list),
-            "S05_manual_review": 0 if restricted_viewer else sum(int(c.get("manual_review_rule_count") or 0) for c in should_qc_list),
-            "S06_not_due": sum(int(c.get("not_due_rule_count") or 0) for c in should_qc_list),
-            "S07_technical_error": 0 if restricted_viewer else sum(int(c.get("technical_error_rule_count") or 0) for c in should_qc_list),
-            "not_executed": 0 if restricted_viewer else sum(int(c.get("not_executed_rule_count") or 0) for c in should_qc_list),
-        }
+        # 汇总七态规则评价分布（单规则下钻时按该规则 rule_outcomes 精准聚合，绝不混入其他规则计数）
+        if normalized_rule_id:
+            seven_state_totals = {
+                "S01_compliant": 0,
+                "S02_confirmed_defect": 0,
+                "S03_not_applicable": 0,
+                "S04_data_gap": 0,
+                "S05_manual_review": 0,
+                "S06_not_due": 0,
+                "S07_technical_error": 0,
+                "not_executed": 0,
+            }
+            for c in should_qc_list:
+                for outcome in c.get("rule_outcomes") or []:
+                    if not isinstance(outcome, Mapping):
+                        continue
+                    if _safe_str(outcome.get("rule_id")).upper() != normalized_rule_id:
+                        continue
+                    bcode = _safe_str(outcome.get("business_status_code")).upper()
+                    st = _safe_str(outcome.get("status")).lower()
+                    if bcode == "S01" or st == "compliant":
+                        seven_state_totals["S01_compliant"] += 1
+                    elif bcode == "S02" or st == "non_compliant":
+                        seven_state_totals["S02_confirmed_defect"] += 1
+                    elif bcode == "S03" or st == "not_applicable":
+                        seven_state_totals["S03_not_applicable"] += 1
+                    elif not restricted_viewer and (bcode == "S04" or st == "data_gap"):
+                        seven_state_totals["S04_data_gap"] += 1
+                    elif not restricted_viewer and (bcode == "S05" or st in {"uncertain", "needs_manual_review"}):
+                        seven_state_totals["S05_manual_review"] += 1
+                    elif bcode == "S06" or st == "evaluation_window_not_mature":
+                        seven_state_totals["S06_not_due"] += 1
+                    elif not restricted_viewer and (bcode == "S07" or st in {"technical_error", "failed"}):
+                        seven_state_totals["S07_technical_error"] += 1
+                    elif not restricted_viewer and st == "not_executed":
+                        seven_state_totals["not_executed"] += 1
+        else:
+            seven_state_totals = {
+                "S01_compliant": sum(int(c.get("compliant_rule_count") or 0) for c in should_qc_list),
+                "S02_confirmed_defect": sum(int(c.get("confirmed_issue_rule_count") or 0) for c in should_qc_list),
+                "S03_not_applicable": sum(int(c.get("not_applicable_rule_count") or 0) for c in should_qc_list),
+                "S04_data_gap": 0 if restricted_viewer else sum(int(c.get("data_gap_rule_count") or 0) for c in should_qc_list),
+                "S05_manual_review": 0 if restricted_viewer else sum(int(c.get("manual_review_rule_count") or 0) for c in should_qc_list),
+                "S06_not_due": sum(int(c.get("not_due_rule_count") or 0) for c in should_qc_list),
+                "S07_technical_error": 0 if restricted_viewer else sum(int(c.get("technical_error_rule_count") or 0) for c in should_qc_list),
+                "not_executed": 0 if restricted_viewer else sum(int(c.get("not_executed_rule_count") or 0) for c in should_qc_list),
+            }
 
         seven_state_breakdown_available = bool(
             should_qc_list
@@ -1070,6 +1195,8 @@ class RunningQCAnalyticsService:
         cases_by_date: Mapping[str, Sequence[Mapping[str, Any]]],
         issues_by_date: Mapping[str, Sequence[Mapping[str, Any]]],
         restricted_viewer: bool,
+        rule_id: Optional[str] = None,
+        dates_with_expanded_issues: Optional[set[str]] = None,
     ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
         sorted_dates = sorted(dates_in_range)
         end_date = sorted_dates[-1] if sorted_dates else ""
@@ -1113,8 +1240,16 @@ class RunningQCAnalyticsService:
             i_map = grouped_issues[ekey]
 
             if len(sorted_dates) == 1:
+                allow_fb = not bool(rule_id) and (
+                    dates_with_expanded_issues is None or end_date not in dates_with_expanded_issues
+                )
                 day_m = self._compute_single_day_metrics(
-                    end_date, c_map.get(end_date, []), i_map.get(end_date, []), restricted_viewer=restricted_viewer
+                    end_date,
+                    c_map.get(end_date, []),
+                    i_map.get(end_date, []),
+                    restricted_viewer=restricted_viewer,
+                    rule_id=rule_id,
+                    allow_case_count_fallback=allow_fb,
                 )
                 qc_cases = day_m["effective_evaluated_cases"]
                 inpatient_cases = day_m["inpatient_cases"]
@@ -1148,8 +1283,16 @@ class RunningQCAnalyticsService:
                 range_m = self._compute_range_issue_summary(
                     sorted_dates, i_map, restricted_viewer=restricted_viewer
                 )
+                end_allow_fb = not bool(rule_id) and (
+                    dates_with_expanded_issues is None or end_date not in dates_with_expanded_issues
+                )
                 end_day_m = self._compute_single_day_metrics(
-                    end_date, c_map.get(end_date, []), i_map.get(end_date, []), restricted_viewer=restricted_viewer
+                    end_date,
+                    c_map.get(end_date, []),
+                    i_map.get(end_date, []),
+                    restricted_viewer=restricted_viewer,
+                    rule_id=rule_id,
+                    allow_case_count_fallback=end_allow_fb,
                 )
                 inpatient_cases = len(all_inpatient_cases)
                 should_qc_cases = len(all_should_qc_cases)
@@ -1270,12 +1413,22 @@ class RunningQCAnalyticsService:
         top_rule_ids: Sequence[str],
         *,
         restricted_viewer: bool,
+        rule_id: Optional[str] = None,
+        dates_with_expanded_issues: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         daily_series: list[dict[str, Any]] = []
         rule_trend_series: dict[str, list[dict[str, Any]]] = {rid: [] for rid in top_rule_ids}
         for d in sorted(dates_in_range):
+            allow_fb = not bool(rule_id) and (
+                dates_with_expanded_issues is None or d not in dates_with_expanded_issues
+            )
             dm = self._compute_single_day_metrics(
-                d, cases_by_date.get(d) or [], issues_by_date.get(d) or [], restricted_viewer=restricted_viewer
+                d,
+                cases_by_date.get(d) or [],
+                issues_by_date.get(d) or [],
+                restricted_viewer=restricted_viewer,
+                rule_id=rule_id,
+                allow_case_count_fallback=allow_fb,
             )
             daily_series.append(
                 {
@@ -1330,6 +1483,9 @@ class RunningQCAnalyticsService:
             source_id=source_id,
             institute_id=institute_id,
             scope_filter=scope_filter,
+            qc_date=qc_date,
+            start_date=start_date,
+            end_date=end_date,
         )
         start_d, end_d, resolved_preset = resolve_date_range(
             preset=preset,
@@ -1386,10 +1542,16 @@ class RunningQCAnalyticsService:
             prev_issues_by_date[d] = fi
 
         # 1. 全院概览 + 昨日同口径对比
+        dates_with_expanded_issues = set(raw.get("dates_with_expanded_issues") or set())
         anchor_cases = filtered_cases_by_date.get(anchor_date, [])
         anchor_issues = filtered_issues_by_date.get(anchor_date, [])
         anchor_metrics = self._compute_single_day_metrics(
-            anchor_date, anchor_cases, anchor_issues, restricted_viewer=restricted_viewer
+            anchor_date,
+            anchor_cases,
+            anchor_issues,
+            restricted_viewer=restricted_viewer,
+            rule_id=rule_id,
+            allow_case_count_fallback=(not bool(rule_id) and anchor_date not in dates_with_expanded_issues),
         )
         range_summary = self._compute_range_issue_summary(
             dates_in_range, filtered_issues_by_date, restricted_viewer=restricted_viewer
@@ -1409,7 +1571,12 @@ class RunningQCAnalyticsService:
                 rule_id=rule_id,
             )
             ym = self._compute_single_day_metrics(
-                yesterday_date, yc, yi, restricted_viewer=restricted_viewer
+                yesterday_date,
+                yc,
+                yi,
+                restricted_viewer=restricted_viewer,
+                rule_id=rule_id,
+                allow_case_count_fallback=(not bool(rule_id) and yesterday_date not in dates_with_expanded_issues),
             )
             yesterday_comparison = {
                 "has_baseline": True,
@@ -1462,6 +1629,8 @@ class RunningQCAnalyticsService:
             cases_by_date=filtered_cases_by_date,
             issues_by_date=filtered_issues_by_date,
             restricted_viewer=restricted_viewer,
+            rule_id=rule_id,
+            dates_with_expanded_issues=dates_with_expanded_issues,
         )
 
         # 3. 医生个人质控统计及高频缺陷（未核实单列，绝不误归责）
@@ -1471,6 +1640,8 @@ class RunningQCAnalyticsService:
             cases_by_date=filtered_cases_by_date,
             issues_by_date=filtered_issues_by_date,
             restricted_viewer=restricted_viewer,
+            rule_id=rule_id,
+            dates_with_expanded_issues=dates_with_expanded_issues,
         )
 
         # 4. 质控规则及高频问题分析（含 TOP10、涉及科室分布、历史周期对比）
@@ -1512,8 +1683,10 @@ class RunningQCAnalyticsService:
             trend_dates,
             trend_cases_map,
             trend_issues_map,
-            [r["rule_id"] for r in top10_rules[:5]],
+            [rule_id.upper()] if rule_id else [r["rule_id"] for r in top10_rules[:5]],
             restricted_viewer=restricted_viewer,
+            rule_id=rule_id,
+            dates_with_expanded_issues=dates_with_expanded_issues,
         )
 
         # 6. 整改时长分析（基于锚点日未整改 S02 存量）
@@ -1621,6 +1794,9 @@ class RunningQCAnalyticsService:
             source_id=source_id,
             institute_id=institute_id,
             scope_filter=scope_filter,
+            qc_date=qc_date,
+            start_date=start_date,
+            end_date=end_date,
         )
         start_d, end_d, resolved_preset = resolve_date_range(
             preset=preset,
@@ -1831,11 +2007,29 @@ class RunningQCAnalyticsService:
         limit: int = 100,
     ) -> dict[str, Any]:
         """查询运行病历质控任务记录（明确区分每日正式统计批次、失败重试与手动补充复查）。"""
-        all_runs = self._tracking.list_daily_runs(
+        # 先按正式任务类型独立确定权威正式批次，再分页/合并手动补充复查，避免大量手动复查挤掉正式批次
+        scheduled_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
+            start_date=start_date,
+            end_date=end_date,
+            trigger_mode="scheduled",
+            limit=max(limit, 200),
+        )
+        manual_runs = self._tracking.list_daily_runs(
+            source_id=source_id,
+            institute_id=institute_id,
+            start_date=start_date,
+            end_date=end_date,
+            trigger_mode="manual",
             limit=max(limit, 120),
         )
+        runs_by_id: dict[str, dict[str, Any]] = {}
+        for r in (*scheduled_runs, *manual_runs):
+            rid = _safe_str(r.get("id"))
+            if rid and rid not in runs_by_id:
+                runs_by_id[rid] = r
+        all_runs = list(runs_by_id.values())
         official_by_date, annotated = select_official_daily_batches(all_runs)
         all_run_ids = [_safe_str(r.get("id")) for r in annotated if _safe_str(r.get("id"))]
         case_snaps = self._snapshots.list_case_snapshots(

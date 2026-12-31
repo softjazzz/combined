@@ -84,7 +84,18 @@
           v-if="!readonlyDepartmentMode && (!runningWorkspaceActive || activeRunningTab === 'results')"
           class="review-workbench-primary"
         >
+          <button
+            v-if="runningWorkspaceActive"
+            type="button"
+            class="qc-run-selected-control__trigger mq-btn mq-btn--primary"
+            data-testid="run-selected-qc-trigger"
+            :disabled="selectedCount === 0"
+            @click="triggerRunningSelectedRecheck"
+          >
+            质控所选{{ selectedCount > 0 ? ` ${selectedCount}` : '' }}
+          </button>
           <QcRunSelectedControl
+            v-else
             :key="`${sourceId || 'pending'}:${carePhase}`"
             :source-id="sourceId"
             :care-phase="carePhase"
@@ -217,6 +228,7 @@
       />
       <RunningQcWorkbenchSection
         v-else
+        ref="runningWorkbenchRef"
         :source-id="sourceId"
         :confirmed-results-only="confirmedResultsOnly"
         :readonly-department-mode="readonlyDepartmentMode"
@@ -525,6 +537,20 @@
       :initial-tab="medicalRecordInitialTab"
       @close="medicalRecordFocus = null"
     />
+    <RunningQcHistoricalSnapshotDrawer
+      :open="historicalSnapshotDrawer.open"
+      :mode="historicalSnapshotDrawer.mode"
+      :record="historicalSnapshotDrawer.record"
+      :qc-date="historicalSnapshotDrawer.qcDate"
+      :job-id="historicalSnapshotDrawer.jobId"
+      :source-id="sourceId"
+      :confirmed-results-only="confirmedResultsOnly"
+      @close="closeHistoricalSnapshotDrawer"
+      @switch-mode="historicalSnapshotDrawer.mode = $event"
+      @open-batch-snapshot="handleOpenHistoricalBatchSnapshot"
+      @open-latest-result="handleOpenExplicitLatestFromHistorical"
+      @open-current-record="handleOpenExplicitCurrentRecordFromHistorical"
+    />
     <QCRecordResultComparisonDrawer
       :open="drawerOpen"
       :focus="selectedFocus"
@@ -567,6 +593,7 @@ import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.
 import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
 import RunningInspectionPanel from './components/qc/RunningInspectionPanel.vue'
 import RunningQcAnalyticsTab from './components/qc/RunningQcAnalyticsTab.vue'
+import RunningQcHistoricalSnapshotDrawer from './components/qc/RunningQcHistoricalSnapshotDrawer.vue'
 import RunningQcOverviewStrip from './components/qc/RunningQcOverviewStrip.vue'
 import RunningQcTaskRecordsTab from './components/qc/RunningQcTaskRecordsTab.vue'
 import RunningQcWorkbenchSection from './components/qc/RunningQcWorkbenchSection.vue'
@@ -579,8 +606,11 @@ import {
   resolveRunningRecordKey,
   type RunningQcOverview,
   type RunningQcScheduleConfig,
+  type RunningRecordActionContext,
   type RunningRecordItem,
+  type RunningRecordSnapshotResultResponse,
 } from '@/services/running-qc-service'
+import type { SingleRecordQcResultPayload } from './customer-sample-validation/single-record-result-model'
 import { effectiveRoles } from '@/utils/effectiveRoles'
 import { isDemoProductionMutationBlocked } from '@/utils/qcResultVisibility'
 import BatchQcResultsPanel from './components/workbench/BatchQcResultsPanel.vue'
@@ -1067,8 +1097,16 @@ function handleRunningFiltersChanged(scope: {
   department?: string
   doctor?: string
 }) {
+  clearSelection()
   runningOverviewScope.value = scope
   void loadRunningQcOverview()
+}
+
+const runningWorkbenchRef = ref<InstanceType<typeof RunningQcWorkbenchSection> | null>(null)
+
+function triggerRunningSelectedRecheck() {
+  if (selectedCount.value === 0) return
+  runningWorkbenchRef.value?.openSelectedRecheckModal()
 }
 
 function handleRunningScheduleUpdated(config: RunningQcScheduleConfig) {
@@ -1102,9 +1140,34 @@ function handleRunningRecheckCompleted() {
   void loadRunningQcOverview()
 }
 
-function handleOpenRunningResult(item: RunningRecordItem) {
+const historicalSnapshotDrawer = ref<{
+  open: boolean
+  mode: 'result' | 'record'
+  record: RunningRecordItem | null
+  qcDate: string | null
+  jobId: string | null
+}>({
+  open: false,
+  mode: 'result',
+  record: null,
+  qcDate: null,
+  jobId: null,
+})
+
+function closeHistoricalSnapshotDrawer() {
+  historicalSnapshotDrawer.value = {
+    open: false,
+    mode: 'result',
+    record: null,
+    qcDate: null,
+    jobId: null,
+  }
+}
+
+function openRunningResultLatest(item: RunningRecordItem) {
   cancelPendingDeepLink()
   medicalRecordFocus.value = null
+  closeHistoricalSnapshotDrawer()
   closeResultDrawer()
   if (!item.institute_id || !item.patient_id || !item.visit_id) {
     detailNotice.value = '无法确认当前病历身份，已停止读取质控结果'
@@ -1132,10 +1195,11 @@ function handleOpenRunningResult(item: RunningRecordItem) {
   drawerOpen.value = true
 }
 
-function handleOpenRunningMedicalRecord(item: RunningRecordItem) {
+function openRunningMedicalRecordCurrent(item: RunningRecordItem) {
   cancelPendingDeepLink()
   medicalRecordInitialTab.value = 'documents'
   medicalRecordFocus.value = null
+  closeHistoricalSnapshotDrawer()
   closeResultDrawer()
   const key = resolveRunningRecordKey(item)
   if (!key || !item.institute_id || !item.patient_id || !item.visit_id) {
@@ -1168,6 +1232,103 @@ function handleOpenRunningMedicalRecord(item: RunningRecordItem) {
     status: item.current_issue_count > 0 ? 'has_defects' : 'completed',
     hospitalizationStatus: 'inpatient',
   }
+}
+
+function handleOpenRunningResult(item: RunningRecordItem, context?: RunningRecordActionContext) {
+  cancelPendingDeepLink()
+  medicalRecordFocus.value = null
+  closeResultDrawer()
+  if (!item.institute_id || !item.patient_id || !item.visit_id) {
+    detailNotice.value = '无法确认当前病历身份，已停止读取质控结果'
+    return
+  }
+  const targetQcDate = context?.qcDate || item.qc_date || runningOverviewScope.value.qc_date || null
+  const isHistorical = Boolean(context?.isHistoricalView)
+  if (isHistorical && targetQcDate) {
+    detailNotice.value = ''
+    historicalSnapshotDrawer.value = {
+      open: true,
+      mode: 'result',
+      record: item,
+      qcDate: targetQcDate,
+      // 历史快照仅传权威日期，由服务端按 qc_date 定位冻结批次，绝不盲传 latest_job_id
+      jobId: null,
+    }
+    return
+  }
+  openRunningResultLatest(item)
+}
+
+function handleOpenRunningMedicalRecord(item: RunningRecordItem, context?: RunningRecordActionContext) {
+  cancelPendingDeepLink()
+  medicalRecordFocus.value = null
+  closeResultDrawer()
+  const key = resolveRunningRecordKey(item)
+  if (!key || !item.institute_id || !item.patient_id || !item.visit_id) {
+    detailNotice.value = '无法确认当前病历身份，已停止读取病历文书'
+    return
+  }
+  const targetQcDate = context?.qcDate || item.qc_date || runningOverviewScope.value.qc_date || null
+  const isHistorical = Boolean(context?.isHistoricalView)
+  if (isHistorical && targetQcDate) {
+    detailNotice.value = ''
+    historicalSnapshotDrawer.value = {
+      open: true,
+      mode: 'record',
+      record: item,
+      qcDate: targetQcDate,
+      // 历史快照仅传权威日期，由服务端按 qc_date 定位冻结批次，绝不盲传 latest_job_id
+      jobId: null,
+    }
+    return
+  }
+  openRunningMedicalRecordCurrent(item)
+}
+
+function handleOpenHistoricalBatchSnapshot(snapshot: RunningRecordSnapshotResultResponse) {
+  const item = historicalSnapshotDrawer.value.record
+  closeHistoricalSnapshotDrawer()
+  if (!item || !snapshot.result_payload) return
+  const completedText = formatRunningQcTimestamp(snapshot.completed_at || item.latest_qc_time)
+  const labelParts = [
+    item.patient_name || '患者信息待核实',
+    item.department || '未分科室',
+    `住院号 ${item.inpat_no || item.visit_id}`,
+  ]
+  selectedFocus.value = {
+    visitId: item.visit_id,
+    instituteId: item.institute_id,
+    patientId: item.patient_id,
+    recordId: item.visit_id,
+    recordRef: snapshot.record_ref || undefined,
+    patientName: item.patient_name,
+    patientSex: item.sex || undefined,
+    patientAge: item.age != null && item.age !== '' ? Number(item.age) || undefined : undefined,
+    admissionTime: item.admission_datetime || item.admission_date || undefined,
+    listQcTime: completedText !== '—' ? `历史快照 ${snapshot.qc_date} · ${completedText}` : `历史快照 ${snapshot.qc_date}`,
+    historicalSnapshot: {
+      qcDate: snapshot.qc_date,
+      jobId: snapshot.job_id || undefined,
+      recordRef: snapshot.record_ref || undefined,
+      hasDocumentSnapshot: snapshot.has_document_snapshot,
+      visibilityNotice: snapshot.visibility_notice || undefined,
+      resultPayload: snapshot.result_payload as unknown as SingleRecordQcResultPayload,
+    },
+    label: labelParts.join(' · '),
+  }
+  drawerOpen.value = true
+}
+
+function handleOpenExplicitLatestFromHistorical() {
+  const item = historicalSnapshotDrawer.value.record
+  closeHistoricalSnapshotDrawer()
+  if (item) openRunningResultLatest(item)
+}
+
+function handleOpenExplicitCurrentRecordFromHistorical() {
+  const item = historicalSnapshotDrawer.value.record
+  closeHistoricalSnapshotDrawer()
+  if (item) openRunningMedicalRecordCurrent(item)
 }
 
 function closeExportMenu() {
@@ -1294,6 +1455,7 @@ function setActiveView(nextView: 'records' | 'analysis') {
 
 function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
   if (activeRunningTab.value === nextTab) return
+  clearSelection()
   activeRunningTab.value = nextTab
   if (nextTab === 'results') {
     activeView.value = 'records'
@@ -1301,6 +1463,7 @@ function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
 }
 
 function handleInspectRunningTaskDate(qcDate: string) {
+  clearSelection()
   runningAnalyticsTargetDate.value = qcDate
   activeRunningTab.value = 'analytics'
 }
@@ -1311,6 +1474,7 @@ watch(sourceId, (nextSourceId) => {
   }
   if (!nextSourceId) return
   if (lastResolvedSourceId && lastResolvedSourceId !== nextSourceId) {
+    clearSelection()
     resolvedSourceEpoch.value += 1
     if (isInpatient.value) {
       runningWorkbenchRefreshToken.value += 1

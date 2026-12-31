@@ -771,44 +771,48 @@ def sync_running_batch_to_tracking_and_analytics(
         if shard_summary:
             summary_payload["shards"] = dict(shard_summary)
 
-        saved_run = tracking.upsert_daily_run(
-            run_key=safe_run_key,
-            source_id=source_id,
-            institute_id=institute_id,
-            qc_date=qc_date,
-            evaluation_cutoff=evaluation_cutoff,
-            data_cutoff_time=data_cutoff_time or evaluation_cutoff,
-            trigger_mode=eff_trigger,
-            schedule_plan_id=schedule_plan_id,
-            batch_job_id=batch_job_id,
-            task_status=overall_status,
-            is_trial=bool(all_case_snaps) and all(bool(c.get("is_trial")) for c in all_case_snaps),
-            rule_set_key=rule_set_key,
-            rule_set_version=rule_set_version,
-            counts=run_counts,
-            data_warnings=warnings,
-            summary_payload=summary_payload,
-            created_by=created_by,
-            session=session,
-        )
-
-        snap_counts = {"case_snapshots": 0, "issue_snapshots": 0}
-        if is_running_qc_analytics_snapshots_ready(session):
-            snap_counts = snapshots.save_run_snapshots(
-                run_id=saved_run["id"],
+        try:
+            saved_run = tracking.upsert_daily_run(
+                run_key=safe_run_key,
                 source_id=source_id,
                 institute_id=institute_id,
                 qc_date=qc_date,
                 evaluation_cutoff=evaluation_cutoff,
                 data_cutoff_time=data_cutoff_time or evaluation_cutoff,
-                batch_role=eff_batch_role,
-                is_official_batch=eff_is_official,
-                case_snapshots=all_case_snaps,
-                issue_snapshots=all_issue_snaps,
+                trigger_mode=eff_trigger,
+                schedule_plan_id=schedule_plan_id,
+                batch_job_id=batch_job_id,
+                task_status=overall_status,
+                is_trial=bool(all_case_snaps) and all(bool(c.get("is_trial")) for c in all_case_snaps),
+                rule_set_key=rule_set_key,
+                rule_set_version=rule_set_version,
+                counts=run_counts,
+                data_warnings=warnings,
+                summary_payload=summary_payload,
+                created_by=created_by,
                 session=session,
             )
 
-        session.commit()
+            snap_counts = {"case_snapshots": 0, "issue_snapshots": 0}
+            if is_running_qc_analytics_snapshots_ready(session):
+                snap_counts = snapshots.save_run_snapshots(
+                    run_id=saved_run["id"],
+                    source_id=source_id,
+                    institute_id=institute_id,
+                    qc_date=qc_date,
+                    evaluation_cutoff=evaluation_cutoff,
+                    data_cutoff_time=data_cutoff_time or evaluation_cutoff,
+                    batch_role=eff_batch_role,
+                    is_official_batch=eff_is_official,
+                    case_snapshots=all_case_snaps,
+                    issue_snapshots=all_issue_snaps,
+                    session=session,
+                )
+
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
         return {
             "persisted": True,
             "run_id": saved_run["id"],

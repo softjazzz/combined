@@ -378,10 +378,40 @@
                   <div class="running-qc-cell-stack">
                     <div class="running-qc-issue-summary">
                       <span
+                        v-if="executionStatusOf(row)"
                         class="running-qc-pill"
-                        :class="row.current_issue_count > 0 ? 'running-qc-pill--danger' : 'running-qc-pill--success'"
+                        :class="executionStatusOf(row)!.pillClass"
+                        data-testid="running-qc-exec-status"
                       >
-                        {{ row.current_issue_count > 0 ? `确定问题 ${row.current_issue_count}` : '无确定问题' }}
+                        {{ executionStatusOf(row)!.label }}
+                      </span>
+                      <span
+                        v-if="isMaterialIncomplete(row) && row.qc_status !== 'failed'"
+                        class="running-qc-pill running-qc-pill--warning"
+                        data-testid="running-qc-material-status"
+                      >
+                        有资料待核
+                      </span>
+                      <span
+                        v-if="row.current_issue_count > 0"
+                        class="running-qc-pill running-qc-pill--danger"
+                        data-testid="running-qc-defect-status"
+                      >
+                        确定问题 {{ row.current_issue_count }}
+                      </span>
+                      <span
+                        v-else-if="isCleanPass(row)"
+                        class="running-qc-pill running-qc-pill--success"
+                        data-testid="running-qc-defect-status"
+                      >
+                        无确定问题
+                      </span>
+                      <span
+                        v-else-if="row.qc_status === 'partial_failed'"
+                        class="running-qc-pill"
+                        data-testid="running-qc-defect-status"
+                      >
+                        已评项无确定问题
                       </span>
                       <span
                         v-if="row.new_issue_count > 0"
@@ -399,7 +429,7 @@
                         v-if="row.rectified_issue_count > 0"
                         class="running-qc-pill running-qc-pill--success"
                       >
-                        已整改 {{ row.rectified_issue_count }}
+                        当日已整改 {{ row.rectified_issue_count }}
                       </span>
                       <span
                         v-if="!confirmedResultsOnly && row.unverifiable_issue_count > 0"
@@ -412,6 +442,27 @@
                         class="running-qc-pill running-qc-pill--warning"
                       >
                         异常 {{ row.abnormal_count }}
+                      </span>
+                      <span
+                        v-if="validRecheckOf(row)"
+                        class="running-qc-pill running-qc-pill--info"
+                        :title="
+                          validRecheckOf(row)!.rechecked_at
+                            ? `有效手动复查于 ${formatRunningQcTimestamp(validRecheckOf(row)!.rechecked_at)}，仅作最新状态参考，不改动当日冻结统计`
+                            : '有效手动复查最新状态，不改动当日冻结统计'
+                        "
+                        data-testid="running-qc-latest-recheck-badge"
+                      >
+                        {{ validRecheckOf(row)!.status_label }}
+                      </span>
+                      <span
+                        v-if="failedRecheckAttemptOf(row)"
+                        class="running-qc-pill"
+                        :class="failedRecheckAttemptOf(row)!.pillClass"
+                        :title="failedRecheckAttemptOf(row)!.tooltip"
+                        data-testid="running-qc-recheck-attempt-failed-badge"
+                      >
+                        {{ failedRecheckAttemptOf(row)!.label }}
                       </span>
                     </div>
                   </div>
@@ -437,7 +488,7 @@
                       type="button"
                       class="running-qc-row-btn running-qc-row-btn--primary"
                       data-testid="running-qc-open-result"
-                      @click="emit('open-result', row)"
+                      @click="emit('open-result', row, buildActionContext(row))"
                     >
                       查看结果
                     </button>
@@ -445,7 +496,7 @@
                       type="button"
                       class="running-qc-row-btn"
                       data-testid="running-qc-open-record"
-                      @click="emit('open-record', row)"
+                      @click="emit('open-record', row, buildActionContext(row))"
                     >
                       查看病历
                     </button>
@@ -529,6 +580,19 @@
         <div class="mq-soft running-qc-modal-summary">
           <div v-if="recheckEligibility.eligible.length > 0">
             可执行手动复查：<strong>{{ recheckEligibility.eligible.length }}</strong> 份在院病历
+            <ul
+              style="margin: var(--mq-space-2) 0 0; padding-left: 18px; color: var(--mq-ink-2)"
+              data-testid="running-qc-recheck-eligible-list"
+            >
+              <li
+                v-for="item in recheckEligibility.eligible"
+                :key="recordKeyOf(item)"
+              >
+                {{ item.patient_name || item.visit_id }}（{{ item.inpat_no || item.visit_id }} ·
+                {{ item.department || '未分科室' }} ·
+                {{ getRosterStatusPresentation(item.roster_status).label }}）
+              </li>
+            </ul>
           </div>
           <div
             v-if="recheckEligibility.hasTrialCases && recheckEligibility.eligible.length > 0"
@@ -632,121 +696,212 @@
           tip="正在加载跨日整改追踪…"
         >
           <template v-if="trackingData">
-            <div class="mq-soft running-qc-tracking__summary">
-              <div class="running-qc-tracking__stat">
-                <span class="running-qc-tracking__stat-label">当前未闭环</span>
-                <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.current_open }}</strong>
-              </div>
-              <div class="running-qc-tracking__stat">
-                <span class="running-qc-tracking__stat-label">今日新增</span>
-                <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.new_count }}</strong>
-              </div>
-              <div class="running-qc-tracking__stat">
-                <span class="running-qc-tracking__stat-label">历史持续</span>
-                <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.persisting_count }}</strong>
-              </div>
-              <div class="running-qc-tracking__stat">
-                <span class="running-qc-tracking__stat-label">已整改</span>
-                <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.rectified_count }}</strong>
-              </div>
-              <div
-                v-if="!confirmedResultsOnly"
-                class="running-qc-tracking__stat"
-              >
-                <span class="running-qc-tracking__stat-label">暂无法复核</span>
-                <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.unverifiable_count }}</strong>
-              </div>
-            </div>
-
-            <div class="running-qc-banner running-qc-banner--info">
-              <span class="running-qc-banner__badge">跨日口径</span>
+            <div
+              v-if="trackingData.snapshot_available === false"
+              class="running-qc-banner running-qc-banner--warning"
+              role="alert"
+              data-testid="running-qc-tracking-snapshot-missing"
+            >
+              <span class="running-qc-banner__badge">历史快照缺失</span>
               <span class="running-qc-banner__body">
-                同一持续存在问题跨日复核仅记首次扣分，绝不跨日重复累计扣分；超时后补写文书会标为已整改并保留历史超时标注。
+                {{ trackingData.snapshot_notice || '所选质控日缺少该病历的冻结快照，无法回看当日历史状态，未以最新结果替代。' }}
               </span>
             </div>
 
             <div
-              class="mq-segmented mq-segmented--sm"
-              role="group"
-              aria-label="按追踪状态筛选"
+              v-if="trackingData.is_historical_view && trackingData.selected_qc_date"
+              class="running-qc-banner running-qc-banner--info"
+              data-testid="running-qc-tracking-historical-banner"
             >
-              <button
-                v-for="tab in trackingTabs"
-                :key="tab.value"
-                type="button"
-                class="mq-segmented__item"
-                :class="{ 'is-active': trackingStatusFilter === tab.value }"
-                @click="trackingStatusFilter = tab.value"
-              >
-                {{ tab.label }}
-              </button>
+              <span class="running-qc-banner__badge">历史日回看 · {{ trackingData.selected_qc_date }}</span>
+              <span class="running-qc-banner__body">
+                以下汇总与主列表仅反映截至 {{ trackingData.selected_qc_date }} 冻结批次状态；
+                {{ trackingData.selected_qc_date }} 之后的新增或进展变化已单独列于下方分区，不计入当日。
+              </span>
             </div>
 
-            <div class="running-qc-tracking__list">
-              <article
-                v-for="track in filteredTracks"
-                :key="`${track.track_id || track.rule_id}-${track.issue_object_key || ''}`"
-                class="running-qc-track-card"
-                data-testid="running-qc-track-card"
+            <div
+              data-testid="running-qc-tracking-asof-section"
+              class="running-qc-cell-stack"
+            >
+              <h3
+                v-if="trackingData.selected_qc_date"
+                class="running-qc-list-head__title"
               >
-                <div class="running-qc-track-card__head">
-                  <div class="running-qc-track-card__title">
-                    <span class="mq-mono">{{ track.rule_id }}</span>
-                    <span>{{ track.rule_name || '运行质控规则' }}</span>
-                  </div>
-                  <div class="running-qc-issue-summary">
-                    <span
-                      class="mq-status"
-                      :class="trackStatusClass(track.status)"
-                    >
-                      {{ trackStatusLabel(track.status) }}
-                    </span>
-                    <span
-                      v-if="track.status === 'persisting'"
-                      class="running-qc-pill running-qc-pill--warning"
-                    >
-                      连续 {{ Math.max(1, track.consecutive_days || 1) }} 天 · 不重复扣分
-                    </span>
-                    <span
-                      v-if="
-                        track.historical_timeliness_defect &&
-                          (track.status === 'rectified' || track.missing_doc_resolved)
-                      "
-                      class="running-qc-pill running-qc-pill--warning"
-                      data-testid="running-qc-historical-timeliness-badge"
-                    >
-                      曾超时已补写（保留历史超时记录）
-                    </span>
-                  </div>
+                {{
+                  trackingData.is_historical_view
+                    ? `截至所选质控日（${trackingData.selected_qc_date}）状态`
+                    : `当前质控日（${trackingData.selected_qc_date}）跨日状态`
+                }}
+              </h3>
+
+              <div class="mq-soft running-qc-tracking__summary">
+                <div class="running-qc-tracking__stat">
+                  <span class="running-qc-tracking__stat-label">{{ trackingData.is_historical_view ? '当日未闭环' : '当前未闭环' }}</span>
+                  <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.current_open }}</strong>
                 </div>
-
-                <p class="running-qc-track-card__summary">
-                  {{ track.issue_summary || '请点击列表「查看结果」核对详细依据与原文定位。' }}
-                </p>
-
+                <div class="running-qc-tracking__stat">
+                  <span class="running-qc-tracking__stat-label">{{ trackingData.is_historical_view ? '当日新增' : '今日新增' }}</span>
+                  <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.new_count }}</strong>
+                </div>
+                <div class="running-qc-tracking__stat">
+                  <span class="running-qc-tracking__stat-label">历史持续</span>
+                  <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.persisting_count }}</strong>
+                </div>
+                <div class="running-qc-tracking__stat">
+                  <span class="running-qc-tracking__stat-label">已整改</span>
+                  <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.rectified_count }}</strong>
+                </div>
                 <div
-                  v-if="track.status === 'unverifiable'"
-                  class="running-qc-banner running-qc-banner--warning"
+                  v-if="!confirmedResultsOnly"
+                  class="running-qc-tracking__stat"
                 >
-                  <span class="running-qc-banner__body">
-                    暂无法复核（未自动视为已整改）：{{ track.unverifiable_reason || formatRunningQcResultStatus(track.latest_result_status) }}
-                  </span>
+                  <span class="running-qc-tracking__stat-label">暂无法复核</span>
+                  <strong class="running-qc-tracking__stat-value">{{ trackingData.summary.unverifiable_count }}</strong>
                 </div>
+              </div>
 
-                <div class="running-qc-track-card__meta">
-                  <span v-if="track.source_document">来源文书：{{ track.source_document }}</span>
-                  <span v-if="track.issue_object_key">缺陷对象：{{ track.issue_object_key }}</span>
-                  <span>首次发现：{{ formatRunningQcTimestamp(track.first_seen_at) || track.first_seen_date || '—' }}</span>
-                  <span>最近复核：{{ formatRunningQcTimestamp(track.last_checked_at) || track.last_checked_date || '—' }}</span>
-                  <span v-if="track.rectified_at">整改确认：{{ formatRunningQcTimestamp(track.rectified_at) }}</span>
-                </div>
-              </article>
+              <div class="running-qc-banner running-qc-banner--info">
+                <span class="running-qc-banner__badge">跨日口径</span>
+                <span class="running-qc-banner__body">
+                  同一持续存在问题跨日复核仅记首次扣分，绝不跨日重复累计扣分；超时后补写文书会标为已整改并保留历史超时标注。
+                </span>
+              </div>
 
-              <Empty
-                v-if="filteredTracks.length === 0"
-                :image="Empty.PRESENTED_IMAGE_SIMPLE"
-                description="当前分类暂无问题追踪记录"
-              />
+              <div
+                class="mq-segmented mq-segmented--sm"
+                role="group"
+                aria-label="按追踪状态筛选"
+              >
+                <button
+                  v-for="tab in trackingTabs"
+                  :key="tab.value"
+                  type="button"
+                  class="mq-segmented__item"
+                  :class="{ 'is-active': trackingStatusFilter === tab.value }"
+                  @click="trackingStatusFilter = tab.value"
+                >
+                  {{ tab.label }}
+                </button>
+              </div>
+
+              <div class="running-qc-tracking__list">
+                <article
+                  v-for="track in filteredTracks"
+                  :key="`${track.track_id || track.rule_id}-${track.issue_object_key || ''}`"
+                  class="running-qc-track-card"
+                  data-testid="running-qc-track-card"
+                >
+                  <div class="running-qc-track-card__head">
+                    <div class="running-qc-track-card__title">
+                      <span class="mq-mono">{{ track.rule_id }}</span>
+                      <span>{{ track.rule_name || '运行质控规则' }}</span>
+                    </div>
+                    <div class="running-qc-issue-summary">
+                      <span
+                        class="mq-status"
+                        :class="trackStatusClass(track.status)"
+                      >
+                        {{ trackStatusLabel(track.status) }}
+                      </span>
+                      <span
+                        v-if="track.status === 'persisting'"
+                        class="running-qc-pill running-qc-pill--warning"
+                      >
+                        连续 {{ Math.max(1, track.consecutive_days || 1) }} 天 · 不重复扣分
+                      </span>
+                      <span
+                        v-if="
+                          track.historical_timeliness_defect &&
+                            (track.status === 'rectified' || track.missing_doc_resolved)
+                        "
+                        class="running-qc-pill running-qc-pill--warning"
+                        data-testid="running-qc-historical-timeliness-badge"
+                      >
+                        曾超时已补写（保留历史超时记录）
+                      </span>
+                    </div>
+                  </div>
+
+                  <p class="running-qc-track-card__summary">
+                    {{ track.issue_summary || '请点击列表「查看结果」核对详细依据与原文定位。' }}
+                  </p>
+
+                  <div
+                    v-if="track.status === 'unverifiable'"
+                    class="running-qc-banner running-qc-banner--warning"
+                  >
+                    <span class="running-qc-banner__body">
+                      暂无法复核（未自动视为已整改）：{{ track.unverifiable_reason || formatRunningQcResultStatus(track.latest_result_status) }}
+                    </span>
+                  </div>
+
+                  <div class="running-qc-track-card__meta">
+                    <span v-if="track.source_document">来源文书：{{ track.source_document }}</span>
+                    <span v-if="track.issue_object_key">缺陷对象：{{ track.issue_object_key }}</span>
+                    <span>首次发现：{{ formatRunningQcTimestamp(track.first_seen_at) || track.first_seen_date || '—' }}</span>
+                    <span>最近复核：{{ formatRunningQcTimestamp(track.last_checked_at) || track.last_checked_date || '—' }}</span>
+                    <span v-if="track.rectified_at">整改确认：{{ formatRunningQcTimestamp(track.rectified_at) }}</span>
+                  </div>
+                </article>
+
+                <Empty
+                  v-if="filteredTracks.length === 0"
+                  :image="Empty.PRESENTED_IMAGE_SIMPLE"
+                  :description="
+                    trackingData.snapshot_available === false
+                      ? '所选质控日缺少冻结快照，无法展示当日明细'
+                      : trackingData.is_historical_view && trackingData.selected_qc_date
+                        ? `截至 ${trackingData.selected_qc_date} 冻结批次，当前分类暂无确定问题记录`
+                        : '当前分类暂无问题追踪记录'
+                  "
+                />
+              </div>
+            </div>
+
+            <div
+              v-if="trackingData.is_historical_view && visibleSubsequentTracks.length > 0"
+              class="running-qc-cell-stack"
+              data-testid="running-qc-tracking-subsequent-section"
+            >
+              <h3 class="running-qc-list-head__title">
+                {{ trackingData.selected_qc_date }} 之后的后续变化（截至 {{ trackingData.latest_qc_date || '最新批次' }}，不计入所选日）
+              </h3>
+              <div class="running-qc-tracking__list">
+                <article
+                  v-for="sub in visibleSubsequentTracks"
+                  :key="`sub-${sub.track_id || sub.rule_id}-${sub.issue_object_key || ''}`"
+                  class="running-qc-track-card"
+                  data-testid="running-qc-subsequent-track-card"
+                >
+                  <div class="running-qc-track-card__head">
+                    <div class="running-qc-track-card__title">
+                      <span class="mq-mono">{{ sub.rule_id }}</span>
+                      <span>{{ sub.rule_name || '运行质控规则' }}</span>
+                    </div>
+                    <div class="running-qc-issue-summary">
+                      <span class="running-qc-pill running-qc-pill--info">
+                        {{ sub.change_label || '所选日后变化' }}
+                      </span>
+                      <span
+                        class="mq-status"
+                        :class="trackStatusClass(sub.status)"
+                      >
+                        最新状态：{{ trackStatusLabel(sub.status) }}
+                      </span>
+                    </div>
+                  </div>
+                  <p class="running-qc-track-card__summary">
+                    {{ sub.issue_summary || '该变化发生在所选质控日之后，仅作后续跟踪参考。' }}
+                  </p>
+                  <div class="running-qc-track-card__meta">
+                    <span v-if="sub.source_document">来源文书：{{ sub.source_document }}</span>
+                    <span>首次发现：{{ sub.first_seen_date || formatRunningQcTimestamp(sub.first_seen_at) || '—' }}</span>
+                    <span>最新复核：{{ sub.last_checked_date || formatRunningQcTimestamp(sub.last_checked_at) || '—' }}</span>
+                    <span v-if="sub.rectified_at">整改确认：{{ formatRunningQcTimestamp(sub.rectified_at) }}</span>
+                  </div>
+                </article>
+              </div>
             </div>
 
             <div v-if="trackingData.history_runs.length > 0">
@@ -765,6 +920,20 @@
                 >
                   <div>
                     <strong>{{ run.qc_date }}</strong>
+                    <span
+                      v-if="run.is_selected_date"
+                      class="running-qc-pill running-qc-pill--info"
+                      style="margin-left: var(--mq-space-2)"
+                    >
+                      当前所选日
+                    </span>
+                    <span
+                      v-else-if="run.period_relation === 'after'"
+                      class="running-qc-pill"
+                      style="margin-left: var(--mq-space-2)"
+                    >
+                      后续批次
+                    </span>
                     <span style="margin-left: var(--mq-space-2)">
                       截止 {{ formatRunningQcTimestamp(run.evaluation_cutoff) }}
                     </span>
@@ -779,7 +948,7 @@
                     <span class="running-qc-pill">确定问题 {{ run.current_issue_count ?? 0 }}</span>
                     <span class="running-qc-pill running-qc-pill--danger">新增 {{ run.new_issue_count ?? 0 }}</span>
                     <span class="running-qc-pill running-qc-pill--warning">持续 {{ run.persisting_issue_count ?? 0 }}</span>
-                    <span class="running-qc-pill running-qc-pill--success">已整改 {{ run.rectified_issue_count ?? 0 }}</span>
+                    <span class="running-qc-pill running-qc-pill--success">当日已整改 {{ run.rectified_issue_count ?? 0 }}</span>
                     <span
                       v-if="!confirmedResultsOnly && (run.unverifiable_issue_count ?? 0) > 0"
                       class="running-qc-pill running-qc-pill--warning"
@@ -821,11 +990,15 @@ import {
   formatRunningQcResultStatus,
   formatRunningQcTimestamp,
   getRosterStatusPresentation,
+  getRunningExecutionStatusPresentation,
+  isRunningRecordCleanPass,
+  isRunningRecordMaterialIncomplete,
   resolveRunningRecordKey,
   submitRunningManualJob,
   type RunningIssueTrackItem,
   type RunningQcRecordsPage,
   type RunningQcRecordsQuery,
+  type RunningRecordActionContext,
   type RunningRecordItem,
   type RunningRecordTrackingResponse,
 } from '@/services/running-qc-service'
@@ -856,8 +1029,8 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  'open-result': [item: RunningRecordItem]
-  'open-record': [item: RunningRecordItem]
+  'open-result': [item: RunningRecordItem, context?: RunningRecordActionContext]
+  'open-record': [item: RunningRecordItem, context?: RunningRecordActionContext]
   'filters-changed': [payload: { qc_date?: string; department?: string; doctor?: string }]
   'selection-changed': [items: RunningRecordItem[]]
   'recheck-completed': []
@@ -879,9 +1052,11 @@ const issueStatusOptions = computed(() => [
   { value: 'has_issues', label: '存在确定问题' },
   { value: 'new', label: '今日新增' },
   { value: 'persisting', label: '持续存在' },
-  { value: 'rectified', label: '已整改' },
+  { value: 'rectified', label: '当日已整改' },
+  { value: 'incomplete', label: '未完成/部分完成' },
+  { value: 'material_gap', label: '有资料待核' },
   ...(!props.confirmedResultsOnly ? [{ value: 'unverifiable', label: '暂无法复核' }] : []),
-  { value: 'clean', label: '无确定问题' },
+  { value: 'clean', label: '无确定问题（完整执行）' },
 ])
 
 const filters = reactive<{
@@ -970,6 +1145,99 @@ const ruleSelectOptions = computed(() => {
 
 function recordKeyOf(row: RunningRecordItem): string {
   return resolveRunningRecordKey(row)
+}
+
+function buildActionContext(row: RunningRecordItem): RunningRecordActionContext {
+  const effectiveQcDate = filters.qcDate || pageData.value.qc_date || row.qc_date || null
+  const latestQcDate =
+    pageData.value.latest_qc_date ||
+    pageData.value.available_dates[0] ||
+    pageData.value.qc_date ||
+    null
+  const isHistoricalView = Boolean(
+    pageData.value.is_historical_view ||
+      (effectiveQcDate && latestQcDate && effectiveQcDate.slice(0, 10) < latestQcDate.slice(0, 10)),
+  )
+  return {
+    qcDate: effectiveQcDate,
+    latestQcDate,
+    isHistoricalView,
+    // 历史日回看由服务端按权威 qc_date 定位冻结批次，绝不盲传可能错配的 latest_job_id
+    jobId: isHistoricalView ? null : row.latest_job_id || null,
+  }
+}
+
+function validRecheckOf(row: RunningRecordItem) {
+  const valid = row.latest_valid_recheck
+  if (valid && valid.has_update !== false) {
+    const st = String(valid.status || 'completed').trim().toLowerCase()
+    if (st === 'completed') return valid
+  }
+  const compat = row.latest_recheck_status
+  if (compat?.has_update === true) {
+    const st = String(compat.status || 'completed').trim().toLowerCase()
+    if (st !== 'failed' && st !== 'error') return compat
+  }
+  return null
+}
+
+function failedRecheckAttemptOf(
+  row: RunningRecordItem,
+): { label: string; pillClass: string; tooltip: string } | null {
+  const attempt = row.latest_recheck_attempt
+  if (attempt) {
+    const st = String(attempt.status || '').trim().toLowerCase()
+    if (st === 'failed' || st === 'error' || st === 'partial_failed') {
+      const rawLabel = String(attempt.status_label || '').trim()
+      const label =
+        st === 'partial_failed'
+          ? rawLabel && rawLabel.includes('失败')
+            ? rawLabel
+            : '最近手动复查部分失败'
+          : rawLabel && rawLabel.includes('失败')
+            ? rawLabel
+            : '最近手动复查失败'
+      const timeText = attempt.attempted_at
+        ? `尝试于 ${formatRunningQcTimestamp(attempt.attempted_at)}`
+        : '最近一次手动复查未完成'
+      const reasonText =
+        !props.confirmedResultsOnly && attempt.error_reason ? `：${attempt.error_reason}` : ''
+      return {
+        label,
+        pillClass: st === 'partial_failed' ? 'running-qc-pill--warning' : 'running-qc-pill--danger',
+        tooltip: `${timeText}${reasonText}（未计入已完成复查，不覆盖前次有效结果）`,
+      }
+    }
+  }
+  const compat = row.latest_recheck_status
+  if (compat && !compat.has_update) {
+    const st = String(compat.status || '').trim().toLowerCase()
+    if (st === 'failed' || st === 'error' || st === 'partial_failed') {
+      const rawLabel = String(compat.status_label || '').trim()
+      const label = rawLabel && rawLabel.includes('失败') ? rawLabel : '最近手动复查失败'
+      const timeText = compat.attempted_at
+        ? `尝试于 ${formatRunningQcTimestamp(compat.attempted_at)}`
+        : '最近一次手动复查未完成'
+      return {
+        label,
+        pillClass: st === 'partial_failed' ? 'running-qc-pill--warning' : 'running-qc-pill--danger',
+        tooltip: `${timeText}（未计入已完成复查，不覆盖前次有效结果）`,
+      }
+    }
+  }
+  return null
+}
+
+function executionStatusOf(row: RunningRecordItem) {
+  return getRunningExecutionStatusPresentation(row)
+}
+
+function isMaterialIncomplete(row: RunningRecordItem): boolean {
+  return isRunningRecordMaterialIncomplete(row)
+}
+
+function isCleanPass(row: RunningRecordItem): boolean {
+  return isRunningRecordCleanPass(row)
 }
 
 function rosterStatusClass(status?: string | null): string {
@@ -1111,6 +1379,7 @@ function handlePageChange(page: number, nextSize?: number) {
   const resolvedSize =
     typeof nextSize === 'number' && nextSize > 0 ? nextSize : pageSize.value
   const sizeChanged = resolvedSize !== pageSize.value
+  clearSelection()
   pageSize.value = resolvedSize
   currentPage.value = sizeChanged ? 1 : page
   void loadRecords(currentPage.value, resolvedSize)
@@ -1190,6 +1459,16 @@ function openRecheckModal(items: RunningRecordItem[]) {
   recheckModalOpen.value = true
 }
 
+function openSelectedRecheckModal() {
+  if (selectedItems.value.length === 0) return
+  openRecheckModal(selectedItems.value)
+}
+
+defineExpose({
+  openSelectedRecheckModal,
+  clearSelection,
+})
+
 async function confirmManualRecheck() {
   const { eligible, blocked } = recheckEligibility.value
   if (eligible.length === 0 || recheckSubmitting.value) return
@@ -1209,13 +1488,28 @@ async function confirmManualRecheck() {
       recheckBanner.text = res.message || '发起手动复查失败，请稍后重试。'
       return
     }
-    const accepted = res.data.accepted_count ?? res.data.completed_count ?? eligible.length
+    const accepted = res.data.accepted_count ?? eligible.length
+    const completed = res.data.completed_count ?? accepted
     const serverRejected = res.data.rejected_count ?? res.data.rejected?.length ?? 0
     const totalRejected = blocked.length + serverRejected
-    recheckBanner.tone = totalRejected > 0 ? 'warning' : 'info'
-    recheckBanner.text =
-      res.data.message ||
-      `已提交 ${accepted} 份在院病历手动复查${totalRejected > 0 ? `（已自动拦截 ${totalRejected} 份非可运行病历）` : ''}，结果已同步刷新。`
+    const status = String(res.data.status || '').trim().toLowerCase()
+    if (status === 'failed' || (accepted > 0 && completed === 0)) {
+      recheckBanner.tone = 'error'
+      recheckBanner.text =
+        res.data.message ||
+        `手动复查执行失败（0/${accepted} 份完成，未计入已完成复查），当日冻结结果与前次有效复查保持不变。`
+    } else if (status === 'partial_failed' || completed < accepted) {
+      const failedCount = Math.max(0, accepted - completed)
+      recheckBanner.tone = 'warning'
+      recheckBanner.text =
+        res.data.message ||
+        `手动复查部分完成：已完成 ${completed} 份，失败 ${failedCount} 份（失败病例未计入已完成复查）${totalRejected > 0 ? `，已自动拦截 ${totalRejected} 份` : ''}。`
+    } else {
+      recheckBanner.tone = totalRejected > 0 ? 'warning' : 'info'
+      recheckBanner.text =
+        res.data.message ||
+        `已提交 ${accepted} 份在院病历手动复查${totalRejected > 0 ? `（已自动拦截 ${totalRejected} 份非可运行病历）` : ''}，结果已同步刷新。`
+    }
     clearSelection()
     emit('recheck-completed')
     void loadRecords(currentPage.value, pageSize.value)
@@ -1248,6 +1542,13 @@ const filteredTracks = computed<RunningIssueTrackItem[]>(() => {
     : tracks
   if (trackingStatusFilter.value === 'all') return visible
   return visible.filter((item) => item.status === trackingStatusFilter.value)
+})
+
+const visibleSubsequentTracks = computed<RunningIssueTrackItem[]>(() => {
+  const items = trackingData.value?.subsequent_tracks ?? []
+  return props.confirmedResultsOnly
+    ? items.filter((item) => item.status !== 'unverifiable')
+    : items
 })
 
 function trackStatusLabel(status: string): string {
@@ -1297,6 +1598,7 @@ async function openTrackingDrawer(row: RunningRecordItem) {
         institute_id: row.institute_id,
         patient_id: row.patient_id,
         source_id: row.source_id || props.sourceId || undefined,
+        qc_date: filters.qcDate || pageData.value.qc_date || undefined,
       },
       { signal: controller.signal },
     )
@@ -1321,6 +1623,7 @@ function closeTrackingDrawer() {
 watch(
   () => [props.sourceId, props.refreshToken] as const,
   () => {
+    clearSelection()
     void loadRecords(1, pageSize.value)
   },
   { immediate: true },
@@ -1329,6 +1632,7 @@ watch(
 void loadRuleCatalog()
 
 onBeforeUnmount(() => {
+  clearSelection()
   recordsAbortController?.abort()
   trackingAbortController?.abort()
 })

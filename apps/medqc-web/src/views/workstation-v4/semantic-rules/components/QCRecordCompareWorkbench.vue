@@ -823,12 +823,15 @@ const props = withDefaults(
     activeIssueKey?: string
     /** 宿主已在抽屉顶栏提供 AI 速读切换时可隐藏工作台内置切换栏。 */
     hidePanoramaToggle?: boolean
+    /** 严格历史快照模式：严禁 fallback_to_current 或静默回退读取 source_view=current。 */
+    strictHistoricalSnapshot?: boolean
   }>(),
   {
     presentationMode: 'flat',
     sourceView: 'saved',
     feedbackAvailable: true,
     hidePanoramaToggle: false,
+    strictHistoricalSnapshot: false,
   },
 )
 
@@ -1735,8 +1738,9 @@ async function ensureDocumentLoaded(
         : props.lazyResultDocuments
           ? { ...summary, source_document_id: summary.key }
           : summary
+      const effectiveStrictHistorical = Boolean(strictHistorical || props.strictHistoricalSnapshot)
       const useHistoricalFallback = Boolean(
-        !strictHistorical && props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
+        !effectiveStrictHistorical && props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
       )
       request = (async () => {
         const initialResult = await getEditableMedicalRecordDocument(props.visitId, renderSummary, {
@@ -1750,7 +1754,7 @@ async function ensureDocumentLoaded(
           visit_id: String(props.visitId || '').trim(),
         })
         if (
-          !strictHistorical &&
+          !effectiveStrictHistorical &&
           !initialResult.success &&
           props.jobId &&
           isHistoricalSnapshotNotRetained(initialResult)
@@ -2518,10 +2522,17 @@ function loadOrders() {
         record_ref: props.recordRef || undefined,
         view: 'summary',
         document_scope: 'orders',
-        ...(props.jobId && props.sourceView !== 'current' ? { fallback_to_current: true } : {}),
+        ...(!props.strictHistoricalSnapshot && props.jobId && props.sourceView !== 'current'
+          ? { fallback_to_current: true }
+          : {}),
       })
       if (generation !== loadGeneration) return
-      if (!result.success && props.jobId && isHistoricalSnapshotNotRetained(result)) {
+      if (
+        !props.strictHistoricalSnapshot &&
+        !result.success &&
+        props.jobId &&
+        isHistoricalSnapshotNotRetained(result)
+      ) {
         const currentResult = await getEditableMedicalRecordDocuments(visitId, {
           institute_id: props.instituteId,
           patient_id: props.patientId,
@@ -2618,7 +2629,7 @@ async function loadDocuments() {
   loading.value = true
   try {
     const useHistoricalFallback = Boolean(
-      props.lazyResultDocuments && jobId && props.sourceView !== 'current',
+      !props.strictHistoricalSnapshot && props.lazyResultDocuments && jobId && props.sourceView !== 'current',
     )
     let result = await getEditableMedicalRecordDocuments(visitId || recordRef, {
       // 文书 Bundle 仍以三坐标读取；job/record_ref 仅用于结果归属，不可替代病历身份。
@@ -2642,6 +2653,7 @@ async function loadDocuments() {
     if (generation !== loadGeneration) return
     let clientFullFallbackLoaded = false
     if (
+      !props.strictHistoricalSnapshot &&
       !result.success &&
       jobId &&
       props.sourceView !== 'current' &&

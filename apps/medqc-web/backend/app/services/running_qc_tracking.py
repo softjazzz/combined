@@ -314,7 +314,8 @@ def build_track_identity_id(
 
 
 def build_daily_run_id(run_key: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"medqc:running-qc-run:{run_key}"))
+    safe_key = normalize_run_key(run_key)
+    return str(uuid5(NAMESPACE_URL, f"medqc:running-qc-run:{safe_key}"))
 
 
 def _collect_item_sources(item: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -454,12 +455,15 @@ def _is_stale_evaluation(existing: Mapping[str, Any], ctx: "CaseEvaluationContex
     return False
 
 
-def _normalize_run_key(run_key: str) -> str:
+def normalize_run_key(run_key: str) -> str:
     cleaned = _safe_str(run_key)
     if len(cleaned) <= 128:
         return cleaned
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
     return f"{cleaned[:103]}:{digest}"
+
+
+_normalize_run_key = normalize_run_key
 
 
 def _classify_eval_item(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
@@ -1893,22 +1897,32 @@ class RunningQCTrackingService:
         summary_payload: Optional[Mapping[str, Any]] = None,
         created_by: Optional[str] = None,
         session: Optional[Session] = None,
+        insert_only: bool = False,
     ) -> dict[str, Any]:
-        """幂等写入或更新单日运行质控运行账本，保证同 run_key 绝不重复记账。"""
+        """幂等写入或更新单日运行质控运行账本，保证同 run_key 绝不重复记账。
+
+        当 ``insert_only=True`` 时跳过 ``SELECT -> UPDATE``，直接执行数据库 ``INSERT``，
+        由数据库唯一约束（``uq_running_qc_daily_runs_run_key``）原子裁决并发竞争并抛出
+        ``IntegrityError``，严禁并发请求覆盖既有 070/071 账本。
+        """
         owns_session = session is None
         active_session = session if session is not None else self._sessions()
         try:
             runs_tbl, _ = self._tables(active_session)
             now = _utc_naive_now()
-            safe_run_key = _normalize_run_key(run_key)
+            safe_run_key = normalize_run_key(run_key)
             run_id = build_daily_run_id(safe_run_key)
             c = dict(counts or {})
             existing = (
-                active_session.execute(
-                    select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+                None
+                if insert_only
+                else (
+                    active_session.execute(
+                        select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+                    )
+                    .mappings()
+                    .first()
                 )
-                .mappings()
-                .first()
             )
             values = {
                 "source_id": _safe_str(source_id, max_len=64),
@@ -1963,12 +1977,42 @@ class RunningQCTrackingService:
             if owns_session:
                 active_session.close()
 
+    def get_daily_run_by_run_key(
+        self,
+        run_key: str,
+        *,
+        session: Optional[Session] = None,
+    ) -> Optional[dict[str, Any]]:
+        """按唯一业务幂等键 run_key 精确读取运行账本记录。"""
+        safe_run_key = _normalize_run_key(run_key)
+        owns_session = session is None
+        active_session = session if session is not None else self._sessions()
+        try:
+            if not is_running_qc_tracking_ready(active_session):
+                return None
+            runs_tbl, _ = self._tables(active_session)
+            row = (
+                active_session.execute(
+                    select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
+                )
+                .mappings()
+                .first()
+            )
+            return project_daily_run(dict(row)) if row is not None else None
+        finally:
+            if owns_session:
+                active_session.close()
+
     def list_daily_runs(
         self,
         *,
         source_id: Optional[str] = None,
         institute_id: Optional[str] = None,
         qc_date: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        trigger_mode: Optional[str] = None,
+        is_trial: Optional[bool] = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         with self._sessions() as session:
@@ -1981,16 +2025,25 @@ class RunningQCTrackingService:
             if institute_id:
                 conds.append(runs_tbl.c.institute_id == institute_id)
             if qc_date:
-                conds.append(runs_tbl.c.qc_date == qc_date)
+                conds.append(runs_tbl.c.qc_date == _safe_str(qc_date)[:10])
+            if start_date:
+                conds.append(runs_tbl.c.qc_date >= _safe_str(start_date)[:10])
+            if end_date:
+                conds.append(runs_tbl.c.qc_date <= _safe_str(end_date)[:10])
+            if trigger_mode:
+                conds.append(runs_tbl.c.trigger_mode == _safe_str(trigger_mode).lower())
+            if is_trial is not None:
+                conds.append(runs_tbl.c.is_trial == bool(is_trial))
             stmt = select(runs_tbl)
             if conds:
                 stmt = stmt.where(and_(*conds))
+            max_limit = 500 if (qc_date or start_date or end_date) else 200
             rows = (
                 session.execute(
                     stmt.order_by(
                         desc(runs_tbl.c.qc_date),
                         desc(runs_tbl.c.updated_at),
-                    ).limit(max(1, min(limit, 200)))
+                    ).limit(max(1, min(limit, max_limit)))
                 )
                 .mappings()
                 .all()
