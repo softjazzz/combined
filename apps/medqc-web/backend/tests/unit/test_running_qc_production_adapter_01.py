@@ -1256,3 +1256,122 @@ def test_r3_structured_admission_multidoc_diagnoses_and_content_only_isolation()
     assert r_0102["business_status_code"] == "S04"
     assert r_0102["reason_code"] == "source_readiness_unproven"
     assert (r_0102.get("data_gap_details") or {}).get("trigger_reason_code") == "requirement_violated"
+
+
+@pytest.mark.parametrize("partial_source", ["clinical", "cache", None])
+def test_verified_roster_requires_both_sources_complete(partial_source):
+    """在院身份与来源完整性分别核验，只有完整对照进入正式队列。"""
+    row = _make_contract_row(status="VERIFIED", verified_inpatient=True, official_eligible=True)
+    for name, coverage in row["coverage"].items():
+        if name != partial_source:
+            coverage.update(completeness="complete", through=row["checked_at"])
+    frozen = _make_contract_snapshot(rows=[row], trial_only=False, official_eligible=True)
+    adapter = InpatientRosterAdapter(
+        InpatientRosterAdapterConfig(enabled=True),
+        engine=_FakeEngine(frozen_by_cutoff={frozen[1]: frozen}),
+    )
+    snapshot = adapter.read_frozen_snapshot(frozen[1])
+    case = load_running_case(snapshot, CaseRef(*row["native"]), allow_verified=True)
+    records, _, _ = collect_inpatient_roster_admission_records(
+        adapter, source_id=adapter.source_id, institute_id="HOSP_A",
+        department=None, running_as_of=row["checked_at"],
+    )
+    assert case.is_trial == records[0]["is_trial"] == (partial_source is not None)
+    assert row["status"] == "VERIFIED" and row["verified_inpatient"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["partial_failed", "failed", "canceled"])
+async def test_inpatient_shard_real_failure_accounting(monkeypatch, scenario):
+    """经真实工作区服务完成任务及070/071，单例失败不影响其他病例。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.services import custom_qc_workspace_service as ws_mod
+    from app.services import running_qc_worker_adapter as shard
+    from app.services import sichuan_workspace_batch_worker as worker
+    from app.services.running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+
+    engine, factory, tracking, store, _, _ = _setup_isolated_app(monkeypatch)
+    monkeypatch.setattr(ws_mod, "DB_SCHEMA_MODE", "single")
+    monkeypatch.setattr(ws_mod, "SessionLocal", factory)
+    monkeypatch.setattr(clinical_sources, "fixed_cdm", lambda: False)
+    monkeypatch.setattr(clinical_sources, "freeze", lambda *args, **kw: None)
+    monkeypatch.setattr(worker, "get_product_activation_service", MagicMock())
+    monkeypatch.setattr(worker, "assert_luxian_0609_task_settings_match", MagicMock())
+    monkeypatch.setattr(worker, "assert_luxian_0609_task_runtime_match", MagicMock())
+    monkeypatch.setattr(worker, "assert_luxian_0609_customer_native_delivery_ready", MagicMock())
+    ws = ws_mod.CustomQCWorkspaceService(readonly=True)
+    ws._batch_job_table.create(engine, checkfirst=True)
+    ws._record_result_envelope_table.create(engine, checkfirst=True)
+    day = "2026-12-30"
+    rule = "LX0609-01-01-01"
+    rows = [_make_contract_row(pid=f"P{i}", vid=f"V{i}") for i in range(2)]
+    frozen = _make_contract_snapshot(day=day, rows=rows)
+    adapter = InpatientRosterAdapter(
+        InpatientRosterAdapterConfig(enabled=True),
+        engine=_FakeEngine(frozen_by_cutoff={frozen[1]: frozen}),
+    )
+    ws.running_roster_reader = adapter
+    records, _, meta = collect_inpatient_roster_admission_records(
+        adapter, source_id=adapter.source_id, institute_id="HOSP_A",
+        department=None, running_as_of=frozen[1].isoformat(),
+    )
+    refs = [CaseRef(*row["native"]) for row in rows]
+    try:
+        job = ws.create_batch_job(
+            draft={"id": rule, "rule_code": rule, "rule_name": "入院记录"},
+            created_by="synthetic", scope="running", total_records=2,
+            record_refs=refs, record_ids=[ref.visit_id for ref in refs],
+            filters={
+                "rule_set_key": worker.LUXIAN_0609_RULE_SET_KEY,
+                "rule_ids": [rule], "scoped_customer_rule_ids": [rule],
+                "daily_schedule": {
+                    **meta, "run_id": str(uuid4()), "trigger_mode": "scheduled",
+                    "qc_date": day, "institute_id": "HOSP_A", "running_as_of": frozen[1].isoformat(),
+                    "frozen_denominator_refs": records,
+                },
+            },
+        )
+        job_id = job["id"]
+        calls = []
+        evaluate = shard.evaluate_running_case
+
+        async def evaluate_with_fault(case, **kwargs):
+            calls.append(case.ref.visit_id)
+            if scenario == "canceled":
+                ws.cancel_batch_job(job_id=job_id)
+            elif scenario == "failed" or case.ref == refs[1]:
+                raise TimeoutError("PRIVATE_TEST_TEXT")
+            return await evaluate(case, **kwargs)
+
+        monkeypatch.setattr(shard, "evaluate_running_case", evaluate_with_fault)
+        await worker.run_sichuan_workspace_batch_job(
+            job_id, workspace=ws, qc_service_provider=AsyncMock(return_value=SimpleNamespace()),
+        )
+        saved = ws.get_batch_job(job_id=job_id)
+        runs = tracking.list_daily_runs(source_id=adapter.source_id)
+        if scenario == "canceled":
+            assert calls == ["V0"] and saved["status"] == "canceled" and not runs
+            return
+
+        expected = int(scenario == "partial_failed")
+        assert calls == ["V0", "V1"]
+        assert saved["summary"]["execution_status"] == scenario
+        assert saved["summary"]["completed_rule_count"] == len(saved["items"]) == expected
+        assert saved["summary"]["failed_rule_count"] == len(saved["failed_records"]) == 2 - expected
+        assert all(f["reason_code"] == "model_timeout" for f in saved["failed_records"])
+        assert "PRIVATE_TEST_TEXT" not in str(saved)
+        assert len(runs) == 1 and runs[0]["is_trial"]
+        sync_completed_workspace_running_job(
+            ws, job_id=job_id, summary=saved["summary"], items=saved["items"],
+            failed_records=saved["failed_records"], error_message=saved["error_message"],
+        )
+        assert len(tracking.list_daily_runs(source_id=adapter.source_id)) == 1
+        cases = store.list_case_snapshots(run_ids=[runs[0]["id"]])
+        assert len(cases) == 2
+        assert {c["visit_id"]: c["qc_execution_status"] for c in cases} == {
+            "V0": "completed" if expected else "failed", "V1": "failed",
+        }
+    finally:
+        engine.dispose()
