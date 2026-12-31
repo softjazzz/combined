@@ -480,8 +480,10 @@ def make_event(t, key, native, row, old, now):
     return e, None
 
 
-def publish(q, t, e, old):
+def publish(q, t, e, old, *, document_pk=False):
     pk, fields = layout(t)
+    if document_pk and t == "admission_record":
+        pk = ID + ("document_id",)
     data = e["projection"]
     where = " AND ".join(k + "=%s" for k in pk)
     args = [data[k] for k in pk]

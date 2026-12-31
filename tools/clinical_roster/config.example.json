@@ -17,6 +17,7 @@
     "surgery_record",
     "transfer_in_record"
   ],
+  "diagnosis_tables": ["admission_record_diagnosis", "admission_record_tcm_diagnosis"],
   "verified_pairs": [],
   "registration_time_verified": false,
   "target": {

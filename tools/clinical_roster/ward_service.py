@@ -15,6 +15,7 @@ from psycopg2.extras import Json, execute_values
 from medqc_ingest.domain import denormalize
 import inpatient as v
 import midnight
+import admission as adm
 
 DB = "medqc_inpatient_cdm"
 REG = "inpat_registration"
@@ -93,6 +94,8 @@ def install(cfg):
                 f"CREATE TABLE IF NOT EXISTS cdm.{t}({','.join(k + ' ' + ty for k, ty in fields.items())},PRIMARY KEY({','.join(pk)}))"
             )
 
+        adm.install(q)
+
 
 def instant(raw):
     if raw is None:
@@ -157,15 +160,26 @@ def rows(q, t, scope, known):
         "generic_name",
         "repeat_indicator",
     }
+    if t in {adm.TABLE, "consultation_record", "senior_course_record"}:
+        allowed.add("record_status")
+    if t == adm.TABLE:
+        allowed.update(adm.SECTIONS)
+        required.add("document_status")
     if t == REG and "document_status" not in cols:
         raise ValueError("registration_contract")
+    if not required <= cols:
+        raise ValueError("admission_contract")
     names = sorted(required | (cols & (allowed | set(META))))
+    # R2 没有读取 record_status。新增空元数据不应把同版本误判为修订。
+    hash_input = "to_jsonb(x)"
+    if "record_status" in names:
+        hash_input = "CASE WHEN record_status IS NULL THEN to_jsonb(x)-'record_status' ELSE to_jsonb(x) END"
     # 指纹包含完整三键和材料键；未改变的行只返回身份和摘要。重复键一律交给隔离逻辑。
     query = f"""WITH x AS (
         SELECT {",".join(names)} FROM public.{t}
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
         delta AS MATERIALIZED (SELECT {",".join(keys)},to_jsonb(x) AS body,
-        encode(sha256(convert_to(to_jsonb(x)::text,'UTF8')),'hex') AS fp FROM x)
+        encode(sha256(convert_to(({hash_input})::text,'UTF8')),'hex') AS fp FROM x)
         SELECT {",".join(keys)},fp,CASE WHEN fp=ANY(%s::text[]) THEN NULL ELSE body END FROM delta"""
     args = tuple(map(list, zip(*scope))) if scope else ([], [], [])
     q.execute(query, (*args, known))
@@ -198,8 +212,10 @@ def preflight(cfg):
         session(cfg["cache"], "cache") as r,
         session(cfg["target"], "target") as q,
     ):
+        document_tables(c, tables)
         for t in sorted(tables):
             list(rows(c, t, set(), []))
+        adm.read(c, cfg.get("diagnosis_tables", []), set(), columns)
         r.execute(
             "SELECT interface_name,source_key_hash,payload FROM cache_raw.source_record LIMIT 0"
         )
@@ -229,7 +245,10 @@ def document_tables(q, tables):
     """,
         ([t for t in tables if t != REG and v.TABLES[t][0] in v.DOC],),
     )
-    return {"consultation_record", *(name for (name,) in q)}
+    result = {"consultation_record", *(name for (name,) in q)}
+    if adm.TABLE not in result and columns(q, adm.TABLE).intersection(adm.SECTIONS):
+        raise ValueError("unverified_admission_pk")
+    return result
 
 
 def clinical_pins(q, tables, prior, records, pins):
@@ -298,6 +317,7 @@ def capture(cfg, now, previous, known):
         for t in sorted(tables):
             for key, val in rows(c, t, scope, known[t]):
                 result[key].append(val)
+        children = adm.read(c, cfg.get("diagnosis_tables", []), scope, columns)
         hosts = [h for h, n in mapping.items() if n in scope]
         if hosts:
             r.execute(
@@ -326,7 +346,7 @@ def capture(cfg, now, previous, known):
                 result[t, host + (doc,)].append(
                     (mapping[host], str(origin), data, None)
                 )
-    return result, mapping, scope, documents
+    return result, mapping, scope, documents, children
 
 
 def convert(t, k, n, data, old, now):
@@ -353,8 +373,18 @@ def convert(t, k, n, data, old, now):
     reason = midnight.status_problem(data, kind)
     if reason:
         return None, reason
-    if kind == "admit" and data.get("document_status") != "有效":
-        return None, "unverified_admission"
+    extra = {}
+    if kind in {"admit", "consult", "round"}:
+        if data.get("record_status") not in (None, "", "有效", "Save") or data.get(
+            "document_status"
+        ) not in (None, "有效", "Save"):
+            return None, "lifecycle_review"
+        if data.get("visit_type") not in (None, "", "I", "住院"):
+            return None, "non_inpatient_document"
+    if kind == "admit":
+        extra, problem = adm.assemble(data, old)
+        if problem:
+            return None, problem
     if t in v.CACHE and data.get("visit_type") not in (None, "", "I", "住院"):
         return None, "report_visit_type"
     if kind == "order" and data.get("visit_type") not in ("I", "住院"):
@@ -397,7 +427,10 @@ def convert(t, k, n, data, old, now):
         submit_time=instant(submit),
     )
     row[clock] = instant(at)
-    return v.make_event(t, list(k), list(n), row, old, now)
+    event, reason = v.make_event(t, list(k), list(n), row, old, now)
+    if event and extra:
+        event["admission_details"] = extra
+    return event, reason
 
 
 def clock(q):
@@ -413,7 +446,7 @@ def seal(q, now):
     )
     q.execute(
         """INSERT INTO ward.frozen(batch_id,cutoff,observed_at,snapshot,sha256) SELECT DISTINCT ON (cutoff) batch,cutoff,observed,snapshot,sha256
-        FROM ward.frames WHERE snapshot->>'guard_revision'='2' AND confirmed<=cutoff AND cutoff<=%s ORDER BY cutoff,observed DESC ON CONFLICT DO NOTHING""",
+        FROM ward.frames WHERE snapshot->>'guard_revision'='3' AND confirmed<=cutoff AND cutoff<=%s ORDER BY cutoff,observed DESC ON CONFLICT DO NOTHING""",
         (now,),
     )
     q.execute("DELETE FROM ward.frames WHERE cutoff<=%s", (now,))
@@ -439,7 +472,9 @@ def cycle(cfg):
         for (t, _), (_, _, fp, _, reason) in prior.items():
             if fp.startswith("clinical:") and reason not in retry:
                 known[t].append(fp[9:])
-        records, mapping, scope, documents = capture(cfg, now, previous, known)
+        records, mapping, scope, documents, children = capture(
+            cfg, now, previous, known
+        )
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
         sources = clinical_pins(q, documents, prior, records, pins)
@@ -490,7 +525,11 @@ def cycle(cfg):
                     except (TypeError, ValueError, OverflowError):
                         reason = "invalid_source_value"
                     if not reason and t != REG:
-                        reason = v.publish(q, t, candidate, old)
+                        reason = v.publish(q, t, candidate, old, document_pk=True)
+                        if not reason and t == adm.TABLE:
+                            candidate["projection"].update(
+                                candidate.pop("admission_details")
+                            )
                     if not reason:
                         event = candidate
                 if reason and prev == "binding_drift":
@@ -509,6 +548,16 @@ def cycle(cfg):
                 changes.append(
                     (batch, t, list(k), fp, Json(event) if event else None, reason)
                 )
+            if (
+                t == adm.TABLE
+                and event
+                and not reason
+                and "sections" not in event["projection"]
+            ):
+                # 旧版仅能发布已有有效原文，不反推旧章节。
+                event["projection"].update(
+                    sections={}, content_origin="original", review_verified=False
+                )
             items.append((list(n), reason, event, t))
         if updates:
             execute_values(
@@ -522,6 +571,9 @@ def cycle(cfg):
                 "INSERT INTO ward.history(batch,t,k,fp,event,problem) VALUES %s",
                 changes,
             )
+        dx_held, dx_changes = adm.reconcile(
+            q, batch, items, children, now, scope, instant
+        )
         cases = midnight.group(items)
         roster = []
         for native, (events, errors, details) in cases.items():
@@ -559,7 +611,7 @@ def cycle(cfg):
                 v.CACHE,
             )
             snap.update(
-                guard_revision=2,
+                guard_revision=3,
                 source_id="clinical_inpatient_v1",
                 batch_id=batch,
                 official_eligible=False,
@@ -574,6 +626,8 @@ def cycle(cfg):
                 (batch, observed, cutoff, Json(snap), digest(snap)),
             )
         stats = dict(
+            diagnosis_held=dx_held,
+            diagnosis_changed=dx_changes,
             cases=len(cases),
             changed=len(changes),
             held=sum(bool(i[1]) for i in items),

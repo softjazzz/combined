@@ -52,15 +52,20 @@ async def run():
         q.execute("select snapshot,sha256 from ward.clinical_roster_v1 order by cutoff")
         snaps = q.fetchall()
     r2 = "--r2" in sys.argv[2:]
+    r3 = "--r3" in sys.argv[2:]
+    if r3:
+        assert len(snaps) == 2
     if r2:
         assert len(snaps) == 5
     for index, (snap, sha) in enumerate(snaps):
-        org = "FRACTION" if r2 and index >= 3 else "I"
+        org = "R3" if r3 else "FRACTION" if r2 and index >= 3 else "I"
         assert s.digest(snap) == sha
         frozen = []
         items = []
         for row in snap["rows"]:
-            if row["native"][0] != org or row["patient_id"] not in {"1", "2", "3", "4"}:
+            if row["native"][0] != org or (
+                not r3 and row["patient_id"] not in {"1", "2", "3", "4"}
+            ):
                 continue
             ref = CaseRef(*row["native"])
             obj = load_trial_case(snap, ref)
@@ -69,7 +74,38 @@ async def run():
                 row["admission_basis"]["type"] == obj.admission_basis_type
                 and obj.time_eligible == row["time_eligible"]
             )
-            if org == "FRACTION":
+            if r3:
+                assert len(snap["rows"]) == 619 and obj.admission_basis_type == "A"
+                admissions = obj.documents["admission_record"]
+                assert all(
+                    d["sections"] and d["review_verified"] is False for d in admissions
+                )
+                if row["patient_id"] == "1":
+                    assert len(admissions) == 2
+                    by_doc = {d["document_id"]: d for d in admissions}
+                    assert len(by_doc["A1b"]["diagnoses"]) == 1 - index
+                    assert by_doc["A1"]["diagnoses"][0]["diagnosis_name"] == (
+                        "未来" if index else "乙"
+                    )
+                    for kind in ("senior_course_record", "consultation_record"):
+                        revs = obj.material_revisions[kind]
+                        assert (
+                            sum(
+                                m.get("content_only", False) and not m["at"]
+                                for m in revs
+                            )
+                            == 1
+                        )
+                        source = obj.read(
+                            source_key=kind, **ref.as_dict(), source_schema=None
+                        )
+                        assert len(source.rows) == (
+                            2 if kind == "senior_course_record" else 1
+                        )
+                        assert not source.material_scope["can_judge_clinical_absence"]
+                if row["patient_id"] not in {"1", "2", "615", "619"}:
+                    continue
+            elif org == "FRACTION":
                 assert row["status"] == "HIGH"
                 assert len(row["materials"]) == 2
                 assert all(m.get("seen_exact") for m in row["materials"])
@@ -123,8 +159,8 @@ async def run():
         ]
         print("runs tracks cases issues", counts, "model", client.calls)
         assert (
-            counts[0] == len(snaps) == (5 if r2 else 3)
-            and counts[2] == (20 if r2 else 12)
+            counts[0] == len(snaps) == (2 if r3 else 5 if r2 else 3)
+            and counts[2] == (8 if r3 else 20 if r2 else 12)
             and client.calls == 0
         )
         assert not c.scalar(

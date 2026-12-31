@@ -24,7 +24,7 @@ def status_problem(data, kind):
             or (
                 field == "document_status"
                 and kind == "admit"
-                and value.strip() not in {"", "有效"}
+                and value.strip() not in {"", "有效", "Save"}
             )
         ):
             return (
@@ -127,7 +127,9 @@ def export(cases, links, observed, cutoff, decide, cache):
                 )
                 if e["kind"] in {"admit", "discharge"}:
                     usable.append(e)
-                if e["kind"] == "admit":
+                if e["kind"] == "admit" or (
+                    not e["at"] and e["kind"] in {"round", "consult"}
+                ):
                     content.append(
                         dict(
                             native=list(native),
