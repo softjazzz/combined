@@ -2730,11 +2730,75 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     if verified_aliases:
         collect_kwargs["verified_aliases"] = verified_aliases
     from ..services.data_pipeline_settings import PipelineError
+    from ..services.running_qc_inpatient_adapter import (
+        InpatientRosterAdapterError,
+        get_active_inpatient_roster_adapter,
+        is_inpatient_roster_adapter_enabled,
+    )
+    from ..services.running_qc_worker_adapter import (
+        INPATIENT_SOURCE_MODE,
+        collect_inpatient_roster_admission_records,
+    )
 
     admission_reader = getattr(workspace, "collect_records_for_admission", None)
     running_blocked_cases: list[dict[str, Any]] = []
+    inpatient_admission_meta: Optional[dict[str, Any]] = None
+    active_inpatient_adapter = (
+        get_active_inpatient_roster_adapter(request)
+        if normalized_scope == "running"
+        else None
+    )
+    use_inpatient_roster = bool(
+        normalized_scope == "running"
+        and (
+            active_inpatient_adapter is not None
+            or (
+                scheduled_origin is not None
+                and str(scheduled_origin.get("inpatient_source_mode") or "") == INPATIENT_SOURCE_MODE
+            )
+            or is_inpatient_roster_adapter_enabled()
+        )
+    )
     try:
-        if is_direct_native_selection and callable(admission_reader):
+        if use_inpatient_roster:
+            if active_inpatient_adapter is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="独立在院数据源只读适配器不可用，运行质控已拒绝回退出院库",
+                )
+            effective_running_as_of = scheduled_running_as_of or (
+                datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+            )
+            try:
+                records, roster_blocked, inpatient_admission_meta = await run_in_threadpool(
+                    collect_inpatient_roster_admission_records,
+                    active_inpatient_adapter,
+                    source_id=str(
+                        (scheduled_origin or {}).get("source_id")
+                        or active_inpatient_adapter.source_id
+                    ),
+                    institute_id=collect_kwargs.get("institute_id"),
+                    department=payload.department,
+                    running_as_of=effective_running_as_of,
+                    expected_batch_id=(scheduled_origin or {}).get("inpatient_roster_batch_id"),
+                    expected_sha256=(scheduled_origin or {}).get("inpatient_roster_sha256"),
+                    record_refs=requested_record_refs or None,
+                )
+            except InpatientRosterAdapterError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.user_message) from exc
+            if roster_blocked:
+                if scheduled_origin is not None:
+                    running_blocked_cases.extend(roster_blocked)
+                else:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "code": "case_scene_admission_failed",
+                            "message": "所选病例在院底册状态未满足运行质控可执行条件，请核对逐项原因。",
+                            "cases": roster_blocked,
+                        },
+                    )
+        elif is_direct_native_selection and callable(admission_reader):
             records, scene_rejections = admission_reader(**collect_kwargs)
             if scene_rejections:
                 if scheduled_origin is not None and normalized_scope == "running":
@@ -2882,6 +2946,7 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                 frozen_refs.append(frozen_item)
             scheduled_origin = {
                 **scheduled_origin,
+                **(inpatient_admission_meta or {}),
                 "shard_group_id": running_shard_plan.shard_group_id,
                 "shard_index": 0,
                 "shard_total": max(1, len(running_shard_plan.shards)),
@@ -2943,6 +3008,16 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     )
     idempotency_payload = {
         **({"daily_schedule": scheduled_origin} if scheduled_origin is not None else {}),
+        **(
+            {
+                "inpatient_source_mode": inpatient_admission_meta["inpatient_source_mode"],
+                "inpatient_roster_batch_id": inpatient_admission_meta.get("inpatient_roster_batch_id"),
+                "inpatient_roster_sha256": inpatient_admission_meta.get("inpatient_roster_sha256"),
+                "source_id": inpatient_admission_meta.get("source_id"),
+            }
+            if inpatient_admission_meta is not None
+            else {}
+        ),
         **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
         **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
         **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
@@ -3048,6 +3123,17 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
             scope=normalized_scope,
             filters={
                 **({"daily_schedule": scheduled_origin} if scheduled_origin is not None else {}),
+                **(
+                    {
+                        "inpatient_source_mode": inpatient_admission_meta["inpatient_source_mode"],
+                        "inpatient_roster_batch_id": inpatient_admission_meta.get("inpatient_roster_batch_id"),
+                        "inpatient_roster_sha256": inpatient_admission_meta.get("inpatient_roster_sha256"),
+                        "inpatient_roster_observed_at": inpatient_admission_meta.get("inpatient_roster_observed_at"),
+                        "source_id": inpatient_admission_meta.get("source_id"),
+                    }
+                    if inpatient_admission_meta is not None
+                    else {}
+                ),
                 "department": payload.department,
                 "doctor": payload.doctor,
                 **(
@@ -3168,6 +3254,17 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                     parent_job_id=job["id"],
                     filters={
                         "daily_schedule": shard_origin,
+                        **(
+                            {
+                                "inpatient_source_mode": inpatient_admission_meta["inpatient_source_mode"],
+                                "inpatient_roster_batch_id": inpatient_admission_meta.get("inpatient_roster_batch_id"),
+                                "inpatient_roster_sha256": inpatient_admission_meta.get("inpatient_roster_sha256"),
+                                "inpatient_roster_observed_at": inpatient_admission_meta.get("inpatient_roster_observed_at"),
+                                "source_id": inpatient_admission_meta.get("source_id"),
+                            }
+                            if inpatient_admission_meta is not None
+                            else {}
+                        ),
                         "department": payload.department,
                         "doctor": payload.doctor,
                         "date_field": _normalize_date_field(payload.date_field),

@@ -109,7 +109,7 @@
         </div>
         <div class="running-qc-metric-card__value-row">
           <strong class="running-qc-metric-card__value">
-            {{ overview ? metric.value : '—' }}
+            {{ overview && !hideMetricsForUnavailableSource ? metric.value : '—' }}
           </strong>
           <span class="running-qc-metric-card__unit">{{ metric.unit }}</span>
         </div>
@@ -118,13 +118,23 @@
 
     <div
       v-if="
-        failedScheduledRetryAttempt ||
+        sourceUnavailableBanner ||
+          failedScheduledRetryAttempt ||
           recheckSummary ||
           showTrialNotice ||
           visibleWarnings.length > 0
       "
       class="running-qc-overview__banners"
     >
+      <div
+        v-if="sourceUnavailableBanner"
+        class="running-qc-banner running-qc-banner--danger"
+        role="alert"
+        data-testid="running-qc-source-unavailable-banner"
+      >
+        <span class="running-qc-banner__badge">独立在院数据源不可用</span>
+        <span class="running-qc-banner__body">{{ sourceUnavailableBanner }}</span>
+      </div>
       <div
         v-if="failedScheduledRetryAttempt"
         class="running-qc-banner running-qc-banner--danger"
@@ -576,8 +586,26 @@ const visibleMetrics = computed<OverviewMetricCard[]>(() => {
   return list
 })
 
+const sourceUnavailableBanner = computed(() => {
+  if (props.overview?.source_unavailable !== true) return ''
+  return (
+    String(props.overview?.source_error_message || '').trim() ||
+    '独立在院数据源暂不可用，当前未回退出院库，运行质控指标暂不可用。'
+  )
+})
+
+const hideMetricsForUnavailableSource = computed(
+  () =>
+    props.overview?.source_unavailable === true &&
+    props.overview?.has_official_daily_batch !== true &&
+    Number(props.overview?.counts?.enrolled_cases ?? 0) === 0,
+)
+
 const taskStatusPresentation = computed(() => {
   const status = String(props.overview?.task_status || '').trim().toLowerCase()
+  if (status === 'source_unavailable' || (props.overview?.source_unavailable === true && !props.overview?.has_official_daily_batch)) {
+    return { label: '数据源不可用', statusClass: 'mq-status--danger' }
+  }
   if (status === 'completed' || status === 'ready' || status === 'succeeded') {
     return { label: '本轮已完成', statusClass: 'mq-status--success' }
   }

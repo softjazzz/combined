@@ -665,6 +665,7 @@ def _typed_basic_decisions(
             discharge_issue = ("snapshot_mismatch", True)
             discharge_rows = ()
 
+    running_scene = False
     horizon_datetime_for_filter: datetime | None = None
     horizon_date_for_filter: date | None = None
     horizon_filter_issue = "authoritative_time_missing"
@@ -677,6 +678,7 @@ def _typed_basic_decisions(
         frozen_rows = tuple(materials.rows(EVALUATION_HORIZON_SOURCE_KEY))
         if len(frozen_rows) == 1:
             frozen_row = frozen_rows[0]
+            running_scene = frozen_row.get("record_scene") == "running"
             if frozen_row.get("basis") == "discharge_date":
                 # 出院是临床观察终点，不是文书可见性截止：出院后补写但在任务冻结前
                 # 完成的记录仍须按原24/8/48/72小时合同判定。
@@ -1170,7 +1172,8 @@ def _typed_basic_decisions(
                     or not str(row.get("record_content") or "").strip()
                     or has_substantive_course_body_068(row)
                 )
-                if material_review_active():
+                # 运行 Worker 不一定处于终末材料审核上下文。首程仍以首次有效提交为先。
+                if running_scene or material_review_active():
                     resolution = resolve_document_completion_time_scheme_b(
                         row, prefer_submit_time=True
                     )

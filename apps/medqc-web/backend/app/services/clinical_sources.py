@@ -586,6 +586,11 @@ def source_for_saved_job(request: Request, job_id: str) -> dict:
 
 def new_task_source(filters: dict) -> dict:
     """样本准入、冻结与执行共用同一来源，登记副本与普通病历不能混用。"""
+    from .running_qc_worker_adapter import is_inpatient_roster_job_filters
+
+    if is_inpatient_roster_job_filters(filters):
+        # 独立在院数据源运行质控任务通过 medqc_inpatient_cdm 只读适配器取材，绝不绑定或回退出院 CDM。
+        return legacy_snapshot()
     if fixed_cdm():
         local_material = _local_material_filters(filters)
         source = legacy_snapshot() if local_material else (
@@ -651,8 +656,11 @@ def bound_job(function=None, *, pass_job=False):
                     queued_only=True, expected_queued_filters_json=raw)
             return None
         with clinical.selected(source):
-            if fixed_cdm() and source["id"] == "legacy_pg":
-                if not _local_material_filters((job or {}).get("filters") or {}):
+            from .running_qc_worker_adapter import is_inpatient_roster_job_filters
+
+            job_filters = (job or {}).get("filters") or {}
+            if fixed_cdm() and source["id"] == "legacy_pg" and not is_inpatient_roster_job_filters(job_filters):
+                if not _local_material_filters(job_filters):
                     # 历史普通旧源任务保持原状；不自动执行、不改绑或改写其状态。
                     return None
             if pass_job:

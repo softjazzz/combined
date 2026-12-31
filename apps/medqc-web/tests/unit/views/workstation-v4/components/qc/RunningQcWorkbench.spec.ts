@@ -2021,4 +2021,52 @@ describe('Running QC V7.1 Workbench', () => {
       'SIM016 失败病例已保存的冻结病历原文',
     )
   })
+
+  it('独立在院数据源不可用或无午夜封存快照时展示红色告警横幅并以占位符替代虚假零值', () => {
+    const unavailableOverview: RunningQcOverview = {
+      ...sampleOverview(),
+      qc_date: '2026-12-31',
+      latest_qc_time: null,
+      evaluation_cutoff: '2026-12-31T00:00:00+08:00',
+      data_cutoff_time: null,
+      task_status: 'source_unavailable',
+      trigger_mode: 'scheduled',
+      source_unavailable: true,
+      inpatient_source_status: 'no_frozen_snapshot',
+      source_error_code: 'inpatient_roster_no_frozen_snapshot',
+      source_error_message: '指定午夜截面（2026-12-31T00:00:00+08:00）尚无已封存在院底册快照，不能按零患者处理',
+      data_warnings: [],
+      counts: {
+        enrolled_cases: 0,
+        confirmed_issue_cases: 0,
+        new_issues: 0,
+        persisting_issues: 0,
+        rectified_issues: 0,
+        unverifiable_issues: 0,
+        uncompleted_or_abnormal: 0,
+      },
+      schedule: null,
+    }
+
+    const wrapper = mount(RunningQcOverviewStrip, {
+      props: {
+        overview: unavailableOverview,
+        loading: false,
+        canViewSchedule: true,
+        canManageSchedule: false,
+      },
+    })
+    mountedWrappers.push(wrapper)
+
+    expect(wrapper.get('[data-testid="running-qc-task-status"]').text()).toContain('数据源不可用')
+    const banner = wrapper.get('[data-testid="running-qc-source-unavailable-banner"]')
+    expect(banner.text()).toContain('独立在院数据源不可用')
+    expect(banner.text()).toContain('尚无已封存在院底册快照')
+
+    const metricValues = wrapper
+      .findAll('.running-qc-metric-card__value')
+      .map((node) => node.text().trim())
+    expect(metricValues.length).toBeGreaterThan(0)
+    expect(metricValues.every((text) => text === '—')).toBe(true)
+  })
 })
