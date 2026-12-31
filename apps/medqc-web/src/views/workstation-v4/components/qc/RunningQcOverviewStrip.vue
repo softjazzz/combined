@@ -116,26 +116,61 @@
 
     <div
       v-if="
-        (overview?.latest_recheck_summary && overview.latest_recheck_summary.updated_cases > 0) ||
+        failedScheduledRetryAttempt ||
+          recheckSummary ||
           overview?.trial_only_notice ||
           visibleWarnings.length > 0
       "
       class="running-qc-overview__banners"
     >
       <div
-        v-if="overview?.latest_recheck_summary && overview.latest_recheck_summary.updated_cases > 0"
+        v-if="failedScheduledRetryAttempt"
+        class="running-qc-banner running-qc-banner--danger"
+        role="alert"
+        data-testid="running-qc-failed-retry-banner"
+      >
+        <span class="running-qc-banner__badge">最新定时重试失败 · 仍展示当日有效正式批次</span>
+        <span class="running-qc-banner__body">
+          当日有效正式批次（状态：{{ taskStatusPresentation.label }}）保持不变，后续定时重试失败未覆盖原有效结果
+          <template v-if="failedScheduledRetryAttempt.attempted_at">
+            · 重试时间 {{ formatRunningQcTimestamp(failedScheduledRetryAttempt.attempted_at) }}
+          </template>
+          <template v-if="!confirmedResultsOnly && failedScheduledRetryAttempt.error_summary">
+            （{{ failedScheduledRetryAttempt.error_summary }}）
+          </template>
+        </span>
+      </div>
+      <div
+        v-if="recheckSummary && recheckSummary.completedCases > 0"
         class="running-qc-banner running-qc-banner--info"
         role="status"
         data-testid="running-qc-recheck-summary-note"
       >
         <span class="running-qc-banner__badge">同日手动复查最新动态</span>
         <span class="running-qc-banner__body">
-          当日冻结统计保持不变；已完成手动补充复查 {{ overview.latest_recheck_summary.updated_cases }} 份
-          <template v-if="overview.latest_recheck_summary.resolved_to_zero_cases > 0">
-            （其中 {{ overview.latest_recheck_summary.resolved_to_zero_cases }} 份复查后已闭环）
+          当日冻结统计保持不变；已完成手动补充复查 {{ recheckSummary.completedCases }} 份
+          <template v-if="recheckSummary.resolvedToZeroCases > 0">
+            （其中 {{ recheckSummary.resolvedToZeroCases }} 份复查后已闭环）
           </template>
-          <template v-if="overview.latest_recheck_summary.latest_recheck_at">
-            · 最近复查 {{ formatRunningQcTimestamp(overview.latest_recheck_summary.latest_recheck_at) }}
+          <template v-if="recheckSummary.failedCases > 0">
+            ；另有 {{ recheckSummary.failedCases }} 份手动复查失败（未计入已完成复查）
+          </template>
+          <template v-if="recheckSummary.latestValidAt">
+            · 最近复查 {{ formatRunningQcTimestamp(recheckSummary.latestValidAt) }}
+          </template>
+        </span>
+      </div>
+      <div
+        v-else-if="recheckSummary"
+        class="running-qc-banner running-qc-banner--danger"
+        role="alert"
+        data-testid="running-qc-recheck-summary-note"
+      >
+        <span class="running-qc-banner__badge">同日手动复查失败</span>
+        <span class="running-qc-banner__body">
+          当日冻结统计保持不变；最近手动复查失败{{ recheckSummary.failedCases > 0 ? ` ${recheckSummary.failedCases} 份` : '' }}（未计入已完成复查）
+          <template v-if="recheckSummary.latestAttemptAt">
+            · 尝试时间 {{ formatRunningQcTimestamp(recheckSummary.latestAttemptAt) }}
           </template>
         </span>
       </div>
@@ -572,6 +607,51 @@ const triggerModeLabel = computed(() => {
 const visibleWarnings = computed(() =>
   (props.overview?.data_warnings || []).map((item) => String(item || '').trim()).filter(Boolean),
 )
+
+const failedScheduledRetryAttempt = computed(() => {
+  const attempt = props.overview?.latest_scheduled_attempt
+  const attemptStatus = String(attempt?.task_status || '').trim().toLowerCase()
+  const isFailedRetry =
+    props.overview?.has_failed_scheduled_retry === true ||
+    (Boolean(attempt) &&
+      (attemptStatus === 'failed' || attemptStatus === 'error') &&
+      attempt?.is_official_batch === false)
+  if (!isFailedRetry) return null
+  return (
+    attempt ?? {
+      qc_date: props.overview?.qc_date ?? null,
+      task_status: 'failed',
+      is_official_batch: false,
+      overrode_official_batch: false,
+      attempted_at: null,
+      error_summary: null,
+    }
+  )
+})
+
+const recheckSummary = computed(() => {
+  const raw = props.overview?.latest_recheck_summary
+  if (!raw) return null
+  const completedCases = Math.max(0, Number(raw.completed_cases ?? raw.updated_cases ?? 0))
+  const failedCases = Math.max(0, Number(raw.failed_cases ?? 0))
+  const resolvedToZeroCases = Math.max(0, Number(raw.resolved_to_zero_cases ?? 0))
+  const rectifiedCases = Math.max(0, Number(raw.rectified_cases ?? 0))
+  const latestAttemptStatus = String(raw.latest_attempt_status || '').trim().toLowerCase()
+  const latestValidAt = raw.latest_valid_recheck_at ?? raw.latest_recheck_at ?? null
+  const latestAttemptAt = raw.latest_attempt_at ?? null
+  if (completedCases <= 0 && failedCases <= 0 && latestAttemptStatus !== 'failed') {
+    return null
+  }
+  return {
+    completedCases,
+    failedCases,
+    resolvedToZeroCases,
+    rectifiedCases,
+    latestAttemptStatus,
+    latestValidAt,
+    latestAttemptAt,
+  }
+})
 
 /* ---------- 凌晨定时配置弹窗 ---------- */
 const scheduleModalOpen = ref(false)

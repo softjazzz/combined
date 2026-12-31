@@ -628,7 +628,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         }
         or (
             path.startswith("/api/v1/qc/running/records/")
-            and path.endswith(("/tracking", "/snapshot-result"))
+            and path.endswith(("/tracking", "/snapshot-result", "/snapshot-documents"))
         )
     )
     is_running_qc_manual_write = (

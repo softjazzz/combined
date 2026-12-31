@@ -444,16 +444,25 @@
                         异常 {{ row.abnormal_count }}
                       </span>
                       <span
-                        v-if="row.latest_recheck_status?.has_update"
+                        v-if="validRecheckOf(row)"
                         class="running-qc-pill running-qc-pill--info"
                         :title="
-                          row.latest_recheck_status.rechecked_at
-                            ? `手动复查于 ${formatRunningQcTimestamp(row.latest_recheck_status.rechecked_at)}，仅作最新状态参考，不改动当日冻结统计`
-                            : '手动复查最新状态，不改动当日冻结统计'
+                          validRecheckOf(row)!.rechecked_at
+                            ? `有效手动复查于 ${formatRunningQcTimestamp(validRecheckOf(row)!.rechecked_at)}，仅作最新状态参考，不改动当日冻结统计`
+                            : '有效手动复查最新状态，不改动当日冻结统计'
                         "
                         data-testid="running-qc-latest-recheck-badge"
                       >
-                        {{ row.latest_recheck_status.status_label }}
+                        {{ validRecheckOf(row)!.status_label }}
+                      </span>
+                      <span
+                        v-if="failedRecheckAttemptOf(row)"
+                        class="running-qc-pill"
+                        :class="failedRecheckAttemptOf(row)!.pillClass"
+                        :title="failedRecheckAttemptOf(row)!.tooltip"
+                        data-testid="running-qc-recheck-attempt-failed-badge"
+                      >
+                        {{ failedRecheckAttemptOf(row)!.label }}
                       </span>
                     </div>
                   </div>
@@ -1153,8 +1162,70 @@ function buildActionContext(row: RunningRecordItem): RunningRecordActionContext 
     qcDate: effectiveQcDate,
     latestQcDate,
     isHistoricalView,
-    jobId: row.latest_job_id || null,
+    // 历史日回看由服务端按权威 qc_date 定位冻结批次，绝不盲传可能错配的 latest_job_id
+    jobId: isHistoricalView ? null : row.latest_job_id || null,
   }
+}
+
+function validRecheckOf(row: RunningRecordItem) {
+  const valid = row.latest_valid_recheck
+  if (valid && valid.has_update !== false) {
+    const st = String(valid.status || 'completed').trim().toLowerCase()
+    if (st === 'completed') return valid
+  }
+  const compat = row.latest_recheck_status
+  if (compat?.has_update === true) {
+    const st = String(compat.status || 'completed').trim().toLowerCase()
+    if (st !== 'failed' && st !== 'error') return compat
+  }
+  return null
+}
+
+function failedRecheckAttemptOf(
+  row: RunningRecordItem,
+): { label: string; pillClass: string; tooltip: string } | null {
+  const attempt = row.latest_recheck_attempt
+  if (attempt) {
+    const st = String(attempt.status || '').trim().toLowerCase()
+    if (st === 'failed' || st === 'error' || st === 'partial_failed') {
+      const rawLabel = String(attempt.status_label || '').trim()
+      const label =
+        st === 'partial_failed'
+          ? rawLabel && rawLabel.includes('失败')
+            ? rawLabel
+            : '最近手动复查部分失败'
+          : rawLabel && rawLabel.includes('失败')
+            ? rawLabel
+            : '最近手动复查失败'
+      const timeText = attempt.attempted_at
+        ? `尝试于 ${formatRunningQcTimestamp(attempt.attempted_at)}`
+        : '最近一次手动复查未完成'
+      const reasonText =
+        !props.confirmedResultsOnly && attempt.error_reason ? `：${attempt.error_reason}` : ''
+      return {
+        label,
+        pillClass: st === 'partial_failed' ? 'running-qc-pill--warning' : 'running-qc-pill--danger',
+        tooltip: `${timeText}${reasonText}（未计入已完成复查，不覆盖前次有效结果）`,
+      }
+    }
+  }
+  const compat = row.latest_recheck_status
+  if (compat && !compat.has_update) {
+    const st = String(compat.status || '').trim().toLowerCase()
+    if (st === 'failed' || st === 'error' || st === 'partial_failed') {
+      const rawLabel = String(compat.status_label || '').trim()
+      const label = rawLabel && rawLabel.includes('失败') ? rawLabel : '最近手动复查失败'
+      const timeText = compat.attempted_at
+        ? `尝试于 ${formatRunningQcTimestamp(compat.attempted_at)}`
+        : '最近一次手动复查未完成'
+      return {
+        label,
+        pillClass: st === 'partial_failed' ? 'running-qc-pill--warning' : 'running-qc-pill--danger',
+        tooltip: `${timeText}（未计入已完成复查，不覆盖前次有效结果）`,
+      }
+    }
+  }
+  return null
 }
 
 function executionStatusOf(row: RunningRecordItem) {
@@ -1417,13 +1488,28 @@ async function confirmManualRecheck() {
       recheckBanner.text = res.message || '发起手动复查失败，请稍后重试。'
       return
     }
-    const accepted = res.data.accepted_count ?? res.data.completed_count ?? eligible.length
+    const accepted = res.data.accepted_count ?? eligible.length
+    const completed = res.data.completed_count ?? accepted
     const serverRejected = res.data.rejected_count ?? res.data.rejected?.length ?? 0
     const totalRejected = blocked.length + serverRejected
-    recheckBanner.tone = totalRejected > 0 ? 'warning' : 'info'
-    recheckBanner.text =
-      res.data.message ||
-      `已提交 ${accepted} 份在院病历手动复查${totalRejected > 0 ? `（已自动拦截 ${totalRejected} 份非可运行病历）` : ''}，结果已同步刷新。`
+    const status = String(res.data.status || '').trim().toLowerCase()
+    if (status === 'failed' || (accepted > 0 && completed === 0)) {
+      recheckBanner.tone = 'error'
+      recheckBanner.text =
+        res.data.message ||
+        `手动复查执行失败（0/${accepted} 份完成，未计入已完成复查），当日冻结结果与前次有效复查保持不变。`
+    } else if (status === 'partial_failed' || completed < accepted) {
+      const failedCount = Math.max(0, accepted - completed)
+      recheckBanner.tone = 'warning'
+      recheckBanner.text =
+        res.data.message ||
+        `手动复查部分完成：已完成 ${completed} 份，失败 ${failedCount} 份（失败病例未计入已完成复查）${totalRejected > 0 ? `，已自动拦截 ${totalRejected} 份` : ''}。`
+    } else {
+      recheckBanner.tone = totalRejected > 0 ? 'warning' : 'info'
+      recheckBanner.text =
+        res.data.message ||
+        `已提交 ${accepted} 份在院病历手动复查${totalRejected > 0 ? `（已自动拦截 ${totalRejected} 份非可运行病历）` : ''}，结果已同步刷新。`
+    }
     clearSelection()
     emit('recheck-completed')
     void loadRecords(currentPage.value, pageSize.value)

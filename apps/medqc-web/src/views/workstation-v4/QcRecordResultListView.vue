@@ -1251,7 +1251,8 @@ function handleOpenRunningResult(item: RunningRecordItem, context?: RunningRecor
       mode: 'result',
       record: item,
       qcDate: targetQcDate,
-      jobId: context?.jobId || item.latest_job_id || null,
+      // 历史快照仅传权威日期，由服务端按 qc_date 定位冻结批次，绝不盲传 latest_job_id
+      jobId: null,
     }
     return
   }
@@ -1276,7 +1277,8 @@ function handleOpenRunningMedicalRecord(item: RunningRecordItem, context?: Runni
       mode: 'record',
       record: item,
       qcDate: targetQcDate,
-      jobId: context?.jobId || item.latest_job_id || null,
+      // 历史快照仅传权威日期，由服务端按 qc_date 定位冻结批次，绝不盲传 latest_job_id
+      jobId: null,
     }
     return
   }
@@ -1309,6 +1311,7 @@ function handleOpenHistoricalBatchSnapshot(snapshot: RunningRecordSnapshotResult
       jobId: snapshot.job_id || undefined,
       recordRef: snapshot.record_ref || undefined,
       hasDocumentSnapshot: snapshot.has_document_snapshot,
+      visibilityNotice: snapshot.visibility_notice || undefined,
       resultPayload: snapshot.result_payload as unknown as SingleRecordQcResultPayload,
     },
     label: labelParts.join(' · '),

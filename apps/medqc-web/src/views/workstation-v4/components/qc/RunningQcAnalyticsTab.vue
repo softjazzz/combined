@@ -958,6 +958,7 @@ import {
 } from '@/services/running-qc-analytics-service'
 import {
   formatRunningQcTimestamp,
+  type RunningRecordActionContext,
   type RunningRecordItem,
 } from '@/services/running-qc-service'
 import { downloadBlob } from '../../customer-sample-validation/batchExport'
@@ -974,8 +975,8 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'open-result', item: RunningRecordItem): void
-  (e: 'open-record', item: RunningRecordItem): void
+  (e: 'open-result', item: RunningRecordItem, context?: RunningRecordActionContext): void
+  (e: 'open-record', item: RunningRecordItem, context?: RunningRecordActionContext): void
 }>()
 
 const PRESET_OPTIONS: Array<{ value: RunningAnalyticsPreset; label: string }> = [
@@ -1371,6 +1372,7 @@ function toRunningRecordItem(issue: RunningAnalyticsDrilldownIssue): RunningReco
     patient_id: issue.patient_id,
     visit_id: issue.visit_id,
     source_id: props.sourceId || 'independent_cdm',
+    qc_date: issue.qc_date,
     bed_no: issue.bed_no,
     bed_reliable: Boolean(issue.bed_no),
     patient_name: issue.patient_name,
@@ -1391,12 +1393,26 @@ function toRunningRecordItem(issue: RunningAnalyticsDrilldownIssue): RunningReco
   }
 }
 
+function buildIssueActionContext(issue: RunningAnalyticsDrilldownIssue): RunningRecordActionContext {
+  const effectiveQcDate = issue.qc_date || dashboard.value?.scope.anchor_date || null
+  const latestQcDate = dashboard.value?.available_dates?.[0] || dashboard.value?.scope.anchor_date || null
+  const isHistoricalView = Boolean(
+    effectiveQcDate && latestQcDate && effectiveQcDate.slice(0, 10) < latestQcDate.slice(0, 10),
+  )
+  return {
+    qcDate: effectiveQcDate,
+    latestQcDate,
+    isHistoricalView,
+    jobId: null,
+  }
+}
+
 function handleOpenIssueResult(issue: RunningAnalyticsDrilldownIssue) {
-  emit('open-result', toRunningRecordItem(issue))
+  emit('open-result', toRunningRecordItem(issue), buildIssueActionContext(issue))
 }
 
 function handleOpenIssueRecord(issue: RunningAnalyticsDrilldownIssue) {
-  emit('open-record', toRunningRecordItem(issue))
+  emit('open-record', toRunningRecordItem(issue), buildIssueActionContext(issue))
 }
 
 async function handleExportExcel() {

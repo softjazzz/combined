@@ -142,6 +142,15 @@
         </button>
       </div>
       <section
+        v-if="historicalSnapshotMeta?.visibilityNotice"
+        v-show="!showLoading"
+        role="status"
+        class="customer-record-result-warning"
+        data-testid="historical-snapshot-visibility-notice"
+      >
+        {{ historicalSnapshotMeta.visibilityNotice }}
+      </section>
+      <section
         v-if="latestResult?.result_scope === 'targeted' && !latestCounts?.incomplete"
         v-show="!showLoading"
         role="status"
@@ -253,6 +262,7 @@ export interface HistoricalSnapshotFocusData {
   jobId?: string
   recordRef?: string
   hasDocumentSnapshot?: boolean
+  visibilityNotice?: string
   resultPayload: SingleRecordQcResultPayload
 }
 

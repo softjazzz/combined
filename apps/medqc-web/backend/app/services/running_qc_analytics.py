@@ -244,24 +244,28 @@ def resolve_date_range(
 def select_official_daily_batches(
     runs: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """按 (institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构覆盖。
+    """按 (source_id, institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构/跨来源覆盖。
 
     规则：
-    - 按 (institute_id, qc_date) 分组，保证同日多机构各自独立保留唯一正式统计批次；
+    - 按 (source_id, institute_id, qc_date) 分组，保证同日多机构、多来源各自独立保留唯一正式统计批次（T14）；
     - 仅凌晨定时/官方批次（trigger_mode == 'scheduled' 或 batch_role in {'official', 'retry'}）可入选正式统计批次，
-      优先选择最新的 completed / partial_failed 定时批次，若当日定时全部 failed 则保留最新失败定时批次；
-    - 当日仅有手动补充复查、无凌晨定时批次时，不纳入 official 正式统计字典，并在任务记录中明确标注“当日凌晨未执行”；
+      严格区分正式队列（is_trial=False）与试评队列（is_trial=True），优先选择最新的正式 completed / partial_failed
+      定时批次，严禁后续 failed 定时重试或试评批次覆盖已有有效正式批次（T09/T23）；
+    - 当日仅有手动补充复查、无凌晨定时批次时，不纳入 official 正式统计字典，并在任务记录中明确标注“当日凌晨未执行”（T15）；
     - 其余同日重试/手动补充复查标记为非正式统计批次，仅在任务记录页签展示，绝不重复叠加统计。
     """
-    by_scope_date: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    by_scope_date: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for run in runs:
         d = _safe_str(run.get("qc_date"))[:10]
         if not d:
             continue
+        src = _safe_str(run.get("source_id"))
         inst = _safe_str(run.get("institute_id"))
-        by_scope_date[(inst, d)].append(dict(run))
+        by_scope_date[(src, inst, d)].append(dict(run))
 
-    distinct_institutes = {inst for inst, _ in by_scope_date.keys()}
+    distinct_sources = {src for src, _, _ in by_scope_date.keys() if src}
+    distinct_institutes = {inst for _, inst, _ in by_scope_date.keys()}
+    multi_source = len(distinct_sources) > 1
     multi_inst = len(distinct_institutes) > 1
 
     official_by_scope: dict[str, dict[str, Any]] = {}
@@ -274,8 +278,10 @@ def select_official_daily_batches(
             _safe_str(r.get("id")),
         )
 
-    for inst, qc_date in sorted(by_scope_date.keys(), key=lambda item: (item[1], item[0]), reverse=True):
-        day_runs = sorted(by_scope_date[(inst, qc_date)], key=_sort_key, reverse=True)
+    for src, inst, qc_date in sorted(
+        by_scope_date.keys(), key=lambda item: (item[2], item[1], item[0]), reverse=True
+    ):
+        day_runs = sorted(by_scope_date[(src, inst, qc_date)], key=_sort_key, reverse=True)
         scheduled = [
             r
             for r in day_runs
@@ -285,15 +291,34 @@ def select_official_daily_batches(
 
         official: Optional[dict[str, Any]] = None
         if scheduled:
-            usable = [
+            formal_sched = [r for r in scheduled if not bool(r.get("is_trial"))]
+            trial_sched = [r for r in scheduled if bool(r.get("is_trial"))]
+            formal_usable = [
                 r
-                for r in scheduled
+                for r in formal_sched
                 if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
             ]
-            official = usable[0] if usable else scheduled[0]
+            trial_usable = [
+                r
+                for r in trial_sched
+                if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
+            ]
+            if formal_usable:
+                official = formal_usable[0]
+            elif formal_sched:
+                official = formal_sched[0]
+            elif trial_usable:
+                official = trial_usable[0]
+            else:
+                official = scheduled[0]
 
         if official is not None:
-            key = f"{inst}:{qc_date}" if multi_inst else qc_date
+            if multi_source:
+                key = f"{src}:{inst}:{qc_date}"
+            elif multi_inst:
+                key = f"{inst}:{qc_date}"
+            else:
+                key = qc_date
             official_by_scope[key] = official
 
         official_id = _safe_str(official.get("id")) if official else ""
@@ -595,12 +620,47 @@ class RunningQCAnalyticsService:
         source_id: str,
         institute_id: Optional[str],
         scope_filter: Callable[[Mapping[str, Any]], bool],
+        qc_date: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> dict[str, Any]:
-        all_runs = self._tracking.list_daily_runs(
+        recent_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
             limit=200,
         )
+        runs_by_id: dict[str, dict[str, Any]] = {
+            _safe_str(r.get("id")): r for r in recent_runs if _safe_str(r.get("id"))
+        }
+        # 显式历史日期或日期区间查询不受最近 200 条限制（T24）
+        if qc_date:
+            exact_date = _safe_str(qc_date)[:10]
+            try:
+                prev_day = (date.fromisoformat(exact_date) - timedelta(days=1)).isoformat()
+            except ValueError:
+                prev_day = exact_date
+            for r in self._tracking.list_daily_runs(
+                source_id=source_id,
+                institute_id=institute_id,
+                start_date=prev_day,
+                end_date=exact_date,
+                limit=500,
+            ):
+                rid = _safe_str(r.get("id"))
+                if rid and rid not in runs_by_id:
+                    runs_by_id[rid] = r
+        elif start_date or end_date:
+            for r in self._tracking.list_daily_runs(
+                source_id=source_id,
+                institute_id=institute_id,
+                start_date=start_date,
+                end_date=end_date,
+                limit=500,
+            ):
+                rid = _safe_str(r.get("id"))
+                if rid and rid not in runs_by_id:
+                    runs_by_id[rid] = r
+        all_runs = list(runs_by_id.values())
         official_by_scope, annotated_tasks = select_official_daily_batches(all_runs)
         official_runs = list(official_by_scope.values())
         official_run_ids = [_safe_str(r.get("id")) for r in official_runs if _safe_str(r.get("id"))]
@@ -1406,6 +1466,9 @@ class RunningQCAnalyticsService:
             source_id=source_id,
             institute_id=institute_id,
             scope_filter=scope_filter,
+            qc_date=qc_date,
+            start_date=start_date,
+            end_date=end_date,
         )
         start_d, end_d, resolved_preset = resolve_date_range(
             preset=preset,
@@ -1714,6 +1777,9 @@ class RunningQCAnalyticsService:
             source_id=source_id,
             institute_id=institute_id,
             scope_filter=scope_filter,
+            qc_date=qc_date,
+            start_date=start_date,
+            end_date=end_date,
         )
         start_d, end_d, resolved_preset = resolve_date_range(
             preset=preset,
@@ -1927,6 +1993,8 @@ class RunningQCAnalyticsService:
         all_runs = self._tracking.list_daily_runs(
             source_id=source_id,
             institute_id=institute_id,
+            start_date=start_date,
+            end_date=end_date,
             limit=max(limit, 120),
         )
         official_by_date, annotated = select_official_daily_batches(all_runs)

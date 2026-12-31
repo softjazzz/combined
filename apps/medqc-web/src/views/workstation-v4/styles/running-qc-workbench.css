@@ -817,6 +817,72 @@
   line-height: 1.6;
 }
 
+/* ---------- 历史病历原文快照只读卡片 ---------- */
+.running-qc-snapshot-doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+}
+
+.running-qc-snapshot-doc-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-4);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-workbench-radius-card);
+  background: var(--mq-bg-surface);
+  min-width: 0;
+}
+
+.running-qc-snapshot-doc-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  padding-bottom: var(--mq-space-2);
+  border-bottom: 1px solid var(--mq-border);
+}
+
+.running-qc-snapshot-doc-card__title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  min-width: 0;
+}
+
+.running-qc-snapshot-doc-card__title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.running-qc-snapshot-doc-card__time {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.running-qc-snapshot-doc-card__content {
+  margin: 0;
+  padding: var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-primary);
+  font-family: inherit;
+  font-size: var(--mq-font-13);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  max-height: 420px;
+}
+
 /* ---------- 响应式断点（1440 / 1366 / 1280 / 150%缩放≈1024-1208有效宽度） ---------- */
 @media (max-width: 1440px) {
   .running-qc-overview {

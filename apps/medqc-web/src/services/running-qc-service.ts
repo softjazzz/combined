@@ -68,23 +68,84 @@ export interface RunningQcScheduleConfig {
   readonly_reason?: string | null
 }
 
+export interface RunningOfficialBatch {
+  run_id?: string | null
+  job_id?: string | null
+  batch_job_id?: string | null
+  qc_date: string
+  task_status?: string | null
+  trigger_mode?: string | null
+  evaluation_cutoff?: string | null
+  finished_at?: string | null
+  institute_id?: string | null
+}
+
+export interface RunningScheduledAttempt {
+  run_id?: string | null
+  job_id?: string | null
+  batch_job_id?: string | null
+  qc_date?: string | null
+  task_status?: string | null
+  attempted_at?: string | null
+  is_official_batch?: boolean
+  overrode_official_batch?: boolean
+  error_summary?: string | null
+  institute_id?: string | null
+}
+
 export interface RunningLatestRecheckSummary {
+  completed_cases?: number
   updated_cases: number
+  failed_cases?: number
   rectified_cases: number
   resolved_to_zero_cases: number
+  latest_attempt_status?: 'completed' | 'partial_failed' | 'failed' | string | null
+  latest_attempt_at?: string | null
+  latest_valid_recheck_at?: string | null
   latest_recheck_at?: string | null
 }
 
-export interface RunningLatestRecheckStatus {
+export interface RunningLatestRecheckAttempt {
+  status: 'completed' | 'partial_failed' | 'failed' | string
+  attempted_at?: string | null
+  job_id?: string | null
+  run_id?: string | null
+  completed_count?: number
+  error_reason?: string | null
+  evaluated_rule_ids?: string[]
+  status_label?: string | null
+}
+
+export interface RunningLatestValidRecheck {
   has_update: boolean
+  status?: string | null
   qc_date?: string | null
   rechecked_at?: string | null
   job_id?: string | null
+  run_id?: string | null
   current_issue_count: number
   new_issue_count: number
   persisting_issue_count: number
   rectified_issue_count: number
   unverifiable_issue_count: number
+  status_label: string
+}
+
+export interface RunningLatestRecheckStatus {
+  has_update: boolean
+  status?: string | null
+  qc_date?: string | null
+  attempted_at?: string | null
+  rechecked_at?: string | null
+  job_id?: string | null
+  completed_count?: number
+  error_reason?: string | null
+  latest_attempt_status?: string | null
+  current_issue_count?: number
+  new_issue_count?: number
+  persisting_issue_count?: number
+  rectified_issue_count?: number
+  unverifiable_issue_count?: number
   status_label: string
 }
 
@@ -98,6 +159,11 @@ export interface RunningQcOverview {
   data_warnings: string[]
   trial_only_notice: string
   counts: RunningQcOverviewCounts
+  has_official_daily_batch?: boolean
+  official_batch?: RunningOfficialBatch | null
+  official_batches?: RunningOfficialBatch[]
+  latest_scheduled_attempt?: RunningScheduledAttempt | null
+  has_failed_scheduled_retry?: boolean
   latest_recheck_summary?: RunningLatestRecheckSummary | null
   schedule: RunningQcScheduleConfig
 }
@@ -144,6 +210,8 @@ export interface RunningRecordItem {
   latest_job_id?: string | null
   latest_envelope_id?: string | null
   rule_ids_with_issues: string[]
+  latest_recheck_attempt?: RunningLatestRecheckAttempt | null
+  latest_valid_recheck?: RunningLatestValidRecheck | null
   latest_recheck_status?: RunningLatestRecheckStatus | null
 }
 
@@ -162,6 +230,9 @@ export interface RunningQcRecordsPage {
   qc_date: string | null
   latest_qc_date?: string | null
   is_historical_view?: boolean
+  has_official_daily_batch?: boolean
+  has_failed_scheduled_retry?: boolean
+  latest_scheduled_attempt?: RunningScheduledAttempt | null
   evaluation_cutoff: string | null
   data_cutoff_time: string | null
   available_dates: string[]
@@ -193,11 +264,15 @@ export interface RunningRecordSnapshotResultResponse {
   latest_qc_date?: string | null
   is_historical_view: boolean
   snapshot_available: boolean
-  snapshot_mode: 'batch_job_saved' | 'frozen_daily_snapshot' | 'unavailable' | string
+  snapshot_mode: 'batch_job_saved' | 'frozen_daily_snapshot' | 'unavailable' | 'read_error' | string
   snapshot_notice?: string | null
+  visibility_notice?: string | null
   has_document_snapshot: boolean
   document_snapshot_notice?: string | null
+  document_snapshot_captured_at?: string | null
   job_id?: string | null
+  root_job_id?: string | null
+  material_job_id?: string | null
   record_ref?: string | null
   evaluation_cutoff?: string | null
   completed_at?: string | null
@@ -212,6 +287,37 @@ export interface RunningRecordSnapshotResultResponse {
   }
   items: RunningRecordSnapshotRuleItem[]
   result_payload?: Record<string, unknown> | null
+}
+
+export interface RunningRecordSnapshotDocumentItem {
+  document_id?: string | null
+  title?: string | null
+  document_type?: string | null
+  source_table?: string | null
+  record_time?: string | null
+  content?: string | null
+}
+
+export interface RunningRecordSnapshotDocumentsResponse {
+  case_ref: {
+    institute_id: string
+    patient_id: string
+    visit_id: string
+  }
+  qc_date: string
+  latest_qc_date?: string | null
+  is_historical_view: boolean
+  job_id?: string | null
+  root_job_id?: string | null
+  material_job_id?: string | null
+  evaluation_cutoff?: string | null
+  captured_at?: string | null
+  fingerprint?: string | null
+  snapshot_available: boolean
+  source_view?: 'historical_snapshot' | string
+  read_only: boolean
+  document_snapshot_notice?: string | null
+  documents: RunningRecordSnapshotDocumentItem[]
 }
 
 export interface RunningQcOverviewQuery {
@@ -318,6 +424,7 @@ export interface RunningManualJobRequest {
   record_refs: RunningManualJobCaseRef[]
   rule_ids?: string[]
   evaluation_cutoff?: string
+  request_id?: string
 }
 
 export interface RunningManualJobRejectedItem {
@@ -330,6 +437,10 @@ export interface RunningManualJobRejectedItem {
 
 export interface RunningManualJobResult {
   job_id?: string
+  root_job_id?: string
+  request_id?: string
+  run_key?: string
+  idempotent_replay?: boolean
   status?: string
   trigger_mode?: string
   is_trial?: boolean
@@ -759,6 +870,40 @@ export function fetchRunningRecordSnapshotResult(
       signal: options.signal,
     },
     '读取当日历史质控快照失败',
+  )
+}
+
+export function fetchRunningRecordSnapshotDocuments(
+  params: {
+    visit_id: string
+    institute_id: string
+    patient_id: string
+    qc_date: string
+    source_id?: string
+    job_id?: string
+  },
+  options: { signal?: AbortSignal } = {},
+): Promise<RunningQcServiceResult<RunningRecordSnapshotDocumentsResponse>> {
+  const visitId = String(params.visit_id || '').trim()
+  const qcDate = String(params.qc_date || '').trim()
+  if (!visitId || !qcDate) {
+    return Promise.resolve({ success: false, message: '缺少住院号或质控日期，无法读取当日病历原文快照' })
+  }
+  return requestRunningApi<RunningRecordSnapshotDocumentsResponse>(
+    {
+      method: 'GET',
+      url: `/api/v1/qc/running/records/${encodeURIComponent(visitId)}/snapshot-documents`,
+      params: cleanParams({
+        institute_id: params.institute_id,
+        patient_id: params.patient_id,
+        source_id: params.source_id,
+        qc_date: qcDate,
+        job_id: params.job_id,
+      }),
+      timeout: STANDARD_REQUEST_TIMEOUT_MS,
+      signal: options.signal,
+    },
+    '读取当日历史病历原文快照失败',
   )
 }
 
