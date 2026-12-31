@@ -42,10 +42,12 @@ def session(spec, role, write=False):
     ) as db:
         db.set_session(readonly=not write, isolation_level="REPEATABLE READ")
         with db, db.cursor() as q:
-            q.execute("""SELECT current_database(),oid::text,host(inet_server_addr()),inet_server_port(),current_user,
+            q.execute("""SELECT current_database(),oid::text,host(inet_server_addr()),inet_server_port(),current_user,session_user,
                 current_setting('transaction_read_only'),current_setting('server_version_num')::int
                 FROM pg_database WHERE datname=current_database()""")
-            name, oid, ip, port, user, ro, pg = q.fetchone()
+            name, oid, ip, port, user, login, ro, pg = q.fetchone()
+            if role == "clinical" and login != user:
+                raise ValueError("identity")
             if (name, oid, ip, port, user) != (
                 spec["database"],
                 str(spec["oid"]),

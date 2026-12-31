@@ -1,6 +1,8 @@
 # 独立在院同步安装与运行
 
-仅试评。使用固定提交的完整仓库和独立 Python 3.10+ 虚拟环境，安装 apps/medqc-data-integration 项目依赖及 psycopg2。入口仅为 ward_service.py。inpatient.py 的命令行、acceptance.py 和 joint_acceptance.py 仅供合成隔离验证，严禁对接现场。
+仅试评。使用固定提交的完整仓库和独立 Python 3.10+ 虚拟环境，安装 apps/medqc-data-integration 项目依赖及 psycopg2。仓库内部工具为 ward_service.py。现场隔离联验须使用 isolated.py 和离线包 README，禁止直接调用内部工具绕过账号及授权预检。inpatient.py 的命令行、acceptance.py 和 joint_acceptance.py 仅供合成隔离验证，严禁对接现场。
+
+隔离联验的 clinical.user 必须明确填写已核准的 Clinical 只读登录名，与受保护的 libpq 服务 [ward_clinical] 中 user 完全一致。原 ward295_clinical_ro 可继续使用。禁止使用占位值、角色切换、目标或出院同步账号。保持原限表策略，超权、角色成员、缺少必要列权限均停用并交管理员核实。目标仍用 ward295_owner。隔离模板默认关闭 Cache、执行及调度。
 
 1. 准备专用 PG16 空库 medqc_inpatient_cdm，独立属主。Clinical 和 Cache Raw 分别使用限表只读账号。为三个连接配置独立 libpq service、受保护的 passfile，远端连接要求证书验证。配置文件和跨源映射仅限执行用户读取。示例 IP、OID、端口和用户必须依据各库实际连接独立核准。禁止复用出院同步的写账号。
 2. 复制 config.example.json 到受保护路径，核实 Clinical public 各表原生三键、时间语义、is_deleted 位及状态枚举。默认不采登记。仅经核实登记具备 admission_time 和有效状态后才可增加 inpat_registration 并设置 registration_time_verified 为 true。verified_pairs 为已核验的一一对应数组，每项 host 与 native 均按机构、患者、住院顺序给出三个字符串。无映射不读 Cache 报告。Cache 入口为只读 cache_raw.source_record，不直连东华。检查合成样本与实际源列、单位、版本和延迟差异。
