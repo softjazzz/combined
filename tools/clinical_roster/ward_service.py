@@ -231,6 +231,7 @@ def columns(q, t):
     return {x for (x,) in q.fetchall()}
 
 
+SURGERY = "surgery_record"
 ROUND = "senior_course_record"
 FIRST = "first_course_record"
 CHAPTERS = {
@@ -303,6 +304,8 @@ def rows(q, t, scope, known):
     if t == adm.TABLE:
         allowed.update(adm.SECTIONS)
         required.add("document_status")
+    if t == SURGERY:
+        allowed.add("surgery_end_time")
     if t == ROUND:
         allowed.add("ward_round_type")
     if t == FIRST:
@@ -328,6 +331,11 @@ def rows(q, t, scope, known):
         legacy = f"({hash_input}) - 'ward_round_type'"
         body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
         hash_input = f"jsonb_build_array('round-v1',{hash_input})"
+    if t == SURGERY:
+        # 仅在原列逐值不变时，允许旧版同钟补充结束时间。
+        legacy = "to_jsonb(x) - 'surgery_end_time'"
+        body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
+        hash_input = "jsonb_build_array('surgery-end-v1',to_jsonb(x))"
     query = f"""WITH x AS (
         SELECT {",".join(names)} FROM public.{t}
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
@@ -627,6 +635,18 @@ def convert(t, k, n, data, old, now):
         submit_time=instant(submit),
     )
     row[clock] = instant(at)
+    if t == SURGERY:
+        end = instant(data.get("surgery_end_time"))
+        if (
+            end
+            and row[clock]
+            and datetime.fromisoformat(end) < datetime.fromisoformat(row[clock])
+        ):
+            return None, "surgery_time_order"
+        if not end and old and old["projection"].get("surgery_end_time"):
+            return None, "metadata_loss"
+        # 沿用 make_event 的未来时间、版本及元数据校验。
+        attrs["surgery_end_time"] = end
     event, reason = v.make_event(t, list(k), list(n), row, old, now)
     if event and t == ROUND:
         # 只扩展在院投影，不补事件时间。
@@ -750,7 +770,15 @@ def cycle(cfg):
                             old
                             and not prev
                             and (
-                                (t == FIRST and "record_datetime" not in old["target"])
+                                (
+                                    t == SURGERY
+                                    and "surgery_end_time" not in old["projection"]
+                                    and old["target"].get("surgery_end_time") is None
+                                )
+                                or (
+                                    t == FIRST
+                                    and "record_datetime" not in old["target"]
+                                )
                                 or (
                                     t == ROUND
                                     and "record_datetime" not in old["projection"]
@@ -758,9 +786,14 @@ def cycle(cfg):
                             )
                             and oldfp == "clinical:" + data["_prior_fp"]
                         )
+                        # 旧库首次补列遇未来时间，只重试同一份已核验的源版本。
+                        if t == SURGERY and old and prev == "future_metadata":
+                            enrich = old.get("pending_end_fp") == fp
                         candidate, reason = convert(
                             t, k, n, data, None if enrich else old, now
                         )
+                        if t == SURGERY and enrich and reason == "future_metadata":
+                            event = dict(old, pending_end_fp=fp)
                         if enrich and candidate:
                             candidate["version"] = old["version"]
                     except (TypeError, ValueError, OverflowError):

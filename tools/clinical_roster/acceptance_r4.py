@@ -33,7 +33,7 @@ def acceptance(folder):
     sys.path.insert(0, str(here))
     head = "2379a37fece2fe1a8725e91c50cdd8a41bdaef10"
     senior = len(sys.argv) > 4 and sys.argv[4] == "senior"
-    if senior or (len(sys.argv) > 4 and sys.argv[4] == "delta"):
+    if senior or (len(sys.argv) > 4 and sys.argv[4] in {"delta", "surgery"}):
         backend = repo / "apps/medqc-web/backend"
     elif docker:
         from acceptance_r5 import unpack_reader
@@ -241,6 +241,10 @@ def acceptance(folder):
             from acceptance_delta import check_delta
 
             return check_delta(cfg, db, D)
+        if len(sys.argv) > 4 and sys.argv[4] == "surgery":
+            from acceptance_surgery import check_surgery
+
+            return check_surgery(cfg, db, D, repo, user, key, port)
         if senior:
             from acceptance_senior import check_senior
 
