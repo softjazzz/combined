@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 import json
 import logging
+import re
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -28,20 +29,108 @@ def digest(value):
     return v.sha256_hex(v.canonical_json(value))
 
 
+def elapsed(start):
+    return round((time.perf_counter() - start) * 1000)
+
+
+def failure(exc):
+    code = getattr(exc, "pgcode", None)
+    # 仅用原始诊断做分类，绝不记录 SQL、参数或服务器返回的错误正文。
+    if code == "57014":
+        primary = (exc.diag.message_primary or "").lower()
+        if "statement timeout" in primary or "语句超时" in primary:
+            return "statement_timeout"
+        if "user request" in primary or "用户请求" in primary:
+            return "request_cancel"
+        return "query_cancelled"
+    if code == "55P03":
+        return "lock_unavailable"
+    return code or type(exc).__name__
+
+
+class TimedCursor(psycopg2.extensions.cursor):
+    def execute(self, query, vars=None):
+        start = time.perf_counter()
+        try:
+            return super().execute(query, vars)
+        except Exception as exc:
+            # execute_values 可能已经内联了正文，只检查语句前缀的固定表名。
+            prefix = query[:256]
+            if isinstance(prefix, bytes):
+                prefix = prefix.decode("ascii", errors="ignore")
+            match = re.search(
+                r"(?i)\b(?:from|into|update|join)\s+(?:public|cdm|ward|cache_raw)\.(\w+)",
+                str(prefix),
+            )
+            name = match[1] if match else self.table
+            if name not in TABLES | {
+                adm.DX,
+                adm.TCM,
+                "source_record",
+                "current_item",
+                "origins",
+                "frames",
+                "cycles",
+                "roster",
+                "history",
+                "frozen",
+                "diagnosis_item",
+                "frame_evidence",
+                "blocked_batch",
+            }:
+                name = self.table
+            logging.error(
+                "phase=sql endpoint=%s table=%s ms=%d reason=%s",
+                self.endpoint,
+                name,
+                elapsed(start),
+                failure(exc),
+            )
+            raise
+
+
+@contextmanager
+def phase(name, endpoint, table="-"):
+    start = time.perf_counter()
+    try:
+        yield
+    except Exception as exc:
+        logging.error(
+            "phase=%s endpoint=%s table=%s ms=%d reason=%s",
+            name,
+            endpoint,
+            table,
+            elapsed(start),
+            failure(exc),
+        )
+        raise
+    logging.warning(
+        "phase=%s endpoint=%s table=%s ms=%d result=ok",
+        name,
+        endpoint,
+        table,
+        elapsed(start),
+    )
+
+
 @contextmanager
 def session(spec, role, write=False):
     if write and role != "target":
         raise ValueError("readonly_source")
-    with closing(
-        psycopg2.connect(
-            service=spec["service"],
-            connect_timeout=5,
-            application_name="inpatient_" + role,
-            options="-c timezone=Asia/Shanghai -c search_path=pg_catalog -c statement_timeout=120000 -c lock_timeout=3000",
-        )
-    ) as db:
+    with (
+        phase("session", role),
+        closing(
+            psycopg2.connect(
+                service=spec["service"],
+                connect_timeout=5,
+                application_name="inpatient_" + role,
+                options="-c timezone=Asia/Shanghai -c search_path=pg_catalog -c statement_timeout=120000 -c lock_timeout=3000",
+            )
+        ) as db,
+    ):
         db.set_session(readonly=not write, isolation_level="REPEATABLE READ")
-        with db, db.cursor() as q:
+        with db, db.cursor(cursor_factory=TimedCursor) as q:
+            q.endpoint, q.table = role, "-"
             q.execute("""SELECT current_database(),oid::text,host(inet_server_addr()),inet_server_port(),current_user,session_user,
                 current_setting('transaction_read_only'),current_setting('server_version_num')::int
                 FROM pg_database WHERE datname=current_database()""")
@@ -244,7 +333,8 @@ def rows(q, t, scope, known):
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
         delta AS MATERIALIZED (SELECT {",".join(keys)},{body} AS body,
         encode(sha256(convert_to(({hash_input})::text,'UTF8')),'hex') AS fp FROM x)
-        SELECT {",".join(keys)},fp,CASE WHEN fp=ANY(%s::text[]) THEN NULL ELSE body END FROM delta"""
+        SELECT {",".join(keys)},fp,CASE WHEN seen.hash IS NULL THEN body END
+        FROM delta LEFT JOIN (SELECT DISTINCT unnest(%s::text[]) AS hash) seen ON seen.hash=delta.fp"""
     args = tuple(map(list, zip(*scope))) if scope else ([], [], [])
     q.execute(query, (*args, known))
     for *identity, rawfp, data in q:
@@ -368,6 +458,7 @@ def capture(cfg, now, previous, known):
         }
         # 身份发现只读三键，已明确离院者保留有限复查窗口。
         scope = set()
+        discovery = time.perf_counter()
         for t in sorted(anchors):
             if t.startswith("inpat_") and t != REG:
                 c.execute(
@@ -390,9 +481,17 @@ def capture(cfg, now, previous, known):
             ):
                 scope.discard(tuple(k))
         scope.update(previous)
+        logging.warning(
+            "phase=discover endpoint=clinical ms=%d scope=%d",
+            elapsed(discovery),
+            len(scope),
+        )
         for t in sorted(tables):
-            for key, val in rows(c, t, scope, known[t]):
-                result[key].append(val)
+            c.table = t
+            with phase("delta", "clinical", t):
+                for key, val in rows(c, t, scope, known[t]):
+                    result[key].append(val)
+            c.table = "-"
         children = adm.read(c, cfg.get("diagnosis_tables", []), scope, columns)
         hosts = [h for h, n in mapping.items() if n in scope]
         if hosts:
@@ -559,6 +658,7 @@ def seal(q, now):
     q.execute("DELETE FROM ward.frames WHERE cutoff<=%s", (now,))
 
 
+@phase("cycle", "target")
 def cycle(cfg):
     batch = str(uuid4())
     with session(cfg["target"], "target", True) as q:
@@ -582,6 +682,7 @@ def cycle(cfg):
         records, mapping, scope, documents, children, evidence, proofs, rejected = (
             capture(cfg, now, previous, known)
         )
+        publish_start = time.perf_counter()
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
         sources = clinical_pins(q, documents, prior, records, pins)
@@ -748,6 +849,12 @@ def cycle(cfg):
             DO UPDATE SET status=excluded.status,reasons=excluded.reasons,checked_at=excluded.checked_at""",
                 roster,
             )
+        logging.warning(
+            "phase=publish endpoint=target ms=%d changes=%d",
+            elapsed(publish_start),
+            len(changes),
+        )
+        freeze_start = time.perf_counter()
         observed = clock(q)
         if observed < now:
             raise ValueError("clock_regression")
@@ -795,6 +902,7 @@ def cycle(cfg):
                 "insert into ward.frames values(%s,%s,NULL,%s,%s,%s)",
                 (batch, observed, cutoff, Json(snap), digest(snap)),
             )
+        logging.warning("phase=freeze endpoint=target ms=%d", elapsed(freeze_start))
         stats = dict(
             rejected_pairs=len(links(cfg)) - len(mapping),
             diagnosis_held=dx_held,

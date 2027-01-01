@@ -33,7 +33,7 @@ def acceptance(folder):
     sys.path.insert(0, str(here))
     head = "2379a37fece2fe1a8725e91c50cdd8a41bdaef10"
     senior = len(sys.argv) > 4 and sys.argv[4] == "senior"
-    if senior:
+    if senior or (len(sys.argv) > 4 and sys.argv[4] == "delta"):
         backend = repo / "apps/medqc-web/backend"
     elif docker:
         from acceptance_r5 import unpack_reader
@@ -237,6 +237,10 @@ def acceptance(folder):
             q.execute(
                 "grant select on all tables in schema public to ward295_clinical_ro"
             )
+        if len(sys.argv) > 4 and sys.argv[4] == "delta":
+            from acceptance_delta import check_delta
+
+            return check_delta(cfg, db, D)
         if senior:
             from acceptance_senior import check_senior
 
