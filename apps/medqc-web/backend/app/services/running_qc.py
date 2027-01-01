@@ -71,6 +71,8 @@ CONTENT = {
     "LX0609-01-02-02": ("first_course_record", "first_course_record_diagnosis"),
     "LX0609-12-01-01": ("admission_record", "first_course_record"),
 }
+_SENIOR = "senior_course_record"
+_COURSE_FREQUENCY = frozenset({"LX0609-02-01-03", "LX0609-02-01-04", "LX0609-02-01-05"})
 _FIRST_COURSE_TIMER = "LX0609-01-02-01"
 TIMERS = {
     _FIRST_COURSE_TIMER: (8, "first_course_record"),
@@ -382,6 +384,52 @@ def _strip_content_only_non_event_times(row: Mapping[str, Any]) -> dict[str, Any
     }
 
 
+def _split_senior_clocks(
+    material: Mapping[str, Any],
+    row: dict[str, Any],
+    record_times: dict[str, str | None],
+    *,
+    content_only: bool,
+    admission: datetime | None,
+    cutoff: datetime,
+) -> None:
+    """按冻结文书键单独保管记录时钟，实际查房只认已核验的事件 at。"""
+    key = str(material["key"])
+    if key in record_times:
+        raise ValueError("ambiguous document version")
+    record_times[key] = None
+    at = material.get("at")
+    for field_name in ("round_time", "round_datetime"):
+        value = row.pop(field_name, None)
+        if value and (not at or _parse_local_datetime(value) != _parse_local_datetime(at)):
+            raise ValueError("invalid frozen material")
+    if not content_only:
+        row["round_time"] = at
+    recorded = row.get("record_datetime")
+    alias = row.pop("record_time", None)
+    # 旧快照、仅别名、无观察证明或被亚秒保护排除的文书不得提升为频次证据。
+    if not recorded or not material.get("seen") or material.get("source") != "clinical":
+        return
+    doc_id = row.get("document_id")
+    if not isinstance(doc_id, str) or not doc_id.strip() or key != f"{_SENIOR}/{doc_id}":
+        raise ValueError("document identity mismatch")
+    if content_only and at:
+        return
+    observed = _parse_instant_relaxed(material.get("seen_exact") or material["seen"])
+    modified = material.get("modified_at") or material.get("updated_at")
+    if modified and _parse_instant_relaxed(modified).microsecond:
+        return
+    try:
+        stamp = _instant_cutoff(recorded)
+        if alias is not None and _instant_cutoff(alias) != stamp:
+            return
+    except ValueError:
+        return
+    if admission is None or not admission <= stamp <= min(observed, cutoff):
+        return
+    record_times[key] = stamp.isoformat()
+
+
 def _has_first_course_submission(row: Mapping[str, Any]) -> bool:
     """仅证明首程完成时点，不能据此推算记录时间或其他临床事件。"""
     resolution = resolve_document_completion_time_scheme_b(row, prefer_submit_time=True)
@@ -668,6 +716,7 @@ class TrialCase:
     )
     excluded_materials: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     guard_revision: int | None = None
+    senior_record_times: Mapping[str, str | None] = field(default_factory=dict)
 
     def has_missing_event_time_exclusion(self, source_key: str) -> bool:
         """判断某来源是否存在因缺少事件时间（at=null）而转入 content_only / excluded 的文书。"""
@@ -769,6 +818,7 @@ class TrialCase:
         strip_future_stops: bool = False,
         exclude_untimed_content_only: bool = False,
         allow_first_submission: bool = False,
+        course_frequency: bool = False,
     ) -> list[dict[str, Any]]:
         cutoff_local = hospital_business_time(self.cutoff)
         raw_rows = self.documents.get(source_key, [])
@@ -776,7 +826,13 @@ class TrialCase:
         for row in raw_rows:
             if not isinstance(row, Mapping):
                 continue
-            if exclude_untimed_content_only and row.get("_event_time_missing") is True:
+            if course_frequency and source_key == _SENIOR and self.senior_record_times:
+                stamp = self.senior_record_times.get(str(row.get("_material_key") or ""))
+                if not stamp:
+                    continue
+                # 专用副本只向病程频次执行器提供记录时间，不改原文或事件时钟。
+                row = {**_strip_content_only_non_event_times(row), "record_datetime": stamp}
+            elif exclude_untimed_content_only and row.get("_event_time_missing") is True:
                 if not (
                     allow_first_submission
                     and source_key == "first_course_record"
@@ -789,6 +845,9 @@ class TrialCase:
                 strip_future_stops=strip_future_stops,
             )
             if item is not None:
+                if source_key == _SENIOR and self.senior_record_times and not course_frequency:
+                    # 保留快照记录时间供审计，但不让通用解析器把它解释为查房事件。
+                    item.pop("record_datetime", None)
                 filtered.append(item)
         return filtered
 
@@ -801,6 +860,7 @@ class TrialCase:
         visit_id: str,
         source_schema: str | None,
         allow_first_submission: bool = False,
+        course_frequency: bool = False,
     ) -> SnapshotSourceRows:
         """排除缺事件时钟材料，首程完成时限可单独核实提交证据，仍保留覆盖降级。"""
         return self.read(
@@ -811,6 +871,7 @@ class TrialCase:
             source_schema=source_schema,
             exclude_untimed_content_only=True,
             allow_first_submission=allow_first_submission,
+            course_frequency=course_frequency,
         )
 
     def read(
@@ -823,6 +884,7 @@ class TrialCase:
         source_schema: str | None,
         exclude_untimed_content_only: bool = False,
         allow_first_submission: bool = False,
+        course_frequency: bool = False,
     ) -> SnapshotSourceRows:
         if (
             institute_id,
@@ -1007,8 +1069,11 @@ class TrialCase:
                 strip_future_stops=strip_stops,
                 exclude_untimed_content_only=exclude_untimed_content_only,
                 allow_first_submission=allow_first_submission,
+                course_frequency=course_frequency,
             )
             source_complete = self.is_source_complete(source_key)
+            if course_frequency and source_key == _SENIOR and None in self.senior_record_times.values():
+                source_complete = False
             if exclude_untimed_content_only and self.has_missing_event_time_exclusion(source_key):
                 # 存在因缺少事件时间而排除时限评价的文书时，禁止凭空集推定临床缺失
                 source_complete = False
@@ -1223,6 +1288,7 @@ def load_running_case(
     material_revisions: dict[str, list[dict[str, Any]]] = {}
     content_only_sources: set[str] = set()
     content_only_documents: dict[str, list[dict[str, Any]]] = {}
+    senior_record_times: dict[str, str | None] = {}
     seen_admission_doc_ids: set[str] = set()
     seen_diagnosis_keys: set[tuple[str, str, str]] = set()
     raw_excluded = row.get("excluded")
@@ -1298,8 +1364,11 @@ def load_running_case(
                 seen_admission_doc_ids.add(doc_id)
         else:
             merged_row = {**data, **ref.as_dict()}
-            if kind == "senior_course_record" and not merged_row.get("round_time"):
-                merged_row["round_time"] = str(material["at"])
+            if kind == _SENIOR:
+                _split_senior_clocks(
+                    material, merged_row, senior_record_times,
+                    content_only=False, admission=admission, cutoff=cutoff,
+                )
             elif kind == "consultation_record" and not merged_row.get("consultation_time"):
                 merged_row["consultation_time"] = str(material["at"])
         merged_row["_material_key"] = str(material["key"])
@@ -1347,7 +1416,7 @@ def load_running_case(
     # 消费同步 V5/V6/R3 无时刻或亚秒内容试评材料 content_only_materials：
     # - admission_record 仅用于内容试评与结构化章节/诊断核验，严禁推算入院时钟；
     # - first_course_record 缺记录时间仅允许 8h 规则核验独立的首次有效提交；
-    # - senior_course_record / consultation_record 在 at 为空时清除全部非事件时间字段，仅进入内容试评，绝不进入时限评价。
+    # - 缺时查房不得进入实际查房时限规则，独立核验的记录时间仅供病程频次使用。
     raw_content_only = row.get("content_only_materials") or ()
     if isinstance(raw_content_only, Sequence) and not isinstance(raw_content_only, (str, bytes)):
         for cmat in raw_content_only:
@@ -1405,8 +1474,17 @@ def load_running_case(
                 merged_c_row = {**c_data, **ref.as_dict()}
             event_time_missing = c_at_raw is None or not str(c_at_raw).strip()
             c_source = str(cmat.get("source") or "clinical").strip().lower()
+            if c_kind == _SENIOR:
+                _split_senior_clocks(
+                    cmat, merged_c_row, senior_record_times,
+                    content_only=True, admission=admission, cutoff=cutoff,
+                )
+                # at 有亚秒或修订时间不精确的仅内容文书也不能进入事件时限规则。
+                event_time_missing = True
             if event_time_missing or c_kind == "first_course_record":
                 merged_c_row = _strip_content_only_non_event_times(merged_c_row)
+                if c_kind == _SENIOR and "record_datetime" in c_data:
+                    merged_c_row["record_datetime"] = c_data["record_datetime"]
                 if (
                     c_kind == "first_course_record"
                     and c_source == "clinical"
@@ -1609,6 +1687,7 @@ def load_running_case(
         content_only_documents={k: tuple(v) for k, v in content_only_documents.items()},
         excluded_materials=tuple(excluded_materials),
         guard_revision=guard_revision,
+        senior_record_times=senior_record_times if time_eligible else dict.fromkeys(senior_record_times),
     )
 
 
@@ -1664,7 +1743,9 @@ def compute_running_maturity_signature(
         # 72h 精确间隔依赖最新病程到 cutoff_local 的秒级差值，必须把超过 72h 边界纳入签名
         course_times: list[datetime] = []
         for c_src in ("first_course_record", "daily_course_record", "senior_course_record"):
-            for r in case._filtered_rows_for_source(c_src, exclude_untimed_content_only=True):
+            for r in case._filtered_rows_for_source(
+                c_src, exclude_untimed_content_only=True, course_frequency=True,
+            ):
                 dt = _parse_local_datetime(
                     r.get("record_time")
                     or r.get("record_datetime")
@@ -1995,6 +2076,11 @@ def build_rule_cache_key(
         rule_version=contract.rule_version,
     )
     maturity_signature = compute_running_maturity_signature(case, normalized_rule)
+    if normalized_rule in _COURSE_FREQUENCY and case.senior_record_times:
+        maturity_signature = build_maturity_signature({
+            "maturity": maturity_signature,
+            "senior_record_times": sorted(case.senior_record_times.items()),
+        })
 
     return RunningQcCacheKey(
         source_id=case.source_id,
@@ -2110,6 +2196,14 @@ async def evaluate_running_case(
         )
 
         execution_batches: list[tuple[tuple[str, ...], Any]] = []
+        if case.senior_record_times:
+            frequency_ids = tuple(rid for rid in uncached_tuple if rid in _COURSE_FREQUENCY)
+            if frequency_ids:
+                execution_batches.append((
+                    frequency_ids,
+                    partial(case.read_for_timeliness, course_frequency=True),
+                ))
+                uncached_tuple = tuple(rid for rid in uncached_tuple if rid not in _COURSE_FREQUENCY)
         if has_untimed_content_only:
             timeliness_ids = tuple(
                 rid
@@ -2128,7 +2222,7 @@ async def evaluate_running_case(
                 execution_batches.append((timeliness_ids, case.read_for_timeliness))
             if content_ids:
                 execution_batches.append((content_ids, case.read))
-        else:
+        elif uncached_tuple:
             execution_batches.append((uncached_tuple, case.read))
 
         rule_llm_calls: dict[str, int] = {}
