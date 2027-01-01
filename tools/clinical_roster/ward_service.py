@@ -142,6 +142,7 @@ def columns(q, t):
     return {x for (x,) in q.fetchall()}
 
 
+ROUND = "senior_course_record"
 FIRST = "first_course_record"
 CHAPTERS = {
     "case_characteristic": "病例特点",
@@ -213,6 +214,8 @@ def rows(q, t, scope, known):
     if t == adm.TABLE:
         allowed.update(adm.SECTIONS)
         required.add("document_status")
+    if t == ROUND:
+        allowed.add("ward_round_type")
     if t == FIRST:
         allowed.update(CHAPTERS)
     if t == REG and "document_status" not in cols:
@@ -231,6 +234,11 @@ def rows(q, t, scope, known):
         legacy = "to_jsonb(x)" + "".join(f" - '{k}'" for k in CHAPTERS)
         body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
         hash_input = "jsonb_build_array('first-v1',to_jsonb(x))"
+    if t == ROUND:
+        # 旧摘要已含 record_time，仅排除当时未读取的查房类型。
+        legacy = f"({hash_input}) - 'ward_round_type'"
+        body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
+        hash_input = f"jsonb_build_array('round-v1',{hash_input})"
     query = f"""WITH x AS (
         SELECT {",".join(names)} FROM public.{t}
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
@@ -521,6 +529,12 @@ def convert(t, k, n, data, old, now):
     )
     row[clock] = instant(at)
     event, reason = v.make_event(t, list(k), list(n), row, old, now)
+    if event and t == ROUND:
+        # 只扩展在院投影，不补事件时间。
+        extra = dict(
+            record_datetime=row["recorded_at"],
+            ward_round_type=data.get("ward_round_type"),
+        )
     if event and extra:
         event["document_details"] = extra
     return event, reason
@@ -632,10 +646,15 @@ def cycle(cfg):
                 if not reason:
                     try:
                         enrich = (
-                            t == FIRST
-                            and old
+                            old
                             and not prev
-                            and "record_datetime" not in old["target"]
+                            and (
+                                (t == FIRST and "record_datetime" not in old["target"])
+                                or (
+                                    t == ROUND
+                                    and "record_datetime" not in old["projection"]
+                                )
+                            )
                             and oldfp == "clinical:" + data["_prior_fp"]
                         )
                         candidate, reason = convert(
@@ -656,7 +675,7 @@ def cycle(cfg):
                                 old, target=dict(old["target"], record_datetime=None)
                             )
                         reason = v.publish(q, t, candidate, old, document_pk=True)
-                        if not reason and t in {adm.TABLE, FIRST}:
+                        if not reason and t in {adm.TABLE, FIRST, ROUND}:
                             candidate["projection"].update(
                                 candidate.pop("document_details")
                             )
