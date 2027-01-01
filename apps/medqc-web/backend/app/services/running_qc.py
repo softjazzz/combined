@@ -45,6 +45,7 @@ from .luxian_0609.source_evidence_reader import (
     SnapshotSourceRows,
     SourceEvidenceUnavailable,
     digest_source_evidence,
+    parse_strict_performed_time,
 )
 from .luxian_0609.source_registry import allowed_source_keys
 from .luxian_0609_rule_master import load_luxian_0609_rule_master
@@ -382,6 +383,35 @@ def _strip_content_only_non_event_times(row: Mapping[str, Any]) -> dict[str, Any
         for k, v in row.items()
         if k not in _CONTENT_ONLY_NON_EVENT_TIME_FIELDS
     }
+
+
+def _running_surgery_clock(value: Any) -> datetime | None:
+    """仅适配独立在院同步的 ISO 格式，已发布格式仍按原解析器校验。"""
+    if isinstance(value, str) and "T" in value:
+        try:
+            stamp = _instant(value)
+        except ValueError:
+            return None
+        # 避免 fromisoformat 静默截断超过六位的小数秒或接受缺少秒的时间。
+        if stamp.isoformat() != value:
+            return None
+        return stamp
+    parsed = parse_strict_performed_time(value)
+    return parsed.replace(tzinfo=HOSPITAL_TIMEZONE) if parsed is not None else None
+
+
+def _project_running_surgery_times(row: dict[str, Any]) -> None:
+    """仅修改执行器读取的副本，同台时间别名不一致时不择一采信。"""
+    for prefix in ("surgery_begin", "surgery_end"):
+        keys = (prefix + "_time", prefix + "_datetime")
+        stamps = {
+            _running_surgery_clock(row[key])
+            for key in keys
+            if row.get(key) not in (None, "")
+        }
+        if stamps:
+            row[keys[0]] = next(iter(stamps)) if len(stamps) == 1 else None
+            row.pop(keys[1], None)
 
 
 def _split_senior_clocks(
@@ -1071,6 +1101,9 @@ class TrialCase:
                 allow_first_submission=allow_first_submission,
                 course_frequency=course_frequency,
             )
+            if source_key == "surgery_record":
+                for surgery in rows:
+                    _project_running_surgery_times(surgery)
             source_complete = self.is_source_complete(source_key)
             if course_frequency and source_key == _SENIOR and None in self.senior_record_times.values():
                 source_complete = False
@@ -1086,6 +1119,7 @@ class TrialCase:
                     "status": "available" if rows else "empty",
                     "coverage": "complete" if source_complete else "unknown",
                     "can_judge_clinical_absence": source_complete,
+                    **({"record_scene": "running"} if source_key == "surgery_record" else {}),
                 },
             )
 
@@ -2076,6 +2110,11 @@ def build_rule_cache_key(
         rule_version=contract.rule_version,
     )
     maturity_signature = compute_running_maturity_signature(case, normalized_rule)
+    if "surgery_record" in dep_sources:
+        # 旧版可能按开始时间或无效 ISO 时间产出可缓存结论，禁止跨版本复用。
+        maturity_signature = build_maturity_signature({
+            "maturity": maturity_signature, "surgery_clock": "actual-end-v1",
+        })
     if normalized_rule in _COURSE_FREQUENCY and case.senior_record_times:
         maturity_signature = build_maturity_signature({
             "maturity": maturity_signature,

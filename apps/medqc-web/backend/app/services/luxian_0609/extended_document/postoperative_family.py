@@ -633,6 +633,7 @@ def _actual_surgery_end_time(
 def _postoperative_surgery_events(
     *,
     surgery_record_rows: Sequence[Mapping[str, Any]],
+    running: bool = False,
 ) -> tuple[_PostoperativeSurgeryEvent, ...]:
     """按原始手术记录逐文书建事件，首页不提供台次、术者或时间回退。"""
 
@@ -640,6 +641,10 @@ def _postoperative_surgery_events(
     for index, row in enumerate(_qualified_surgery_rows(surgery_record_rows), start=1):
         end_time = _actual_surgery_end_time(source_key="surgery_record", row=row)
         begin_time = _actual_surgery_begin_time(source_key="surgery_record", row=row)
+        # 运行病历可能仍在手术中，不能凭开始时间推算术后窗口。
+        if running and end_time is not None and (begin_time is None or end_time < begin_time):
+            end_time = None
+        estimated = not running and end_time is None and begin_time is not None
         events.append(
             _PostoperativeSurgeryEvent(
                 source_key="surgery_record",
@@ -652,11 +657,11 @@ def _postoperative_surgery_events(
                     or row.get("operation_name")
                     or row.get("procedure_name")
                 ),
-                surgery_end_time=end_time if end_time is not None else begin_time,
+                surgery_end_time=begin_time if estimated else end_time,
                 surgeon_names=_surgery_event_surgeon_names(row),
                 surgeon_tokens=_surgery_event_surgeon_tokens(row),
                 surgery_begin_time=begin_time,
-                surgery_time_estimated=end_time is None and begin_time is not None,
+                surgery_time_estimated=estimated,
                 surgery_time_date_only=False,
             )
         )
@@ -911,6 +916,8 @@ def _postoperative_window_gate(
         ],
         "deadline_dates": [deadline.isoformat() for deadline in deadlines],
     }
+    if running_horizon_time is not None:
+        facts["record_scene"] = "running"
     if horizon_time is not None:
         facts["evaluation_time"] = horizon_time.isoformat(sep=" ")
     else:
@@ -1061,6 +1068,12 @@ async def execute_postoperative_family(
     )
     running_horizon_time = _running_precise_horizon_datetime(horizon_rows, horizon_error)
 
+    # 单跑术后首程时可能无需读取评价终点。使用运行读取器绑定的来源范围，
+    # 不能为了辨别场景额外拉取时间表，也不能在无结束时间时改用开始时间。
+    surgery_scope = evidence_materials.scope("surgery_record") or {}
+    running = surgery_scope.get("record_scene") == "running" or any(
+        _clean(row.get("record_scene")).lower() == "running" for row in horizon_rows
+    )
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
     course_body_extractions: list[CourseBodyExtraction] = []
@@ -1101,7 +1114,7 @@ async def execute_postoperative_family(
             else:
                 if not surgery_events:
                     surgery_events = _postoperative_surgery_events(
-                        surgery_record_rows=surgery_record_rows,
+                        surgery_record_rows=surgery_record_rows, running=running,
                     )
                 if any(event.surgery_time_estimated for event in surgery_events):
                     postoperative_time_estimated_rules.add(rule_id)
@@ -1268,7 +1281,7 @@ async def execute_postoperative_family(
         if rule_id in {"LX0609-04-05-01", "LX0609-04-05-02"}:
             gate_outcome = _surgery_applicability_outcome(surgery_applicability)
             surgery_events = _postoperative_surgery_events(
-                surgery_record_rows=surgery_record_rows,
+                surgery_record_rows=surgery_record_rows, running=running,
             )
             if any(event.surgery_time_estimated for event in surgery_events):
                 postoperative_time_estimated_rules.add(rule_id)
@@ -2202,6 +2215,7 @@ async def execute_postoperative_family(
                                 rule_id,
                                 {
                                     "verification_kind": "postoperative_three_day_window_not_mature",
+                                    "record_scene": "running",
                                     "surgery_times": [
                                         event.surgery_end_time.isoformat(sep=" ")
                                         for event in surgery_events
