@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 import json
 import logging
+import re
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -28,20 +29,108 @@ def digest(value):
     return v.sha256_hex(v.canonical_json(value))
 
 
+def elapsed(start):
+    return round((time.perf_counter() - start) * 1000)
+
+
+def failure(exc):
+    code = getattr(exc, "pgcode", None)
+    # 仅用原始诊断做分类，绝不记录 SQL、参数或服务器返回的错误正文。
+    if code == "57014":
+        primary = (exc.diag.message_primary or "").lower()
+        if "statement timeout" in primary or "语句超时" in primary:
+            return "statement_timeout"
+        if "user request" in primary or "用户请求" in primary:
+            return "request_cancel"
+        return "query_cancelled"
+    if code == "55P03":
+        return "lock_unavailable"
+    return code or type(exc).__name__
+
+
+class TimedCursor(psycopg2.extensions.cursor):
+    def execute(self, query, vars=None):
+        start = time.perf_counter()
+        try:
+            return super().execute(query, vars)
+        except Exception as exc:
+            # execute_values 可能已经内联了正文，只检查语句前缀的固定表名。
+            prefix = query[:256]
+            if isinstance(prefix, bytes):
+                prefix = prefix.decode("ascii", errors="ignore")
+            match = re.search(
+                r"(?i)\b(?:from|into|update|join)\s+(?:public|cdm|ward|cache_raw)\.(\w+)",
+                str(prefix),
+            )
+            name = match[1] if match else self.table
+            if name not in TABLES | {
+                adm.DX,
+                adm.TCM,
+                "source_record",
+                "current_item",
+                "origins",
+                "frames",
+                "cycles",
+                "roster",
+                "history",
+                "frozen",
+                "diagnosis_item",
+                "frame_evidence",
+                "blocked_batch",
+            }:
+                name = self.table
+            logging.error(
+                "phase=sql endpoint=%s table=%s ms=%d reason=%s",
+                self.endpoint,
+                name,
+                elapsed(start),
+                failure(exc),
+            )
+            raise
+
+
+@contextmanager
+def phase(name, endpoint, table="-"):
+    start = time.perf_counter()
+    try:
+        yield
+    except Exception as exc:
+        logging.error(
+            "phase=%s endpoint=%s table=%s ms=%d reason=%s",
+            name,
+            endpoint,
+            table,
+            elapsed(start),
+            failure(exc),
+        )
+        raise
+    logging.warning(
+        "phase=%s endpoint=%s table=%s ms=%d result=ok",
+        name,
+        endpoint,
+        table,
+        elapsed(start),
+    )
+
+
 @contextmanager
 def session(spec, role, write=False):
     if write and role != "target":
         raise ValueError("readonly_source")
-    with closing(
-        psycopg2.connect(
-            service=spec["service"],
-            connect_timeout=5,
-            application_name="inpatient_" + role,
-            options="-c timezone=Asia/Shanghai -c search_path=pg_catalog -c statement_timeout=120000 -c lock_timeout=3000",
-        )
-    ) as db:
+    with (
+        phase("session", role),
+        closing(
+            psycopg2.connect(
+                service=spec["service"],
+                connect_timeout=5,
+                application_name="inpatient_" + role,
+                options="-c timezone=Asia/Shanghai -c search_path=pg_catalog -c statement_timeout=120000 -c lock_timeout=3000",
+            )
+        ) as db,
+    ):
         db.set_session(readonly=not write, isolation_level="REPEATABLE READ")
-        with db, db.cursor() as q:
+        with db, db.cursor(cursor_factory=TimedCursor) as q:
+            q.endpoint, q.table = role, "-"
             q.execute("""SELECT current_database(),oid::text,host(inet_server_addr()),inet_server_port(),current_user,session_user,
                 current_setting('transaction_read_only'),current_setting('server_version_num')::int
                 FROM pg_database WHERE datname=current_database()""")
@@ -142,6 +231,8 @@ def columns(q, t):
     return {x for (x,) in q.fetchall()}
 
 
+SURGERY = "surgery_record"
+ROUND = "senior_course_record"
 FIRST = "first_course_record"
 CHAPTERS = {
     "case_characteristic": "病例特点",
@@ -213,6 +304,10 @@ def rows(q, t, scope, known):
     if t == adm.TABLE:
         allowed.update(adm.SECTIONS)
         required.add("document_status")
+    if t == SURGERY:
+        allowed.add("surgery_end_time")
+    if t == ROUND:
+        allowed.add("ward_round_type")
     if t == FIRST:
         allowed.update(CHAPTERS)
     if t == REG and "document_status" not in cols:
@@ -231,12 +326,23 @@ def rows(q, t, scope, known):
         legacy = "to_jsonb(x)" + "".join(f" - '{k}'" for k in CHAPTERS)
         body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
         hash_input = "jsonb_build_array('first-v1',to_jsonb(x))"
+    if t == ROUND:
+        # 旧摘要已含 record_time，仅排除当时未读取的查房类型。
+        legacy = f"({hash_input}) - 'ward_round_type'"
+        body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
+        hash_input = f"jsonb_build_array('round-v1',{hash_input})"
+    if t == SURGERY:
+        # 仅在原列逐值不变时，允许旧版同钟补充结束时间。
+        legacy = "to_jsonb(x) - 'surgery_end_time'"
+        body += f" || jsonb_build_object('_prior_fp',encode(sha256(convert_to(({legacy})::text,'UTF8')),'hex'))"
+        hash_input = "jsonb_build_array('surgery-end-v1',to_jsonb(x))"
     query = f"""WITH x AS (
         SELECT {",".join(names)} FROM public.{t}
         JOIN unnest(%s::text[],%s::text[],%s::text[]) s(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id)),
         delta AS MATERIALIZED (SELECT {",".join(keys)},{body} AS body,
         encode(sha256(convert_to(({hash_input})::text,'UTF8')),'hex') AS fp FROM x)
-        SELECT {",".join(keys)},fp,CASE WHEN fp=ANY(%s::text[]) THEN NULL ELSE body END FROM delta"""
+        SELECT {",".join(keys)},fp,CASE WHEN seen.hash IS NULL THEN body END
+        FROM delta LEFT JOIN (SELECT DISTINCT unnest(%s::text[]) AS hash) seen ON seen.hash=delta.fp"""
     args = tuple(map(list, zip(*scope))) if scope else ([], [], [])
     q.execute(query, (*args, known))
     for *identity, rawfp, data in q:
@@ -360,6 +466,7 @@ def capture(cfg, now, previous, known):
         }
         # 身份发现只读三键，已明确离院者保留有限复查窗口。
         scope = set()
+        discovery = time.perf_counter()
         for t in sorted(anchors):
             if t.startswith("inpat_") and t != REG:
                 c.execute(
@@ -382,9 +489,17 @@ def capture(cfg, now, previous, known):
             ):
                 scope.discard(tuple(k))
         scope.update(previous)
+        logging.warning(
+            "phase=discover endpoint=clinical ms=%d scope=%d",
+            elapsed(discovery),
+            len(scope),
+        )
         for t in sorted(tables):
-            for key, val in rows(c, t, scope, known[t]):
-                result[key].append(val)
+            c.table = t
+            with phase("delta", "clinical", t):
+                for key, val in rows(c, t, scope, known[t]):
+                    result[key].append(val)
+            c.table = "-"
         children = adm.read(c, cfg.get("diagnosis_tables", []), scope, columns)
         hosts = [h for h, n in mapping.items() if n in scope]
         if hosts:
@@ -520,7 +635,25 @@ def convert(t, k, n, data, old, now):
         submit_time=instant(submit),
     )
     row[clock] = instant(at)
+    if t == SURGERY:
+        end = instant(data.get("surgery_end_time"))
+        if (
+            end
+            and row[clock]
+            and datetime.fromisoformat(end) < datetime.fromisoformat(row[clock])
+        ):
+            return None, "surgery_time_order"
+        if not end and old and old["projection"].get("surgery_end_time"):
+            return None, "metadata_loss"
+        # 沿用 make_event 的未来时间、版本及元数据校验。
+        attrs["surgery_end_time"] = end
     event, reason = v.make_event(t, list(k), list(n), row, old, now)
+    if event and t == ROUND:
+        # 只扩展在院投影，不补事件时间。
+        extra = dict(
+            record_datetime=row["recorded_at"],
+            ward_round_type=data.get("ward_round_type"),
+        )
     if event and extra:
         event["document_details"] = extra
     return event, reason
@@ -545,6 +678,7 @@ def seal(q, now):
     q.execute("DELETE FROM ward.frames WHERE cutoff<=%s", (now,))
 
 
+@phase("cycle", "target")
 def cycle(cfg):
     batch = str(uuid4())
     with session(cfg["target"], "target", True) as q:
@@ -568,6 +702,7 @@ def cycle(cfg):
         records, mapping, scope, documents, children, evidence, proofs, rejected = (
             capture(cfg, now, previous, known)
         )
+        publish_start = time.perf_counter()
         q.execute("select t,origin,k from ward.origins")
         pins = {(t, origin): tuple(k) for t, origin, k in q}
         sources = clinical_pins(q, documents, prior, records, pins)
@@ -632,15 +767,33 @@ def cycle(cfg):
                 if not reason:
                     try:
                         enrich = (
-                            t == FIRST
-                            and old
+                            old
                             and not prev
-                            and "record_datetime" not in old["target"]
+                            and (
+                                (
+                                    t == SURGERY
+                                    and "surgery_end_time" not in old["projection"]
+                                    and old["target"].get("surgery_end_time") is None
+                                )
+                                or (
+                                    t == FIRST
+                                    and "record_datetime" not in old["target"]
+                                )
+                                or (
+                                    t == ROUND
+                                    and "record_datetime" not in old["projection"]
+                                )
+                            )
                             and oldfp == "clinical:" + data["_prior_fp"]
                         )
+                        # 旧库首次补列遇未来时间，只重试同一份已核验的源版本。
+                        if t == SURGERY and old and prev == "future_metadata":
+                            enrich = old.get("pending_end_fp") == fp
                         candidate, reason = convert(
                             t, k, n, data, None if enrich else old, now
                         )
+                        if t == SURGERY and enrich and reason == "future_metadata":
+                            event = dict(old, pending_end_fp=fp)
                         if enrich and candidate:
                             candidate["version"] = old["version"]
                     except (TypeError, ValueError, OverflowError):
@@ -656,7 +809,7 @@ def cycle(cfg):
                                 old, target=dict(old["target"], record_datetime=None)
                             )
                         reason = v.publish(q, t, candidate, old, document_pk=True)
-                        if not reason and t in {adm.TABLE, FIRST}:
+                        if not reason and t in {adm.TABLE, FIRST, ROUND}:
                             candidate["projection"].update(
                                 candidate.pop("document_details")
                             )
@@ -729,6 +882,12 @@ def cycle(cfg):
             DO UPDATE SET status=excluded.status,reasons=excluded.reasons,checked_at=excluded.checked_at""",
                 roster,
             )
+        logging.warning(
+            "phase=publish endpoint=target ms=%d changes=%d",
+            elapsed(publish_start),
+            len(changes),
+        )
+        freeze_start = time.perf_counter()
         observed = clock(q)
         if observed < now:
             raise ValueError("clock_regression")
@@ -776,6 +935,7 @@ def cycle(cfg):
                 "insert into ward.frames values(%s,%s,NULL,%s,%s,%s)",
                 (batch, observed, cutoff, Json(snap), digest(snap)),
             )
+        logging.warning("phase=freeze endpoint=target ms=%d", elapsed(freeze_start))
         stats = dict(
             rejected_pairs=len(links(cfg)) - len(mapping),
             diagnosis_held=dx_held,
