@@ -1144,6 +1144,7 @@ def _finalize_luxian_0609_executor_customer_display_facts_impl(
         is_postoperative_customer_rule(rule_id)
         and postoperative_customer_fact_status_is_valid(
             rule_id=rule_id, status=status, safe_facts=safe_facts,
+            reason_code=str(finalized.get("reason_code") or ""),
         )
     )
     if is_postoperative_customer_rule(rule_id) and not postoperative_status_valid:

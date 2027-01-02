@@ -224,6 +224,9 @@ def _safe_three_day_window_not_mature(raw: Mapping[str, Any]) -> dict[str, Any] 
         if evaluation_time is not None
         else {"verification_kind", "surgery_times", "deadline_dates", "evaluation_date"}
     )
+    running = raw.get("record_scene") == "running" and evaluation_time is not None
+    if running:
+        expected_keys.add("record_scene")
     if (
         set(raw) != expected_keys
         or not isinstance(surgery_times, (list, tuple))
@@ -248,6 +251,7 @@ def _safe_three_day_window_not_mature(raw: Mapping[str, Any]) -> dict[str, Any] 
     return {
         "verification_kind": "postoperative_three_day_window_not_mature",
         "surgery_times": list(surgery_times),
+        **({"record_scene": "running"} if running else {}),
         "deadline_dates": deadline_dates,
         **(
             {"evaluation_time": evaluation_time}
@@ -331,7 +335,7 @@ def safe_postoperative_customer_display_facts(
 
 
 def postoperative_customer_fact_status_is_valid(
-    *, rule_id: str, status: str, safe_facts: Mapping[str, Any] | None
+    *, rule_id: str, status: str, safe_facts: Mapping[str, Any] | None, reason_code: str = ""
 ) -> bool:
     """校验术后状态与已投影事实的最低自洽关系，不重算临床判定。"""
 
@@ -348,7 +352,13 @@ def postoperative_customer_fact_status_is_valid(
     if kind == "postoperative_surgery_event_time_check":
         return normalized_status == "data_gap"
     if kind == "postoperative_three_day_window_not_mature":
-        return normalized_status == "not_applicable"
+        # 运行质控的来源保护可将未到期改为 data_gap，仍按原原因码映射 S06。
+        return normalized_status == "not_applicable" or (
+            normalized_status == "data_gap"
+            and reason_code == "evaluation_window_not_mature"
+            and safe_facts.get("record_scene") == "running"
+            and bool(safe_facts.get("evaluation_time"))
+        )
     if kind in {
         "postoperative_three_day_window_unavailable",
         "postoperative_senior_round_window_unavailable",
